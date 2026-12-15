@@ -8,7 +8,10 @@ import type {
 } from "../types";
 import { formatBytes, formatCost, statusLabel } from "../utils";
 
+export type ChatDraft = Pick<CreateTaskInput, "task" | "workdir" | "provider">;
+
 interface CreateTaskModalProps {
+  initial: ChatDraft;
   models: ModelProfilePublic[];
   defaultModel: string;
   onClose: () => void;
@@ -16,18 +19,19 @@ interface CreateTaskModalProps {
 }
 
 export function CreateTaskModal({
+  initial,
   models,
   defaultModel,
   onClose,
   onSubmit,
 }: CreateTaskModalProps) {
   const [title, setTitle] = useState("");
-  const [task, setTask] = useState("");
-  const [workdir, setWorkdir] = useState(".");
+  const [task, setTask] = useState(initial.task);
+  const [workdir, setWorkdir] = useState(initial.workdir);
   const [kind, setKind] = useState<"run" | "campaign">("run");
-  const [profile, setProfile] = useState<"security" | "objective" | "neutral">("security");
+  const [profile, setProfile] = useState<"security" | "objective" | "neutral">("neutral");
   const [mode, setMode] = useState<"audit" | "ctf">("audit");
-  const [provider, setProvider] = useState(defaultModel || "deepseek");
+  const [provider, setProvider] = useState(initial.provider || defaultModel || "deepseek");
   const [sandbox, setSandbox] = useState<"local" | "docker">("local");
   const [effort, setEffort] = useState<"low" | "medium" | "high">("medium");
   const [maxTurns, setMaxTurns] = useState("60");
@@ -77,7 +81,7 @@ export function CreateTaskModal({
     <div className="modal-backdrop" onClick={onClose}>
       <div className="modal-card" onClick={(e) => e.stopPropagation()}>
         <div className="spread" style={{ marginBottom: 14 }}>
-          <h2>新建 Rill 任务</h2>
+          <h2>确认任务设置</h2>
           <button className="btn-icon" onClick={onClose} aria-label="关闭">
             <X size={16} />
           </button>
@@ -90,7 +94,7 @@ export function CreateTaskModal({
               className="field-textarea"
               rows={3}
               required
-              placeholder="例如：对 src/parser 模块进行防御性代码审计，输出 AUDIT_REPORT.json 与修复补丁。"
+              placeholder="例如，给这个项目整理一份快速入门文档。"
               value={task}
               onChange={(e) => setTask(e.target.value)}
             />
@@ -136,9 +140,9 @@ export function CreateTaskModal({
                 value={profile}
                 onChange={(e) => setProfile(e.target.value as "security" | "objective" | "neutral")}
               >
-                <option value="security">security（默认安全审计包）</option>
+                <option value="security">security（安全审计包）</option>
                 <option value="objective">objective（仅客观事实反馈）</option>
-                <option value="neutral">neutral（零策略干预基线）</option>
+                <option value="neutral">neutral（通用任务）</option>
               </select>
             </label>
             <label className="field-label">

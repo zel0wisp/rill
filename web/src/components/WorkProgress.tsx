@@ -24,8 +24,20 @@ function failed(ev: RillEvent) {
     (typeof ev.payload?.exit_code === "number" && ev.payload.exit_code !== 0));
 }
 
+function toolInfo(ev: RillEvent) {
+  const payload = ev.payload ?? {};
+  let args = payload.args;
+  if (typeof args === "string") {
+    try { args = JSON.parse(args); } catch { args = null; }
+  }
+  const nested = args && typeof args === "object" && !Array.isArray(args)
+    ? args as Record<string, unknown> : {};
+  const field = (key: string) => text(payload[key]) || text(nested[key]);
+  return { detail: field("description") || field("action"), path: field("path") };
+}
+
 function readPath(ev: RillEvent) {
-  return ev.type === "tool.called" && ev.payload?.tool === "read" ? text(ev.payload.path) : "";
+  return ev.type === "tool.called" && ev.payload?.tool === "read" ? toolInfo(ev).path : "";
 }
 
 export function describeEvent(ev: RillEvent) {
@@ -34,6 +46,10 @@ export function describeEvent(ev: RillEvent) {
   if (ev.type === "turn.started" && text(p.turn)) return "开始第 " + text(p.turn) + " 轮";
   if (failed(ev)) return p.killed ? "工具执行已中断" : "工具返回非零退出码 " + text(p.exit_code);
   if (readPath(ev)) return "读取 " + readPath(ev);
+  if (ev.type === "tool.called") {
+    const { detail, path } = toolInfo(ev);
+    if (detail || path) return detail || [text(p.tool), path].filter(Boolean).join(" · ");
+  }
   const detail = text(p.description) || text(p.name) || text(p.tool);
   if (ev.type === "goal.criterion_proved" && detail) {
     return detail.replace(/^完成(?=.+)/, "").replace(/[。.]$/, "") + "已通过验收。";
@@ -68,7 +84,8 @@ function workLabel(events: RillEvent[]) {
   const labels: string[] = [];
   if (reads.length === 1) labels.push("读取 " + reads[0]);
   if (reads.length > 1) labels.push("读取 " + new Set(reads).size + " 个文件");
-  if (other) labels.push("调用工具 " + other + " 次");
+  if (calls.length === 1 && other) labels.push(describeEvent(calls[0]));
+  else if (other) labels.push("调用工具 " + other + " 次");
   if (joins.length === 1 && text(joins[0].payload?.name)) labels.push(text(joins[0].payload.name) + " 已加入协作");
   else if (joins.length) labels.push(joins.length + " 名成员已加入协作");
   return labels.join("  ·  ") || describeEvent(events[events.length - 1]);
@@ -112,6 +129,8 @@ function currentLabel(event?: RillEvent) {
   if (!event) return "等待任务更新";
   if (readPath(event)) return "正在读取 " + readPath(event);
   if (event.type === "tool.called") {
+    const { detail, path } = toolInfo(event);
+    if (detail || path) return describeEvent(event);
     const tool = text(event.payload?.tool);
     return tool === "bash" ? "正在运行命令" : "正在调用 " + (tool || "工具");
   }
@@ -121,9 +140,10 @@ function currentLabel(event?: RillEvent) {
 
 export function WorkProgress({ events, task }: { events: RillEvent[]; task: TaskRecord }) {
   const [showEarlier, setShowEarlier] = useState(false);
+  const [currentOpen, setCurrentOpen] = useState(false);
   const last = events.at(-1);
   const active = task.status === "running" || task.status === "settling";
-  const live = task.status === "running" && !task.summary.cancel_requested && last?.type === "tool.called";
+  const live = task.status === "running" && !task.summary?.cancel_requested && last?.type === "tool.called";
   const { parts, context } = useMemo(() => {
     const parts = groupEvents(live ? events.slice(0, -1) : events);
     const tail = parts.at(-1);
@@ -134,9 +154,9 @@ export function WorkProgress({ events, task }: { events: RillEvent[]; task: Task
     return { parts, context };
   }, [events, live]);
   const hidden = Math.max(0, parts.length - 7);
-  const duration = task.summary.elapsed_s;
+  const duration = task.summary?.elapsed_s;
   const stopped = ["completed", "failed", "stopped"].includes(task.status);
-  const label = task.summary.cancel_requested && active ? "正在等待停止确认"
+  const label = task.summary?.cancel_requested && active ? "正在等待停止确认"
     : task.status === "settling" ? "正在整理结果"
     : active ? currentLabel(last) : statusLabel(task.status);
   const state = (
@@ -154,14 +174,15 @@ export function WorkProgress({ events, task }: { events: RillEvent[]; task: Task
       {parts.slice(showEarlier ? 0 : hidden).map(part =>
         <WorkPart key={part.events[0].seq} part={part} />
       )}
-      {live || context.length > 0 ? (
-        <details className="work-part current" key={last?.seq}>
+      {live || context.length > 0 || (active && currentOpen && last) ? (
+        <details className="work-part current" key="current" onToggle={e => setCurrentOpen(e.currentTarget.open)}>
           <summary>
             {state}
             <ChevronRight className="caret" size={15} />
           </summary>
           <div className="work-log">
             {context.map(event => <EventDetail key={event.seq} event={event} />)}
+            {!context.length && !live && last && <EventDetail event={last} />}
             {live && <EventDetail event={last} />}
           </div>
         </details>

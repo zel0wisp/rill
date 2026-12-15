@@ -252,6 +252,7 @@ export interface DoctorCheck {
 }
 
 export interface DoctorResponse {
+  extras?: { mcp_sdk?: boolean };
   ok: boolean;
   version: string;
   workspace: string;
@@ -294,7 +295,7 @@ export interface AddModelInput {
   set_as_default?: boolean;
 }
 
-export type PageId = "overview" | "tasks" | "usage" | "settings";
+export type PageId = "new" | "tasks" | "usage";
 export type TaskTabId = "chat" | "activity" | "graph" | "team" | "files" | "raw";
 
 export interface UiPrefs {

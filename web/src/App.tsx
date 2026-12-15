@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { applyColors, resolveColors } from "./colors";
 import {
   ApiError,
@@ -8,11 +8,13 @@ import {
   subscribeTaskStream,
   type SseConnectionState,
 } from "./api";
+import { NewChat } from "./components/NewChat";
 import { OverviewPage } from "./components/OverviewPage";
-import { SettingsPage } from "./components/SettingsPage";
+import { SettingsPage, type SettingsSection } from "./components/SettingsPage";
 import { Sidebar } from "./components/Sidebar";
 import { TaskDetailPage } from "./components/TaskDetailPage";
 import {
+  type ChatDraft,
   AuthModal,
   CreateTaskModal,
   FilePreviewModal,
@@ -55,7 +57,13 @@ function loadPrefs(): UiPrefs {
 
 export function App() {
   const [prefs, setPrefs] = useState<UiPrefs>(loadPrefs);
-  const [page, setPage] = useState<PageId>("overview");
+  const [page, setPage] = useState<PageId>("new");
+  const [settings, setSettings] = useState<SettingsSection | null>(null);
+  const [draft, setDraft] = useState<ChatDraft>({ task: "", workdir: "" });
+  const [taskDrafts, setTaskDrafts] = useState<Record<string, string>>({});
+  const [loadFailed, setLoadFailed] = useState(false);
+  const [retry, setRetry] = useState(0);
+  const currentTask = useRef<string | null>(null);
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
   const [taskTab, setTaskTab] = useState<TaskTabId>("chat");
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
@@ -120,6 +128,7 @@ export function App() {
   const handleApiError = useCallback(
     (err: unknown) => {
       if (err instanceof ApiError && err.status === 401) {
+        setSettings(null);
         setShowAuth(true);
         toast("需要提供有效的 Workbench 访问令牌");
         return;
@@ -141,6 +150,8 @@ export function App() {
       ]);
       setTasks(tRes.tasks);
       setModels(mRes.models);
+      setDraft(prev => prev.provider && !mRes.models.some(m => m.alias === prev.provider)
+        ? { ...prev, provider: undefined } : prev);
       setDefaultModel(mRes.default);
       setConfig(cRes);
       setDoctor(dRes);
@@ -151,27 +162,26 @@ export function App() {
 
   const refreshTaskDetail = useCallback(
     async (taskId: string) => {
+      if (currentTask.current !== taskId) return;
       try {
-        const [snap, evs, gr, tm, arts] = await Promise.all([
+        const [snap, evs, gr, tm, arts, goalRes] = await Promise.all([
           api.getTask(taskId),
           api.getTaskEvents(taskId, 0),
           api.getTaskGraph(taskId),
           api.getTaskTeam(taskId),
           api.listArtifacts(taskId),
+          api.getTaskGoal(taskId).catch(() => null),
         ]);
+        if (currentTask.current !== taskId) return;
         setSnapshot(snap);
-        setEvents(evs.events);
+        setEvents(prev => [...evs.events, ...prev.filter(e => e.seq > evs.last_seq)]);
         setGraph(gr);
         setTeamMembers(tm.members);
         setArtifacts(arts.artifacts);
-        try {
-          const gRes = await api.getTaskGoal(taskId);
-          setGoal(gRes.goal);
-        } catch {
-          setGoal(null);
-        }
+        setGoal(goalRes?.goal ?? null);
+        return evs.last_seq;
       } catch (err) {
-        handleApiError(err);
+        if (currentTask.current === taskId) handleApiError(err);
       }
     },
     [handleApiError],
@@ -187,17 +197,30 @@ export function App() {
       setSseState(null);
       return;
     }
+    currentTask.current = selectedTaskId;
+    setLoadFailed(false);
+    setSnapshot(null);
+    setEvents([]);
     let cancelled = false;
+    let timer: number | undefined;
+    let snapshotRequest = 0;
+    const updateSnapshot = () => {
+      const request = ++snapshotRequest;
+      void api.getTask(selectedTaskId).then(s => {
+        if (!cancelled && request === snapshotRequest) setSnapshot(s);
+      }).catch(() => {});
+    };
     let unsub: (() => void) | null = null;
 
     const boot = async () => {
-      await refreshTaskDetail(selectedTaskId);
+      const afterSeq = await refreshTaskDetail(selectedTaskId);
       if (cancelled) return;
-      const latest = await api.getTaskEvents(selectedTaskId, 0);
-      if (cancelled) return;
-      setEvents(latest.events);
+      if (afterSeq === undefined) {
+        setLoadFailed(true);
+        return;
+      }
       unsub = subscribeTaskStream(selectedTaskId, {
-        afterSeq: latest.last_seq,
+        afterSeq,
         onStateChange: (st) => {
           if (!cancelled) setSseState(st);
         },
@@ -207,6 +230,12 @@ export function App() {
             if (prev.some((x) => x.seq === ev.seq)) return prev;
             return [...prev, ev];
           });
+          if (["turn.started", "wave.finished", "budget.settled"].includes(ev.type) && timer === undefined) {
+            timer = window.setTimeout(() => {
+              timer = undefined;
+              if (!cancelled) updateSnapshot();
+            }, 500);
+          }
           if (
             ev.type.startsWith("task.") ||
             ev.type.startsWith("goal.") ||
@@ -214,7 +243,9 @@ export function App() {
             ev.type.startsWith("settlement.") ||
             ev.type === "graph.updated"
           ) {
-            void api.getTask(selectedTaskId).then((s) => !cancelled && setSnapshot(s)).catch(() => {});
+            window.clearTimeout(timer);
+            timer = undefined;
+            updateSnapshot();
             void api.getTaskGraph(selectedTaskId).then((g) => !cancelled && setGraph(g)).catch(() => {});
             void api.getTaskGoal(selectedTaskId).then((g) => !cancelled && setGoal(g.goal)).catch(() => {});
             void api.getTaskTeam(selectedTaskId).then((t) => !cancelled && setTeamMembers(t.members)).catch(() => {});
@@ -228,19 +259,23 @@ export function App() {
     void boot();
     return () => {
       cancelled = true;
+      currentTask.current = null;
+      window.clearTimeout(timer);
       unsub?.();
     };
-  }, [page, selectedTaskId, refreshTaskDetail]);
+  }, [page, selectedTaskId, refreshTaskDetail, retry]);
 
   // Global keyboard shortcuts (Ctrl+K search, C/A/G task tabs, Esc close modals)
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if (settings || e.isComposing) return;
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
         e.preventDefault();
         setShowSearch((v) => !v);
         return;
       }
       if (e.key === "Escape") {
+        setMobileNavOpen(false);
         setShowCreate(false);
         setShowSearch(false);
         setShowAuth(false);
@@ -269,65 +304,85 @@ export function App() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [page, selectedTaskId, showCreate, showSearch, showAuth, filePreview]);
+  }, [page, selectedTaskId, showCreate, showSearch, showAuth, filePreview, settings]);
+
+  const navigate = (next: PageId, id?: string) => {
+    if (page !== next || id !== selectedTaskId) window.scrollTo(0, 0);
+    setPage(next);
+    setSelectedTaskId(id ?? null);
+    setTaskTab("chat");
+    if (id !== selectedTaskId) {
+      setSnapshot(null);
+      setSseState(null);
+      setLoadFailed(false);
+    }
+    if (next === "new") document.querySelector<HTMLTextAreaElement>(".new-chat textarea")?.focus();
+  };
 
   const openTask = (taskId: string) => {
-    setSelectedTaskId(taskId);
-    setPage("tasks");
-    setTaskTab("chat");
+    navigate("tasks", taskId);
   };
 
   const handleCreateTask = async (input: CreateTaskInput) => {
     const created = await api.createTask(input);
+    setDraft({ task: "", workdir: "" });
     toast(`已启动任务 ${created.task_id}`);
     await refreshGlobal();
     openTask(created.task_id);
   };
 
   const handleStopTask = async () => {
-    if (!selectedTaskId) return;
+    if (!selectedTaskId) return false;
     try {
       const res = await api.stopTask(selectedTaskId, "user_requested");
       toast(res.acknowledged ? "任务已停止" : "已发送停止请求，等待执行器确认…");
       await refreshTaskDetail(selectedTaskId);
       await refreshGlobal();
+      return true;
     } catch (err) {
       handleApiError(err);
+      return false;
     }
   };
 
   const handleApproveGoal = async (approve: boolean, note: string) => {
-    if (!selectedTaskId) return;
+    if (!selectedTaskId) return false;
     try {
       await api.decideGoal(selectedTaskId, approve, note);
       toast(approve ? "已批准目标修订" : "已拒绝提案并保留原目标");
       await refreshTaskDetail(selectedTaskId);
       await refreshGlobal();
+      return true;
     } catch (err) {
       handleApiError(err);
+      return false;
     }
   };
 
   const handleReviseGoal = async (objective: string, note: string) => {
-    if (!selectedTaskId) return;
+    if (!selectedTaskId) return false;
     try {
       await api.reviseGoal(selectedTaskId, objective, undefined, note);
       toast("目标修订已生效并同步任务状态");
       await refreshTaskDetail(selectedTaskId);
       await refreshGlobal();
+      return true;
     } catch (err) {
       handleApiError(err);
+      return false;
     }
   };
 
   const handleSteerMember = async (member: string, message: string) => {
-    if (!selectedTaskId) return;
+    if (!selectedTaskId) return false;
     try {
       const res = await api.steerMember(selectedTaskId, member, message);
       toast(res.delivered_live ? `已实时纠偏 ${member}` : `已写入 ${member} 纠偏邮箱`);
       await refreshTaskDetail(selectedTaskId);
+      return true;
     } catch (err) {
       handleApiError(err);
+      return false;
     }
   };
 
@@ -335,7 +390,7 @@ export function App() {
     if (!selectedTaskId) return;
     try {
       const res = await api.previewFile(selectedTaskId, path, root);
-      setFilePreview(res);
+      if (currentTask.current === selectedTaskId) setFilePreview(res);
     } catch (err) {
       handleApiError(err);
     }
@@ -386,15 +441,9 @@ export function App() {
         health={health}
         mobileOpen={mobileNavOpen}
         onCloseMobile={() => setMobileNavOpen(false)}
-        onNavigate={(nextPage, taskId) => {
-          setPage(nextPage);
-          if (taskId !== undefined) setSelectedTaskId(taskId);
-          else if (nextPage === "tasks" && !selectedTaskId && tasks.length > 0) {
-            setSelectedTaskId(tasks[0].task_id);
-          }
-        }}
-        onCreateTask={() => setShowCreate(true)}
-        onOpenAuth={() => setShowAuth(true)}
+        onNavigate={navigate}
+        onSearch={() => setShowSearch(true)}
+        onSettings={setSettings}
       />
 
       <div className="main-area">
@@ -405,29 +454,34 @@ export function App() {
           lastSeq={events.length > 0 ? events[events.length - 1].seq : snapshot?.last_seq}
           onOpenMobile={() => setMobileNavOpen(true)}
           onOpenSearch={() => setShowSearch(true)}
-          onOpenCreate={() => setShowCreate(true)}
+          onOpenCreate={() => navigate("new")}
           onRefresh={() => {
             void refreshGlobal();
-            if (page === "tasks" && selectedTaskId) void refreshTaskDetail(selectedTaskId);
+            if (loadFailed) setRetry(n => n + 1);
+            else if (page === "tasks" && selectedTaskId) void refreshTaskDetail(selectedTaskId);
           }}
         />
 
-        <main className="page-body">
-          {page === "overview" ? (
-            <OverviewPage
-              tasks={tasks}
-              doctor={doctor}
-              onSelectTask={openTask}
-              onCreateTask={() => setShowCreate(true)}
-            />
-          ) : null}
+        <main className={page === "new" ? "start-page" : "page-body"}>
+          {page === "new" && (
+            <NewChat draft={draft} onChange={setDraft} models={models} defaultModel={defaultModel}
+              onSearch={() => setShowSearch(true)} onSettings={setSettings}
+              onReview={() => setShowCreate(true)} />
+          )}
 
           {page === "tasks" ? (
-            snapshot && selectedTaskId ? (
+            selectedTaskId && snapshot?.task.task_id === selectedTaskId ? (
               <TaskDetailPage
+                key={selectedTaskId}
                 snapshot={snapshot}
                 tab={taskTab}
                 events={events}
+                draft={taskDrafts[selectedTaskId] ?? ""}
+                setDraft={value => setTaskDrafts(prev => {
+                  // A request can finish after the user switches tabs and starts another draft.
+                  if (!value && prev[selectedTaskId] !== taskDrafts[selectedTaskId]) return prev;
+                  return { ...prev, [selectedTaskId]: value };
+                })}
                 graph={graph}
                 goal={goal}
                 teamMembers={teamMembers}
@@ -439,18 +493,21 @@ export function App() {
                 onSteerMember={handleSteerMember}
                 onRefreshGraph={async () => {
                   const g = await api.getTaskGraph(selectedTaskId);
+                  if (currentTask.current !== selectedTaskId) return;
                   setGraph(g);
                   toast("已刷新探索双图");
                 }}
                 onPreviewFile={handlePreviewFile}
                 onToast={toast}
               />
+            ) : selectedTaskId ? (
+              loadFailed ? <button className="btn-edge" onClick={() => setRetry(n => n + 1)}>加载失败，重试</button>
+                : <span role="status">加载会话中…</span>
             ) : (
               <OverviewPage
                 tasks={tasks}
-                doctor={doctor}
                 onSelectTask={openTask}
-                onCreateTask={() => setShowCreate(true)}
+                onCreateTask={() => navigate("new")}
               />
             )
           ) : null}
@@ -477,8 +534,12 @@ export function App() {
             />
           ) : null}
 
-          {page === "settings" ? (
+          {settings ? (
             <SettingsPage
+              initialSection={settings}
+              onClose={() => setSettings(null)}
+              doctor={doctor}
+              toast={toastMsg}
               prefs={prefs}
               onChangePrefs={(patch) => setPrefs((p) => ({ ...p, ...patch }))}
               models={models}
@@ -488,7 +549,7 @@ export function App() {
               onRemoveModel={handleRemoveModel}
               onSetDefaultModel={handleSetDefaultModel}
               onUpdateConfig={handleUpdateConfig}
-              onOpenAuth={() => setShowAuth(true)}
+              onOpenAuth={() => { setSettings(null); setShowAuth(true); }}
             />
           ) : null}
         </main>
@@ -496,6 +557,7 @@ export function App() {
 
       {showCreate ? (
         <CreateTaskModal
+          initial={{ ...draft, workdir: draft.workdir.trim() || "." }}
           models={models}
           defaultModel={defaultModel}
           onClose={() => setShowCreate(false)}
@@ -527,7 +589,7 @@ export function App() {
         />
       ) : null}
 
-      {toastMsg ? <div className="toast">{toastMsg}</div> : null}
+      {toastMsg && !settings ? <div className="toast">{toastMsg}</div> : null}
     </div>
   );
 }

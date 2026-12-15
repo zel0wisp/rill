@@ -17,15 +17,17 @@ interface TaskDetailPageProps {
   snapshot: TaskSnapshot;
   tab: TaskTabId;
   events: RillEvent[];
+  draft: string;
+  setDraft: (value: string) => void;
   graph: DualGraphDTO | null;
   goal: GoalDocument | null;
   teamMembers: TeamMember[];
   artifacts: TaskArtifact[];
   onSwitchTab: (tab: TaskTabId) => void;
-  onStopTask: () => Promise<void>;
-  onApproveGoal: (approve: boolean, note: string) => Promise<void>;
-  onReviseGoal: (objective: string, note: string) => Promise<void>;
-  onSteerMember: (member: string, message: string) => Promise<void>;
+  onStopTask: () => Promise<boolean>;
+  onApproveGoal: (approve: boolean, note: string) => Promise<boolean>;
+  onReviseGoal: (objective: string, note: string) => Promise<boolean>;
+  onSteerMember: (member: string, message: string) => Promise<boolean>;
   onRefreshGraph: () => Promise<void>;
   onPreviewFile: (path: string, root: "workdir" | "session") => Promise<void>;
   onToast: (msg: string) => void;
@@ -44,6 +46,8 @@ export function TaskDetailPage({
   snapshot,
   tab,
   events,
+  draft,
+  setDraft,
   graph,
   goal,
   teamMembers,
@@ -101,6 +105,8 @@ export function TaskDetailPage({
           task={task}
           goal={goal}
           events={events}
+          draft={draft}
+          setDraft={setDraft}
           artifacts={artifacts}
           teamMembers={teamMembers}
           onSwitchTab={onSwitchTab}

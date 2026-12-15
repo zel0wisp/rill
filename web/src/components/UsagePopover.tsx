@@ -3,11 +3,16 @@ import { Gauge, X } from "lucide-react";
 import type { TaskRecord } from "../types";
 import { formatCost, formatDuration } from "../utils";
 
+// Keep an anchored menu below the sticky header even on short screens.
+export function revealPopover(node: HTMLDivElement | null) {
+  node?.scrollIntoView({ block: "nearest", inline: "nearest" });
+}
+
 export function UsagePopover({ task }: { task: TaskRecord }) {
   const [open, setOpen] = useState(false);
   const root = useRef<HTMLDivElement>(null);
   const toggle = useRef<HTMLButtonElement>(null);
-  const { cost_usd: cost, cost_known, elapsed_s, turns } = task.summary;
+  const { cost_usd: cost, cost_known, elapsed_s, turns } = task.summary ?? {};
   const limit = task.max_cost_usd;
   const known = cost != null && cost_known !== false;
   const percent = known && limit != null && limit > 0 ? Math.max(0, cost / limit * 100) : null;
@@ -33,7 +38,7 @@ export function UsagePopover({ task }: { task: TaskRecord }) {
 
   return (
     <div ref={root} className="usage-control" onBlur={e => {
-      if (!e.currentTarget.contains(e.relatedTarget)) setOpen(false);
+      if (e.relatedTarget !== null && !e.currentTarget.contains(e.relatedTarget)) setOpen(false);
     }}>
       <button ref={toggle} className="composer-tool" type="button" title="任务用量" aria-label="任务用量"
         aria-expanded={open} onClick={() => setOpen(!open)}>
@@ -44,7 +49,7 @@ export function UsagePopover({ task }: { task: TaskRecord }) {
           </svg>
         )}
       </button>
-      {open && <div className="usage-pop" role="region" aria-label="本次任务用量">
+      {open && <div ref={revealPopover} className="usage-pop" role="region" aria-label="本次任务用量">
         <div className="spread">
           <strong>本次任务用量</strong>
           <button className="btn-icon" aria-label="关闭用量" onClick={() => { setOpen(false); toggle.current?.focus(); }}><X size={14}/></button>

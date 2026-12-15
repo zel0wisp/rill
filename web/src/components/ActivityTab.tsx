@@ -58,7 +58,7 @@ export function TeamSteerView({
   onSteer,
 }: {
   members: TeamMember[];
-  onSteer: (member: string, message: string) => Promise<void>;
+  onSteer: (member: string, message: string) => Promise<boolean>;
 }) {
   const [memberName, setMemberName] = useState(members[0]?.name || "");
   const [message, setMessage] = useState("");
@@ -70,8 +70,7 @@ export function TeamSteerView({
     if (!target || !message.trim()) return;
     setBusy(true);
     try {
-      await onSteer(target, message.trim());
-      setMessage("");
+      if (await onSteer(target, message.trim())) setMessage("");
     } finally {
       setBusy(false);
     }
@@ -130,7 +129,7 @@ export function TeamSteerView({
             <input
               className="field-input"
               placeholder="例如：重点核查 parse_header 长度溢出与边界校验"
-              value={message}
+              readOnly={busy} value={message}
               onChange={(e) => setMessage(e.target.value)}
               required
             />

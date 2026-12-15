@@ -14,10 +14,9 @@ interface TopBarProps {
 }
 
 const PAGE_TITLES: Record<PageId, string> = {
-  overview: "工作台",
-  tasks: "任务管理",
+  new: "新聊天",
+  tasks: "历史会话",
   usage: "用量与诊断",
-  settings: "设置与模型",
 };
 
 export function TopBar({
@@ -30,6 +29,11 @@ export function TopBar({
   onOpenCreate,
   onRefresh,
 }: TopBarProps) {
+  if (page === "new") return (
+    <button className="btn-icon mobile-only new-menu" aria-label="打开导航" onClick={onOpenMobile}>
+      <Menu size={19} />
+    </button>
+  );
   return (
     <header className="topbar">
       <button className="btn-icon mobile-only" aria-label="打开导航" onClick={onOpenMobile}>
@@ -78,9 +82,9 @@ export function TopBar({
         <RefreshCw size={15} />
       </button>
 
-      <button className="btn-primary" onClick={onOpenCreate}>
+      <button className="btn-edge" aria-label="创建新聊天" onClick={onOpenCreate}>
         <Plus size={15} />
-        <span>新建任务</span>
+        <span>新聊天</span>
       </button>
     </header>
   );
