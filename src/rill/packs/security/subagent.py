@@ -346,8 +346,16 @@ def spawn_subagent_batch(
     ledger_path: Path | None = None,
 ) -> list[dict[str, Any]]:
     """Run multiple independent sub-agent tasks with provider-aware concurrency control."""
-    is_glm = provider_preset.lower() in ("bigmodel", "glm") or str(model or "").lower().startswith("glm-")
-    workers = 1 if is_glm else max(1, min(max_concurrency, len(tasks)))
+    from rill.config.models import ModelRegistry
+
+    reg = ModelRegistry(workspace=workdir)
+    prof = reg.get(model) if model else None
+    if prof is None:
+        prof = reg.get(provider_preset)
+    model_cap = prof.max_concurrency if prof is not None else (
+        1 if (provider_preset.lower() in ("bigmodel", "glm") or str(model or "").lower().startswith("glm-")) else max_concurrency
+    )
+    workers = max(1, min(max_concurrency, model_cap, len(tasks)))
     results: list[dict[str, Any] | None] = [None] * len(tasks)
 
     if workers == 1:

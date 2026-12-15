@@ -43,13 +43,14 @@ rill models add qwen-coder \
   --api-key-env DASHSCOPE_API_KEY \
   --input-price 0.50 --cached-price 0.10 --output-price 1.50
 
-# Local keyless Ollama / vLLM server
+# Local keyless Ollama / vLLM server (explicitly marked free -> $0/token, cost_known=true)
 rill models add ollama-local \
   --model qwen2.5-coder:32b \
   --api-base http://127.0.0.1:11434/v1 \
+  --free \
   --max-concurrency 1
 
-# Manage models
+# Manage models (`default` writes to unified `config.json`, shared by doctor/run/campaign)
 rill models list
 rill models show qwen-coder
 rill models default qwen-coder
@@ -57,8 +58,15 @@ rill models test qwen-coder
 rill models remove qwen-coder
 ```
 
-- **Credential safety**: Prefer `--api-key-env` so keys stay in your shell environment. If you pass `--api-key`, Rill writes it only to `~/.rill/credentials.json` (`0600` on POSIX), never inside a project workspace.
-- **Accurate cost tracking**: Supplying `--input-price` / `--cached-price` / `--output-price` (USD per 1M tokens) feeds directly into `BudgetLedger` so `cost_known` stays `true`.
+- **Unified Default Model Source**: `rill models default <alias>`, `rill config set default_model <alias>`, and `RILL_MODEL=<alias>` all read/write the same configuration pipeline, so `rill doctor`, `rill models list`, `rill run`, and `rill campaign` always agree. Unknown aliases raise a clear error instead of falling back to another provider.
+- **Credential Safety**: Prefer `--api-key-env` so keys stay in your shell environment. If you pass `--api-key`, Rill writes it only to `~/.rill/credentials.json` (`0600` on POSIX), never inside a project workspace.
+- **4-State Pricing Semantics (Zero Underestimation)**:
+  - `complete`: Both `--input-price` and `--output-price` (USD / 1M tokens) supplied (omitted `--cached-price` conservatively defaults to `--input-price`) → `cost_known=true`.
+  - `free`: Explicitly marked `--free` (or both input and output explicitly `0`) → `$0.00`, `cost_known=true`.
+  - `partial`: Only one side present (rejected by `rill models add`; if hand-edited in `models.json`, treated as `cost_known=false` so missing output/input costs are never silently billed at `$0`).
+  - `unknown`: No pricing configured → `cost_known=false`.
+- **Zero-Budget Semantics (`--max-total-cost 0` / `RILL_MAX_TOTAL_COST=0`)**: Setting budget to `0` means **zero paid spend allowed** (free/local models with `$0.00` cost may run; any positive USD spend or reservation is blocked immediately). Zero is never replaced with a paid default, and negative caps are rejected.
+- **Model Concurrency Enforcement (`--max-concurrency N`)**: Enforced across local/Docker `RateLimitGuard` (for `max_concurrency <= 1`), native `TeamManager` (`min(team_concurrency, model.max_concurrency)`), and batch sub-agent execution (`spawn_subagent_batch`).
 
 ## 4. Environment Diagnostics
 

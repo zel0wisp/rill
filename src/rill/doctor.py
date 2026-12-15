@@ -86,12 +86,19 @@ def run_doctor(*, workspace: Path | None = None, home: Path | None = None) -> di
             "source": prof.source,
             "default": alias == default_alias,
             "key_configured": has_key,
+            "pricing_status": prof.pricing_status,
             "pricing_configured": prof.pricing_per_token() is not None,
+            "max_concurrency": prof.max_concurrency,
         })
+    default_exists = default_alias in models
     checks.append({
         "name": "models",
-        "ok": any_key,
-        "detail": f"default={default_alias}; {sum(1 for r in model_rows if r['key_configured'])}/{len(model_rows)} ready",
+        "ok": any_key and default_exists,
+        "detail": (
+            f"default={default_alias} (source={cfg_bundle['sources'].get('default_model')}); "
+            f"{sum(1 for r in model_rows if r['key_configured'])}/{len(model_rows)} ready"
+            + ("" if default_exists else " [WARNING: default model alias not found]")
+        ),
     })
 
     # Optional extras
@@ -103,8 +110,8 @@ def run_doctor(*, workspace: Path | None = None, home: Path | None = None) -> di
         "name": "optional_extras",
         "ok": True,
         "detail": (
-            f"mcp={'installed' if extras['mcp_sdk'] else 'not installed (pip install \".[mcp]\")'}, "
-            f"ui={'installed' if extras['ui_backend'] else 'not installed (pip install \".[ui]\")'}"
+            f"mcp={'installed' if extras['mcp_sdk'] else 'not installed (pip install \"rill-agent[mcp]\")'}, "
+            f"ui={'installed' if extras['ui_backend'] else 'not installed (pip install \"rill-agent[ui]\")'}"
         ),
     })
 
@@ -129,7 +136,8 @@ def format_doctor_text(report: dict[str, Any]) -> str:
         star = "*" if m["default"] else " "
         ready = "ready" if m["key_configured"] else "missing key"
         lines.append(
-            f"  {star} {m['alias']:14s} model={m['model']:22s} proto={m['protocol']:16s} src={m['source']:10s} [{ready}]"
+            f"  {star} {m['alias']:14s} model={m['model']:22s} proto={m['protocol']:16s} "
+            f"conc={m['max_concurrency']} price={m['pricing_status']:8s} src={m['source']:10s} [{ready}]"
         )
     blocked = report["config"].get("blocked_workspace_keys") or []
     if blocked:

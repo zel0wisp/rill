@@ -2,8 +2,9 @@
 
 Allows users to add any OpenAI-compatible or Anthropic-compatible model endpoint
 (DeepSeek, GLM, Qwen, Kimi, OpenRouter, Ollama, vLLM, private enterprise gateways)
-with explicit provenance (`builtin | user | workspace`), optional per-1M token pricing
-for accurate `BudgetLedger` USD accounting, and concurrency guardrails.
+with explicit provenance (`builtin | user | workspace`), 4-state pricing semantics
+(`complete | free | partial | unknown`) to prevent silent cost underestimation,
+unified default-model resolution from `rill.config.settings`, and concurrency caps.
 """
 from __future__ import annotations
 
@@ -13,13 +14,21 @@ import stat
 import time
 import urllib.error
 import urllib.request
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
-from rill.config.settings import TrustStore, _atomic_write_json, _load_json_dict, get_rill_home
+from rill.config.settings import (
+    TrustStore,
+    _atomic_write_json,
+    _load_json_dict,
+    get_rill_home,
+    resolve_config,
+    save_user_config_value,
+)
 
 SUPPORTED_PROTOCOLS: tuple[str, ...] = ("openai-chat", "openai-responses", "anthropic")
+PRICING_STATUSES: tuple[str, ...] = ("complete", "free", "partial", "unknown")
 
 
 @dataclass
@@ -31,19 +40,50 @@ class ModelProfile:
     api_key_env: str = ""
     credential_ref: str = ""  # optional key name inside ~/.rill/credentials.json
     pricing_per_1m: dict[str, float] | None = None  # {"input": USD, "cached_input": USD, "output": USD}
+    free: bool = False
     max_concurrency: int = 3
     default_effort: str = "medium"
     source: str = "user"  # "builtin" | "user" | "workspace"
     description: str = ""
 
+    @property
+    def pricing_status(self) -> str:
+        """Distinguish complete, free, partial, and unknown pricing to prevent underestimation."""
+        if self.free:
+            return "free"
+        if not isinstance(self.pricing_per_1m, dict) or not self.pricing_per_1m:
+            return "unknown"
+        has_in = "input" in self.pricing_per_1m and self.pricing_per_1m["input"] is not None
+        has_out = "output" in self.pricing_per_1m and self.pricing_per_1m["output"] is not None
+        if has_in and has_out:
+            inp = float(self.pricing_per_1m["input"])
+            out = float(self.pricing_per_1m["output"])
+            if inp < 0.0 or out < 0.0:
+                return "unknown"
+            if inp == 0.0 and out == 0.0:
+                return "free"
+            return "complete"
+        if has_in or has_out or ("cached_input" in self.pricing_per_1m):
+            return "partial"
+        return "unknown"
+
     def pricing_per_token(self) -> dict[str, float] | None:
-        if not isinstance(self.pricing_per_1m, dict):
+        """Return per-token USD rates ONLY for `complete` or `free` models.
+
+        Partial or unknown pricing intentionally returns `None` so `BudgetLedger` records
+        `cost_known=False` instead of silently charging $0 for the unpriced token side.
+        """
+        status = self.pricing_status
+        if status == "free":
+            return {"input": 0.0, "cached_input": 0.0, "output": 0.0}
+        if status != "complete":
             return None
-        inp = float(self.pricing_per_1m.get("input", 0.0))
-        cached = float(self.pricing_per_1m.get("cached_input", inp))
-        out = float(self.pricing_per_1m.get("output", 0.0))
-        if inp == 0.0 and cached == 0.0 and out == 0.0:
-            return None
+        assert isinstance(self.pricing_per_1m, dict)
+        inp = float(self.pricing_per_1m["input"])
+        out = float(self.pricing_per_1m["output"])
+        # If cached_input is omitted, default conservatively to full input rate (never underestimate).
+        raw_cached = self.pricing_per_1m.get("cached_input")
+        cached = float(raw_cached) if raw_cached is not None else inp
         return {
             "input": inp / 1_000_000.0,
             "cached_input": cached / 1_000_000.0,
@@ -53,6 +93,7 @@ class ModelProfile:
     def to_public_dict(self, *, key_configured: bool = False) -> dict[str, Any]:
         d = asdict(self)
         d["key_configured"] = key_configured
+        d["pricing_status"] = self.pricing_status
         return d
 
 
@@ -79,7 +120,7 @@ BUILTIN_MODELS: dict[str, ModelProfile] = {
         max_concurrency=1,
         default_effort="medium",
         source="builtin",
-        description="Zhipu BigModel GLM (auto concurrency=1 guard)",
+        description="Zhipu BigModel GLM (concurrency=1 guard)",
     ),
     "openai": ModelProfile(
         alias="openai",
@@ -113,6 +154,11 @@ def _profile_from_dict(alias: str, raw: dict[str, Any], *, source: str) -> Model
     pricing = raw.get("pricing_per_1m")
     if pricing is not None and not isinstance(pricing, dict):
         pricing = None
+    cleaned_pricing = (
+        {k: float(v) for k, v in pricing.items() if k in ("input", "cached_input", "output") and v is not None}
+        if pricing
+        else None
+    )
     return ModelProfile(
         alias=alias,
         model=str(raw.get("model") or alias),
@@ -120,7 +166,8 @@ def _profile_from_dict(alias: str, raw: dict[str, Any], *, source: str) -> Model
         protocol=proto,
         api_key_env=str(raw.get("api_key_env") or ""),
         credential_ref=str(raw.get("credential_ref") or ""),
-        pricing_per_1m={k: float(v) for k, v in pricing.items() if k in ("input", "cached_input", "output")} if pricing else None,
+        pricing_per_1m=cleaned_pricing or None,
+        free=bool(raw.get("free", False)),
         max_concurrency=max(1, int(raw.get("max_concurrency", 3))),
         default_effort=str(raw.get("default_effort") or "medium"),
         source=source,
@@ -129,7 +176,12 @@ def _profile_from_dict(alias: str, raw: dict[str, Any], *, source: str) -> Model
 
 
 class ModelRegistry:
-    """Manages built-in, user-defined, and trusted workspace model definitions."""
+    """Manages built-in, user-defined, and trusted workspace model definitions.
+
+    The active default model alias is stored and resolved through `rill.config.settings`
+    (`config.json`, trusted workspace config, and `RILL_MODEL` env) so `models default`,
+    `doctor`, `run`, and `campaign` always agree.
+    """
 
     def __init__(self, *, home: Path | None = None, workspace: Path | None = None) -> None:
         self.home = Path(home) if home is not None else get_rill_home()
@@ -187,25 +239,31 @@ class ModelRegistry:
                         result[alias] = _profile_from_dict(alias, raw, source=src)
         return result
 
-    def get_default_alias(self) -> str:
-        user_store = self._load_user_store()
-        default = str(user_store.get("default") or "").strip()
-        models = self.list_models()
-        if default and default in models:
-            return default
+    def get_default_alias(self, *, env: dict[str, str] | None = None) -> str:
+        """Read the unified default model alias from `resolve_config`."""
+        cfg_bundle = resolve_config(workspace=self.workspace, home=self.home, env=env)
+        alias = str(cfg_bundle["values"].get("default_model") or "").strip()
+        if alias:
+            return alias
         return "deepseek"
 
     def set_default(self, alias: str) -> str:
+        """Persist default model alias into the unified user config (`config.json`)."""
         models = self.list_models()
         if alias not in models:
             raise KeyError(f"Unknown model alias {alias!r}. Available: {sorted(models)}")
+        save_user_config_value("default_model", alias, home=self.home)
+        # Clean up any legacy `default` field in models.json so there is only one source of truth
         store = self._load_user_store()
-        store["default"] = alias
-        _atomic_write_json(self.models_path, store)
+        if "default" in store:
+            store.pop("default", None)
+            _atomic_write_json(self.models_path, store)
         return alias
 
     def get(self, alias: str) -> ModelProfile | None:
         key = alias.strip()
+        if not key:
+            return None
         if key == "bigmodel":
             key = "glm"
         models = self.list_models()
@@ -227,6 +285,7 @@ class ModelRegistry:
         api_key_env: str = "",
         api_key_value: str | None = None,
         pricing_per_1m: dict[str, float] | None = None,
+        free: bool = False,
         max_concurrency: int = 3,
         default_effort: str = "medium",
         description: str = "",
@@ -239,6 +298,10 @@ class ModelRegistry:
             raise ValueError(f"Unsupported protocol {protocol!r}; expected one of {SUPPORTED_PROTOCOLS}")
         if not api_base.strip().startswith(("http://", "https://")):
             raise ValueError("api_base must start with http:// or https://")
+        if pricing_per_1m is not None:
+            for k, v in pricing_per_1m.items():
+                if v is not None and float(v) < 0.0:
+                    raise ValueError(f"Pricing rate {k!r} cannot be negative")
 
         cred_ref = ""
         if api_key_value:
@@ -253,19 +316,21 @@ class ModelRegistry:
             api_key_env=api_key_env.strip(),
             credential_ref=cred_ref,
             pricing_per_1m=pricing_per_1m,
+            free=bool(free),
             max_concurrency=max(1, int(max_concurrency)),
             default_effort=default_effort,
             source="user",
             description=description.strip(),
         )
         store = self._load_user_store()
+        store.pop("default", None)
         record = asdict(prof)
         record.pop("source", None)
         record.pop("alias", None)
         store["models"][alias] = record
-        if set_as_default:
-            store["default"] = alias
         _atomic_write_json(self.models_path, store)
+        if set_as_default:
+            save_user_config_value("default_model", alias, home=self.home)
         return prof
 
     def remove_model(self, alias: str) -> bool:
@@ -273,9 +338,11 @@ class ModelRegistry:
         if alias not in store["models"]:
             return False
         del store["models"][alias]
-        if store.get("default") == alias:
-            store["default"] = "deepseek"
+        store.pop("default", None)
         _atomic_write_json(self.models_path, store)
+        cfg = resolve_config(workspace=self.workspace, home=self.home)
+        if cfg["values"].get("default_model") == alias and cfg["sources"].get("default_model") == "user":
+            save_user_config_value("default_model", "deepseek", home=self.home)
         return True
 
     def test_model(self, alias: str, *, timeout_s: float = 15.0) -> dict[str, Any]:

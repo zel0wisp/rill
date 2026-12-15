@@ -1420,7 +1420,13 @@ class Agent:
         out = int(u.get("output_tokens") or 0)
         reasoning = int(((u.get("output_tokens_details") or {}).get("reasoning_tokens")) or 0)
         priced = str(self.cfg.get("model"))
-        pr = self.cfg.get("pricing_per_token") or PRICING.get(base_model(priced)) or cached_pricing(priced)
+        pricing_status = str(self.cfg.get("pricing_status") or "")
+        if pricing_status == "partial":
+            pr = None
+        elif self.cfg.get("pricing_per_token") is not None:
+            pr = self.cfg.get("pricing_per_token")
+        else:
+            pr = PRICING.get(base_model(priced)) or cached_pricing(priced)
         m = self.meta
         reported_cost = u.get("cost_usd")
         if pr:
@@ -1900,9 +1906,12 @@ class Agent:
                 if self.budget_ledger is not None and self.budget_ledger.is_exhausted():
                     self.last_stop_reason = "max_cost"
                     return "stopped_max_cost", f"unified budget cap reached ({self.budget_ledger.summary().get('committed_usd')})"
-                if self.cfg.get("max_cost_usd") and m["cost_usd"] >= float(self.cfg["max_cost_usd"]):
-                    self.last_stop_reason = "max_cost"
-                    return "stopped_max_cost", f"max_cost_usd={self.cfg.get('max_cost_usd')} reached"
+                _cost_cap = self.cfg.get("max_cost_usd")
+                if _cost_cap is not None:
+                    _cap_f = float(_cost_cap)
+                    if (_cap_f == 0.0 and m["cost_usd"] > 1e-9) or (_cap_f > 0.0 and m["cost_usd"] >= _cap_f):
+                        self.last_stop_reason = "max_cost"
+                        return "stopped_max_cost", f"max_cost_usd={_cost_cap} reached"
             max_wall = float(self.cfg["max_wall_s"]) if self.cfg.get("max_wall_s") else 0.0
             elapsed_run = now() - run_t0
             if not in_settlement and max_wall > 0 and self._wall_synthesis_sent and elapsed_run >= max_wall:
@@ -1996,8 +2005,11 @@ class Agent:
             if not overflow_compacted:
                 self.prune_stale_tool_outputs()
                 self.compact_context()
-            if self.cfg.get("max_cost_usd") and m["cost_usd"] >= float(self.cfg["max_cost_usd"]):
-                return "stopped_max_cost", f"max_cost_usd={self.cfg.get('max_cost_usd')} reached"
+            _cost_cap = self.cfg.get("max_cost_usd")
+            if _cost_cap is not None:
+                _cap_f = float(_cost_cap)
+                if (_cap_f == 0.0 and m["cost_usd"] > 1e-9) or (_cap_f > 0.0 and m["cost_usd"] >= _cap_f):
+                    return "stopped_max_cost", f"max_cost_usd={_cost_cap} reached"
             if progress is not None:
                 note = progress.note()
                 if note:

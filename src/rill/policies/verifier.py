@@ -210,7 +210,12 @@ class IndependentVerifierModule:
 
         from rill.runtime.agent import PRICING, base_model, cached_pricing
 
-        pr = cfg.get("pricing_per_token") or PRICING.get(base_model(model)) or cached_pricing(model)
+        if str(cfg.get("pricing_status") or "") == "partial":
+            pr = None
+        elif cfg.get("pricing_per_token") is not None:
+            pr = cfg.get("pricing_per_token")
+        else:
+            pr = PRICING.get(base_model(model)) or cached_pricing(model)
         reported = usage.get("cost_usd")
         if pr:
             plain = max(inp - cached, 0)

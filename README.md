@@ -29,17 +29,19 @@ flowchart TB
 
 ## Installation
 
+> Distribution package name on PyPI is **`rill-agent`** (providing the `rill` CLI command and `import rill` Python package).
+
 ```bash
+# From PyPI (once published)
+pip install rill-agent
+pip install "rill-agent[mcp]"    # official MCP Python SDK
+pip install "rill-agent[ui]"     # local Rill Workbench backend
+
+# Or from source
 git clone https://github.com/zel0wisp/rill.git
 cd rill
-
-# Standalone CLI (minimal dependencies)
 pip install -e .
-
-# Optional extras
-pip install -e ".[dev]"      # pytest regression suite
-pip install -e ".[mcp]"      # official MCP Python SDK
-pip install -e ".[ui]"       # local Rill Workbench backend
+pip install -e ".[dev]"          # pytest regression suite
 ```
 
 ### Optional Docker Sandbox Image

@@ -180,8 +180,22 @@ def load_dotenv(start_dir: Path | None = None) -> None:
                 os.environ[k] = v
 
 
-def _resolve_provider_bundle(spec: RunSpec) -> tuple[str, str, str, str, dict[str, float] | None, str | None]:
-    """Resolve model, api_base, api_key_env, wire protocol, pricing, and optional stored credential."""
+@dataclass(frozen=True)
+class ResolvedProvider:
+    alias: str
+    model: str
+    api_base: str
+    api_key_env: str
+    wire: str
+    pricing: dict[str, float] | None
+    pricing_status: str
+    stored_key: str | None
+    max_concurrency: int
+    slot_key: str
+
+
+def _resolve_provider_bundle(spec: RunSpec) -> ResolvedProvider:
+    """Resolve provider strictly via ModelRegistry (never silently fall back to DeepSeek)."""
     registry = ModelRegistry(workspace=spec.workdir)
     prof = None
     if spec.model:
@@ -191,26 +205,66 @@ def _resolve_provider_bundle(spec: RunSpec) -> tuple[str, str, str, str, dict[st
 
     if prof is not None:
         model = prof.model if (not spec.model or spec.model == prof.alias) else spec.model
-        api_base = spec.api_base or prof.api_base
+        api_base = (spec.api_base or prof.api_base).rstrip("/")
         wire = spec.provider_wire or prof.protocol
         api_key_env = spec.api_key_env or prof.api_key_env
         stored_key = registry.resolve_api_key(prof)
         if not api_key_env and stored_key:
             api_key_env = "RILL_CUSTOM_API_KEY"
-        pricing = spec.pricing_per_token or prof.pricing_per_token()
-        return model, api_base, api_key_env, wire, pricing, stored_key
+        if spec.pricing_per_token is not None:
+            pricing = spec.pricing_per_token
+            pricing_status = "free" if all(float(v) == 0.0 for v in pricing.values()) else "complete"
+        else:
+            pricing = prof.pricing_per_token()
+            pricing_status = prof.pricing_status
+        return ResolvedProvider(
+            alias=prof.alias,
+            model=model,
+            api_base=api_base,
+            api_key_env=api_key_env,
+            wire=wire,
+            pricing=pricing,
+            pricing_status=pricing_status,
+            stored_key=stored_key,
+            max_concurrency=max(1, int(prof.max_concurrency)),
+            slot_key=prof.alias,
+        )
 
-    preset = PROVIDER_PRESETS.get(spec.provider_preset.lower(), PROVIDER_PRESETS["deepseek"])
-    model = spec.model or preset["default_model"]
-    api_base = spec.api_base or preset["api_base"]
-    api_key_env = spec.api_key_env or preset["api_key_env"]
-    wire = spec.provider_wire or preset["provider"]
-    return model, api_base, api_key_env, wire, spec.pricing_per_token, None
+    # Allow explicit ad-hoc api_base only when caller explicitly provides endpoint parameters
+    if spec.api_base:
+        model = spec.model or spec.provider_preset
+        if not model:
+            raise ValueError("Explicit api_base requires --model to be specified")
+        pricing = spec.pricing_per_token
+        pricing_status = (
+            ("free" if all(float(v) == 0.0 for v in pricing.values()) else "complete")
+            if pricing is not None
+            else "unknown"
+        )
+        return ResolvedProvider(
+            alias=spec.provider_preset or "custom",
+            model=model,
+            api_base=spec.api_base.rstrip("/"),
+            api_key_env=spec.api_key_env or "",
+            wire=spec.provider_wire or "openai-chat",
+            pricing=pricing,
+            pricing_status=pricing_status,
+            stored_key=None,
+            max_concurrency=3,
+            slot_key=(spec.provider_preset or "custom"),
+        )
+
+    requested = spec.provider_preset or spec.model or "(empty)"
+    available = sorted(registry.list_models().keys())
+    raise ValueError(
+        f"Unknown model or provider {requested!r}. Registered aliases: {available}. "
+        "Add a custom endpoint via `rill models add` or pass explicit --api-base."
+    )
 
 
 def _resolve_provider(spec: RunSpec) -> tuple[str, str, str, str]:
-    model, api_base, api_key_env, wire, _pricing, _key = _resolve_provider_bundle(spec)
-    return model, api_base, api_key_env, wire
+    rp = _resolve_provider_bundle(spec)
+    return rp.model, rp.api_base, rp.api_key_env, rp.wire
 
 
 def _compose_prompt(spec: RunSpec, modules: dict[str, Any]) -> str:
@@ -358,10 +412,14 @@ def _run_local(spec: RunSpec) -> dict[str, Any]:
     sess_dir = Path(spec.session_dir).resolve() if spec.session_dir else (workdir / ".rill" / f"sess-{uuid.uuid4().hex[:8]}")
     sess_dir.mkdir(parents=True, exist_ok=True)
 
-    model, api_base, api_key_env, wire, pricing, stored_key = _resolve_provider_bundle(spec)
+    rp = _resolve_provider_bundle(spec)
+    model, api_base, api_key_env, wire = rp.model, rp.api_base, rp.api_key_env, rp.wire
+    pricing, pricing_status, stored_key = rp.pricing, rp.pricing_status, rp.stored_key
+    effective_concurrency = min(max(1, int(spec.features.max_subagent_concurrency)), rp.max_concurrency)
+    spec.features.max_subagent_concurrency = effective_concurrency
     if api_key_env and stored_key and not os.environ.get(api_key_env):
         os.environ[api_key_env] = stored_key
-    is_glm = ("bigmodel.cn" in api_base) or ("z.ai" in api_base) or model.lower().startswith("glm-")
+    use_rate_guard = rp.max_concurrency <= 1 or ("bigmodel.cn" in api_base) or ("z.ai" in api_base)
 
     cfg = {
         "model": model,
@@ -369,7 +427,8 @@ def _run_local(spec: RunSpec) -> dict[str, Any]:
         "provider": wire,
         "api_key_env": api_key_env,
         "auth": "api_key",
-        **({"pricing_per_token": pricing} if pricing else {}),
+        "pricing_status": pricing_status,
+        **({"pricing_per_token": pricing} if pricing is not None else {}),
         "stream": True,
         "reasoning_effort": spec.reasoning_effort,
         "workdir": str(workdir),
@@ -423,7 +482,8 @@ def _run_local(spec: RunSpec) -> dict[str, Any]:
                 "provider": wire,
                 "api_key_env": api_key_env,
                 "auth": "api_key",
-                **({"pricing_per_token": pricing} if pricing else {}),
+                "pricing_status": pricing_status,
+                **({"pricing_per_token": pricing} if pricing is not None else {}),
                 "stream": True,
                 "reasoning_effort": wspec.get("effort", spec.reasoning_effort),
                 "workdir": str(workdir),
@@ -512,7 +572,7 @@ def _run_local(spec: RunSpec) -> dict[str, Any]:
             current_depth=0,
             max_depth=max(1, int(spec.features.max_subagent_depth)),
             max_members=max(1, int(spec.features.max_subagents)),
-            max_concurrency=max(1, int(spec.features.max_subagent_concurrency)),
+            max_concurrency=effective_concurrency,
         )
         agent.register_tool(team_tool_spec(), build_team_tool_handler(team_manager), team_tool_meta())
     modules = _attach_modules(agent, spec)
@@ -520,15 +580,15 @@ def _run_local(spec: RunSpec) -> dict[str, Any]:
     (sess_dir / "prompt.md").write_text(prompt_text, encoding="utf-8")
 
     t0 = time.time()
-    if is_glm:
-        RateLimitGuard.acquire_slot("glm", max_concurrency=1, min_interval_s=2.0)
+    if use_rate_guard:
+        RateLimitGuard.acquire_slot(rp.slot_key, max_concurrency=rp.max_concurrency, min_interval_s=2.0)
     try:
         rc = agent.run()
     finally:
         if team_manager is not None:
             team_manager.shutdown_all()
-        if is_glm:
-            RateLimitGuard.release_slot("glm")
+        if use_rate_guard:
+            RateLimitGuard.release_slot(rp.slot_key)
     elapsed = round(time.time() - t0, 2)
 
     meta_path = sess_dir / ".state" / "meta.json"
@@ -669,9 +729,15 @@ def _run_docker(spec: RunSpec) -> dict[str, Any]:
     sess_dir = Path(spec.session_dir).resolve() if spec.session_dir else (workdir / ".rill" / f"sess-{uuid.uuid4().hex[:8]}")
     sess_dir.mkdir(parents=True, exist_ok=True)
 
-    model, api_base, api_key_env, wire, pricing, stored_key = _resolve_provider_bundle(spec)
-    api_key = os.environ.get(api_key_env, "") or (stored_key or "")
-    is_glm = ("bigmodel.cn" in api_base) or ("z.ai" in api_base) or model.lower().startswith("glm-")
+    rp = _resolve_provider_bundle(spec)
+    model, api_base, api_key_env, wire, pricing, stored_key = (
+        rp.model, rp.api_base, rp.api_key_env, rp.wire, rp.pricing, rp.stored_key
+    )
+    spec.features.max_subagent_concurrency = min(
+        max(1, int(spec.features.max_subagent_concurrency)), rp.max_concurrency
+    )
+    api_key = (os.environ.get(api_key_env, "") if api_key_env else "") or (stored_key or "")
+    use_rate_guard = rp.max_concurrency <= 1 or ("bigmodel.cn" in api_base) or ("z.ai" in api_base)
 
     src_root = Path(__file__).resolve().parent.parent  # .../src
     payload = {
@@ -747,8 +813,8 @@ def _run_docker(spec: RunSpec) -> dict[str, Any]:
         else (max(600, int(spec.max_wall_s) + 120) if spec.max_wall_s else 600)
     )
     t0 = time.time()
-    if is_glm:
-        RateLimitGuard.acquire_slot("glm", max_concurrency=1, min_interval_s=2.0)
+    if use_rate_guard:
+        RateLimitGuard.acquire_slot(rp.slot_key, max_concurrency=rp.max_concurrency, min_interval_s=2.0)
     try:
         if proxy_mgr is not None:
             eff_network, proxy_url = proxy_mgr.start()
@@ -814,8 +880,8 @@ def _run_docker(spec: RunSpec) -> dict[str, Any]:
             except Exception:
                 pass
             proxy_mgr.stop()
-        if is_glm:
-            RateLimitGuard.release_slot("glm")
+        if use_rate_guard:
+            RateLimitGuard.release_slot(rp.slot_key)
     elapsed = round(time.time() - t0, 2)
 
     out_json = sess_dir / "docker_result.json"

@@ -38,6 +38,8 @@ class BudgetLedger:
         max_total_cost_usd: float | None = None,
         hard_limit: bool = True,
     ) -> None:
+        if max_total_cost_usd is not None and float(max_total_cost_usd) < 0.0:
+            raise ValueError("max_total_cost_usd cannot be negative")
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = self._get_lock(self.path)
@@ -194,4 +196,9 @@ class BudgetLedger:
         cap = s["max_total_cost_usd"]
         if cap is None:
             return False
-        return float(s["committed_usd"]) >= float(cap) - 1e-9
+        cap_f = float(cap)
+        committed = float(s["committed_usd"])
+        # Zero budget means free/local models only ($0.00 allowed; any positive spend is exhausted).
+        if cap_f == 0.0:
+            return committed > 1e-9
+        return committed >= cap_f - 1e-9

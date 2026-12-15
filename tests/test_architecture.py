@@ -36,7 +36,8 @@ def _imported_modules(path: Path) -> list[str]:
 def test_single_version_source_and_pyproject_extras() -> None:
     assert rill.__version__ == __version__
     pyproject = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
-    assert 'name = "rill"' in pyproject
+    assert 'name = "rill-agent"' in pyproject
+    assert 'rill = "rill.cli:main"' in pyproject
     assert 'dynamic = ["version"]' in pyproject
     assert 'attr = "rill._version.__version__"' in pyproject
     assert 'mcp = [' in pyproject

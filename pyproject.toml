@@ -3,7 +3,7 @@ requires = ["setuptools>=68.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "rill"
+name = "rill-agent"
 dynamic = ["version"]
 description = "Minimal-intrusion autonomous agent runtime with versioned goals, self-organizing teams, and optional security packs"
 readme = "README.md"

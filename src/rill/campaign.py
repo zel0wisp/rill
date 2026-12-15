@@ -267,8 +267,10 @@ class CampaignWatchdog:
 
             self._write_status(state="healthy", idle_s=round(idle_s, 1))
 
-            if total_cost >= self.max_total_cost_usd:
-                self._kill_active(f"global cost ceiling reached (${total_cost:.4f} >= ${self.max_total_cost_usd:.2f})")
+            if (self.max_total_cost_usd == 0.0 and total_cost > 1e-9) or (
+                self.max_total_cost_usd > 0.0 and total_cost >= self.max_total_cost_usd
+            ):
+                self._kill_active(f"global cost ceiling reached (${total_cost:.4f} / ${self.max_total_cost_usd:.4f})")
                 return
 
             if idle_s >= self.stall_timeout_s:
@@ -390,9 +392,14 @@ def run_campaign(cfg: CampaignConfig) -> dict[str, Any]:
             final_status = "completed_wall_budget"
             stop_reason = f"remaining wall-clock time {remaining_wall:.0f}s < 90s"
             break
-        if remaining_cost <= 0.02:
+        if cfg.max_total_cost_usd == 0.0:
+            if (total_parent_cost + sub_spent) > 1e-9:
+                final_status = "completed_cost_budget"
+                stop_reason = f"zero-budget ceiling exceeded (${total_parent_cost + sub_spent:.4f} > $0.00)"
+                break
+        elif remaining_cost <= 1e-9:
             final_status = "completed_cost_budget"
-            stop_reason = f"global cost ceiling reached (${total_parent_cost + sub_spent:.4f} / ${cfg.max_total_cost_usd:.2f})"
+            stop_reason = f"global cost ceiling reached (${total_parent_cost + sub_spent:.4f} / ${cfg.max_total_cost_usd:.4f})"
             break
 
         before_snap = _ledger_snapshot(host_ledger)
@@ -469,7 +476,7 @@ def run_campaign(cfg: CampaignConfig) -> dict[str, Any]:
             reasoning_effort=cfg.reasoning_effort,
             max_turns=cfg.wave_max_turns,
             max_wall_s=wave_wall_s,
-            max_cost_usd=max(0.05, remaining_cost),
+            max_cost_usd=max(0.0, remaining_cost),
             bash_timeout_s=45,
             subagent_timeout_s=300,
             sandbox=cfg.sandbox,

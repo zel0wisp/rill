@@ -83,15 +83,17 @@ def test_custom_model_registry_and_runner_resolution(tmp_path: Path, monkeypatch
 
     # Runner seamlessly resolves custom alias + pricing_per_token
     spec = RunSpec(task="hello", workdir=ws, provider_preset="qwen-coder")
-    model, api_base, api_key_env, wire, pricing, stored_key = _resolve_provider_bundle(spec)
-    assert model == "qwen3-coder-plus"
-    assert api_base == "https://dashscope.aliyuncs.com/compatible-mode/v1"
-    assert wire == "openai-chat"
-    assert api_key_env == "RILL_CUSTOM_API_KEY"
-    assert stored_key == "demo-local-credential-value"
-    assert pricing is not None
-    assert abs(pricing["input"] - 0.50 / 1_000_000) < 1e-12
-    assert abs(pricing["output"] - 1.50 / 1_000_000) < 1e-12
+    rp = _resolve_provider_bundle(spec)
+    assert rp.model == "qwen3-coder-plus"
+    assert rp.api_base == "https://dashscope.aliyuncs.com/compatible-mode/v1"
+    assert rp.wire == "openai-chat"
+    assert rp.api_key_env == "RILL_CUSTOM_API_KEY"
+    assert rp.stored_key == "demo-local-credential-value"
+    assert rp.pricing_status == "complete"
+    assert rp.pricing is not None
+    assert abs(rp.pricing["input"] - 0.50 / 1_000_000) < 1e-12
+    assert abs(rp.pricing["output"] - 1.50 / 1_000_000) < 1e-12
+    assert rp.max_concurrency == 2
 
     # Workspace-defined custom model requires trust before becoming active
     (ws / ".rill").mkdir(parents=True, exist_ok=True)

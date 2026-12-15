@@ -137,7 +137,7 @@ def init_user_config(home: Path | None = None) -> dict[str, str]:
     if not cfg_path.exists():
         _atomic_write_json(cfg_path, dict(CONFIG_DEFAULTS))
     if not models_path.exists():
-        _atomic_write_json(models_path, {"default": "deepseek", "models": {}})
+        _atomic_write_json(models_path, {"models": {}})
     if not trust_path.exists():
         _atomic_write_json(trust_path, {"workspaces": {}})
     return {
@@ -153,6 +153,8 @@ def init_user_config(home: Path | None = None) -> dict[str, str]:
 def save_user_config_value(key: str, value: Any, *, home: Path | None = None) -> dict[str, Any]:
     if key not in CONFIG_DEFAULTS:
         raise ValueError(f"Unknown config key {key!r}. Supported keys: {sorted(CONFIG_DEFAULTS)}")
+    if key == "max_total_cost_usd" and float(value) < 0:
+        raise ValueError("max_total_cost_usd cannot be negative")
     base = Path(home) if home is not None else get_rill_home()
     cfg_path = base / "config.json"
     data = _load_json_dict(cfg_path)
@@ -216,10 +218,14 @@ def resolve_config(
         raw = env_map.get(env_key)
         if raw is not None and str(raw).strip() != "":
             try:
-                values[cfg_key] = caster(raw)
+                parsed_val = caster(raw)
+                if cfg_key == "max_total_cost_usd" and float(parsed_val) < 0:
+                    raise ValueError("RILL_MAX_TOTAL_COST cannot be negative")
+                values[cfg_key] = parsed_val
                 sources[cfg_key] = f"env:{env_key}"
             except ValueError:
-                pass
+                if cfg_key == "max_total_cost_usd":
+                    raise
 
     return {
         "values": values,

@@ -36,17 +36,28 @@ def _coerce_config_value(key: str, raw: str) -> Any:
     return raw
 
 
+def _resolve_budget_cap(cli_value: float | None, cfg_values: dict[str, Any], *, fallback: float) -> float:
+    """Resolve USD budget cap without ever treating explicit 0.0 as falsy."""
+    raw = cli_value if cli_value is not None else cfg_values.get("max_total_cost_usd")
+    val = float(fallback) if raw is None else float(raw)
+    if val < 0.0:
+        raise SystemExit("Budget cap (--max-total-cost / RILL_MAX_TOTAL_COST) cannot be negative.")
+    return val
+
+
 def _cmd_run(args: argparse.Namespace) -> int:
     workdir = Path(args.workdir)
     cfg = resolve_config(workspace=workdir)["values"]
     profile_name = args.profile or str(cfg.get("profile") or "security")
     mode = args.mode or str(cfg.get("mode") or "audit")
-    model_or_provider = args.model or args.provider or str(cfg.get("default_model") or "deepseek")
+    default_model = str(cfg.get("default_model") or "deepseek")
+    provider_preset = args.provider or args.model or default_model
     sandbox = args.sandbox or str(cfg.get("sandbox") or "local")
     docker_image = args.docker_image or str(cfg.get("docker_image") or "rill-sandbox:latest")
     airgap = bool(args.airgap or cfg.get("airgap"))
-    max_turns = args.max_turns if args.max_turns is not None else int(cfg.get("max_turns") or 30)
-    max_cost = args.max_total_cost if args.max_total_cost is not None else float(cfg.get("max_total_cost_usd") or 0.40)
+    raw_turns = args.max_turns if args.max_turns is not None else cfg.get("max_turns")
+    max_turns = int(raw_turns) if raw_turns is not None else 30
+    max_cost = _resolve_budget_cap(args.max_total_cost, cfg, fallback=0.40)
 
     feat, _ = resolve_profile(
         profile_name,
@@ -75,7 +86,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
         workdir=workdir,
         session_dir=Path(args.session_dir) if args.session_dir else None,
         mode=mode,
-        provider_preset=args.provider or model_or_provider,
+        provider_preset=provider_preset,
         model=args.model,
         reasoning_effort=args.effort or str(cfg.get("effort") or "medium"),
         max_turns=max_turns,
@@ -94,7 +105,11 @@ def _cmd_run(args: argparse.Namespace) -> int:
         memory_path=Path(args.memory_file) if args.memory_file else None,
         profile=profile_name,
     )
-    res = run_agent(spec)
+    try:
+        res = run_agent(spec)
+    except ValueError as exc:
+        print(f"Configuration error: {exc}", file=sys.stderr)
+        return 2
     print(json.dumps({k: v for k, v in res.items() if k != "reply"}, indent=2, ensure_ascii=False))
     if res.get("reply"):
         print("\n--- FINAL REPLY ---\n")
@@ -104,24 +119,35 @@ def _cmd_run(args: argparse.Namespace) -> int:
 
 def _cmd_campaign(args: argparse.Namespace) -> int:
     workdir = Path(args.workdir)
-    cfg_vals = resolve_config(workspace=workdir)["values"]
+    cfg_bundle = resolve_config(workspace=workdir)
+    cfg_vals = cfg_bundle["values"]
+    cfg_sources = cfg_bundle["sources"]
     profile_name = args.profile or str(cfg_vals.get("profile") or "security")
     airgap = False if args.allow_unrestricted_egress else bool(args.airgap or args.egress_allow or cfg_vals.get("airgap"))
+    default_model = str(cfg_vals.get("default_model") or "deepseek")
+    provider_preset = args.provider or args.model or default_model
+    # Follow unified budget config when set by user/workspace/env; otherwise use campaign default ($2.50)
+    if args.max_total_cost is not None:
+        max_cost = _resolve_budget_cap(args.max_total_cost, cfg_vals, fallback=2.50)
+    elif cfg_sources.get("max_total_cost_usd") != "default":
+        max_cost = _resolve_budget_cap(None, cfg_vals, fallback=2.50)
+    else:
+        max_cost = 2.50
 
     cfg = CampaignConfig(
         task=args.task,
         workdir=workdir,
         campaign_dir=Path(args.out_dir),
-        mode=args.mode,
-        provider_preset=args.provider or str(cfg_vals.get("default_model") or "deepseek"),
+        mode=args.mode or str(cfg_vals.get("mode") or "audit"),
+        provider_preset=provider_preset,
         model=args.model,
-        reasoning_effort=args.effort,
-        sandbox=args.sandbox,
+        reasoning_effort=args.effort or str(cfg_vals.get("effort") or "medium"),
+        sandbox=args.sandbox or "docker",
         docker_image=args.docker_image or str(cfg_vals.get("docker_image") or "rill-sandbox:latest"),
         docker_egress_allowlist=(list(args.egress_allow or []) if airgap else None),
         extra_mounts=args.extra_mount or [],
         max_total_wall_s=args.max_total_wall_s,
-        max_total_cost_usd=args.max_total_cost,
+        max_total_cost_usd=max_cost,
         wave_max_wall_s=args.wave_max_wall_s,
         wave_max_turns=(args.wave_max_turns if (args.wave_max_turns and args.wave_max_turns > 0) else None),
         max_waves=args.max_waves,
@@ -136,7 +162,11 @@ def _cmd_campaign(args: argparse.Namespace) -> int:
         profile=profile_name,
         memory_path=Path(args.memory_file) if args.memory_file else None,
     )
-    summary = run_campaign(cfg)
+    try:
+        summary = run_campaign(cfg)
+    except ValueError as exc:
+        print(f"Configuration error: {exc}", file=sys.stderr)
+        return 2
     print(json.dumps(summary, indent=2, ensure_ascii=False))
     return 0
 
@@ -178,9 +208,22 @@ def _cmd_models(args: argparse.Namespace) -> int:
 
     if action == "add":
         pricing = None
-        if args.input_price is not None or args.output_price is not None:
-            inp = float(args.input_price or 0.0)
-            out = float(args.output_price or 0.0)
+        has_in = args.input_price is not None
+        has_out = args.output_price is not None
+        if args.free and (has_in or has_out or args.cached_price is not None):
+            print("Cannot combine --free with explicit token prices.", file=sys.stderr)
+            return 2
+        if has_in != has_out:
+            print(
+                "Partial pricing is not allowed on `rill models add` (prevents cost underestimation). "
+                "Provide both --input-price and --output-price, pass --free for zero-cost local models, "
+                "or omit both for unknown pricing.",
+                file=sys.stderr,
+            )
+            return 2
+        if has_in and has_out:
+            inp = float(args.input_price)
+            out = float(args.output_price)
             cached = float(args.cached_price) if args.cached_price is not None else inp
             pricing = {"input": inp, "cached_input": cached, "output": out}
         prof = reg.add_model(
@@ -191,6 +234,7 @@ def _cmd_models(args: argparse.Namespace) -> int:
             api_key_env=args.api_key_env or "",
             api_key_value=args.api_key,
             pricing_per_1m=pricing,
+            free=bool(args.free),
             max_concurrency=args.max_concurrency,
             default_effort=args.effort,
             description=args.description or "",
@@ -240,6 +284,14 @@ def _cmd_config(args: argparse.Namespace) -> int:
             print(f"Unknown key {args.key!r}. Supported: {', '.join(sorted(CONFIG_DEFAULTS))}", file=sys.stderr)
             return 1
         val = _coerce_config_value(args.key, args.value)
+        if args.key == "default_model":
+            reg = ModelRegistry(workspace=ws)
+            if reg.get(str(val)) is None:
+                print(
+                    f"Unknown model alias {val!r}. Available: {', '.join(sorted(reg.list_models().keys()))}",
+                    file=sys.stderr,
+                )
+                return 1
         updated = save_user_config_value(args.key, val)
         print(json.dumps({"ok": True, "key": args.key, "value": val, "user_config": updated}, indent=2, ensure_ascii=False))
         return 0
@@ -289,7 +341,7 @@ def _cmd_ui(args: argparse.Namespace) -> int:
     except ImportError:
         print(
             "Rill Workbench UI dependencies are optional and not installed.\n"
-            'Install them with: pip install "rill[ui]"  (or pip install -e ".[ui]")',
+            'Install them with: pip install "rill-agent[ui]"  (or pip install -e ".[ui]")',
             file=sys.stderr,
         )
         return 2
@@ -345,18 +397,18 @@ def main(argv: list[str] | None = None) -> int:
     p_camp.add_argument("--task", required=True, help="Mission prompt")
     p_camp.add_argument("--workdir", default=".")
     p_camp.add_argument("--out-dir", default="runs/campaign_latest")
-    p_camp.add_argument("--mode", choices=["ctf", "audit"], default="audit")
+    p_camp.add_argument("--mode", choices=["ctf", "audit"], default=None)
     p_camp.add_argument("--provider", default=None)
     p_camp.add_argument("--model", default=None)
-    p_camp.add_argument("--effort", default="medium")
-    p_camp.add_argument("--sandbox", choices=["local", "docker"], default="docker")
+    p_camp.add_argument("--effort", default=None)
+    p_camp.add_argument("--sandbox", choices=["local", "docker"], default=None)
     p_camp.add_argument("--docker-image", default=None)
     p_camp.add_argument("--airgap", action="store_true")
     p_camp.add_argument("--egress-allow", action="append", default=[])
     p_camp.add_argument("--allow-unrestricted-egress", action="store_true")
     p_camp.add_argument("--extra-mount", action="append", default=[])
     p_camp.add_argument("--max-total-wall-s", type=int, default=18000)
-    p_camp.add_argument("--max-total-cost", type=float, default=2.50)
+    p_camp.add_argument("--max-total-cost", type=float, default=None, help="Global USD ceiling (inherits RILL_MAX_TOTAL_COST / config; 0 = free models only)")
     p_camp.add_argument("--wave-max-wall-s", type=int, default=3600)
     p_camp.add_argument("--wave-max-turns", type=int, default=None)
     p_camp.add_argument("--max-waves", type=int, default=24)
@@ -390,9 +442,10 @@ def main(argv: list[str] | None = None) -> int:
     pm_add.add_argument("--protocol", choices=list(SUPPORTED_PROTOCOLS), default="openai-chat")
     pm_add.add_argument("--api-key-env", default="", help="Env var holding the API key (recommended)")
     pm_add.add_argument("--api-key", default=None, help="Optional API key stored locally in ~/.rill/credentials.json")
-    pm_add.add_argument("--input-price", type=float, default=None, help="Optional USD per 1M input tokens")
-    pm_add.add_argument("--cached-price", type=float, default=None, help="Optional USD per 1M cached input tokens")
-    pm_add.add_argument("--output-price", type=float, default=None, help="Optional USD per 1M output tokens")
+    pm_add.add_argument("--input-price", type=float, default=None, help="Optional USD per 1M input tokens (pair with --output-price)")
+    pm_add.add_argument("--cached-price", type=float, default=None, help="Optional USD per 1M cached input tokens (defaults to --input-price)")
+    pm_add.add_argument("--output-price", type=float, default=None, help="Optional USD per 1M output tokens (pair with --input-price)")
+    pm_add.add_argument("--free", action="store_true", help="Explicitly mark model as $0/token free/local model (cost_known=true)")
     pm_add.add_argument("--max-concurrency", type=int, default=3)
     pm_add.add_argument("--effort", default="medium")
     pm_add.add_argument("--description", default="")
