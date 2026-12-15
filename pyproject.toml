@@ -1,0 +1,42 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "rill-agent"
+dynamic = ["version"]
+description = "Minimal-intrusion autonomous agent runtime with versioned goals, self-organizing teams, and optional security packs"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+dependencies = [
+    "requests>=2.31.0",
+]
+
+[project.optional-dependencies]
+mcp = [
+    "mcp>=1.2.0",
+]
+ui = [
+    "fastapi>=0.115.0",
+    "uvicorn>=0.32.0",
+]
+dev = [
+    "pytest>=8.0.0",
+]
+
+[project.scripts]
+rill = "rill.cli:main"
+
+[tool.setuptools.dynamic]
+version = { attr = "rill._version.__version__" }
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+"rill.runtime" = ["prompt.md"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
