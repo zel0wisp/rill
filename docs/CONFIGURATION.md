@@ -65,7 +65,8 @@ rill models remove qwen-coder
   - `free`: Explicitly marked `--free` (or both input and output explicitly `0`) → `$0.00`, `cost_known=true`.
   - `partial`: Only one side present (rejected by `rill models add`; if hand-edited in `models.json`, treated as `cost_known=false` so missing output/input costs are never silently billed at `$0`).
   - `unknown`: No pricing configured → `cost_known=false`.
-- **Zero-Budget Semantics (`--max-total-cost 0` / `RILL_MAX_TOTAL_COST=0`)**: Setting budget to `0` means **zero paid spend allowed** (free/local models with `$0.00` cost may run; any positive USD spend or reservation is blocked immediately). Zero is never replaced with a paid default, and negative caps are rejected.
+- **Provider selection**: `--provider` selects a registered endpoint by alias. With an explicit provider, `--model` can specify an API model ID on that endpoint. An override does not inherit the price of a different model. Without a provider, use a registered alias or a unique model ID. If multiple endpoints serve that ID, specify `--provider`.
+- **Zero budget** (`--max-total-cost 0` / `RILL_MAX_TOTAL_COST=0`): Only explicitly free models are eligible. Paid, unknown and partial prices are rejected before a request. Use `--profile neutral` or `objective` without a separate verifier. An unpriced local endpoint must also be marked free. Negative caps are rejected.
 - **Model Concurrency Enforcement (`--max-concurrency N`)**: Enforced across local/Docker `RateLimitGuard` (for `max_concurrency <= 1`), native `TeamManager` (`min(team_concurrency, model.max_concurrency)`), and batch sub-agent execution (`spawn_subagent_batch`).
 
 ## 4. Environment Diagnostics

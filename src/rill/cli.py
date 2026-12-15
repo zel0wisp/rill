@@ -51,7 +51,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
     profile_name = args.profile or str(cfg.get("profile") or "security")
     mode = args.mode or str(cfg.get("mode") or "audit")
     default_model = str(cfg.get("default_model") or "deepseek")
-    provider_preset = args.provider or args.model or default_model
+    provider_preset = args.provider or (None if args.model else default_model)
     sandbox = args.sandbox or str(cfg.get("sandbox") or "local")
     docker_image = args.docker_image or str(cfg.get("docker_image") or "rill-sandbox:latest")
     airgap = bool(args.airgap or cfg.get("airgap"))
@@ -125,7 +125,7 @@ def _cmd_campaign(args: argparse.Namespace) -> int:
     profile_name = args.profile or str(cfg_vals.get("profile") or "security")
     airgap = False if args.allow_unrestricted_egress else bool(args.airgap or args.egress_allow or cfg_vals.get("airgap"))
     default_model = str(cfg_vals.get("default_model") or "deepseek")
-    provider_preset = args.provider or args.model or default_model
+    provider_preset = args.provider or (None if args.model else default_model)
     # Follow unified budget config when set by user/workspace/env; otherwise use campaign default ($2.50)
     if args.max_total_cost is not None:
         max_cost = _resolve_budget_cap(args.max_total_cost, cfg_vals, fallback=2.50)

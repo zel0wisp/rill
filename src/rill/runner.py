@@ -122,7 +122,7 @@ class RunSpec:
     session_dir: Path | None = None
     focus_subdir: str | None = None
     mode: str = "ctf"  # "ctf" | "audit"
-    provider_preset: str = "deepseek"
+    provider_preset: str | None = None
     model: str | None = None
     api_base: str | None = None
     api_key_env: str | None = None
@@ -195,16 +195,31 @@ class ResolvedProvider:
 
 
 def _resolve_provider_bundle(spec: RunSpec) -> ResolvedProvider:
-    """Resolve provider strictly via ModelRegistry (never silently fall back to DeepSeek)."""
+    """Validate the resolved rate before local startup or Docker dispatch."""
+    rp = _select_provider(spec)
+    cap = spec.max_cost_usd
+    if cap is None and spec.features.enable_subagent:
+        cap = spec.features.max_total_cost_usd
+    if cap == 0:
+        if rp.pricing_status != "free":
+            raise ValueError(f"Zero budget requires an explicitly free model. {rp.alias!r} is {rp.pricing_status}.")
+        if spec.features.verifier:
+            raise ValueError("Zero budget cannot authorize a separately priced verifier. Use a profile without verification.")
+    return rp
+
+
+def _select_provider(spec: RunSpec) -> ResolvedProvider:
+    """An explicit provider owns the endpoint, even when other providers offer the same ID."""
     registry = ModelRegistry(workspace=spec.workdir)
-    prof = None
-    if spec.model:
-        prof = registry.get(spec.model)
-    if prof is None and spec.provider_preset:
-        prof = registry.get(spec.provider_preset)
+    if spec.provider_preset:
+        prof = registry.get(spec.provider_preset, alias_only=True)
+    elif spec.api_base:
+        prof = None
+    else:
+        prof = registry.get(spec.model or registry.get_default_alias(), require_unique=True)
 
     if prof is not None:
-        model = prof.model if (not spec.model or spec.model == prof.alias) else spec.model
+        model = prof.model if not spec.provider_preset or not spec.model or spec.model == prof.alias else spec.model
         api_base = (spec.api_base or prof.api_base).rstrip("/")
         wire = spec.provider_wire or prof.protocol
         api_key_env = spec.api_key_env or prof.api_key_env
@@ -212,8 +227,10 @@ def _resolve_provider_bundle(spec: RunSpec) -> ResolvedProvider:
         if not api_key_env and stored_key:
             api_key_env = "RILL_CUSTOM_API_KEY"
         if spec.pricing_per_token is not None:
-            pricing = spec.pricing_per_token
-            pricing_status = "free" if all(float(v) == 0.0 for v in pricing.values()) else "complete"
+            pricing, pricing_status = _explicit_pricing(spec.pricing_per_token)
+        elif model != prof.model or api_base != prof.api_base.rstrip("/"):
+            # An endpoint can serve multiple models with different prices.
+            pricing, pricing_status = None, "unknown"
         else:
             pricing = prof.pricing_per_token()
             pricing_status = prof.pricing_status
@@ -235,12 +252,7 @@ def _resolve_provider_bundle(spec: RunSpec) -> ResolvedProvider:
         model = spec.model or spec.provider_preset
         if not model:
             raise ValueError("Explicit api_base requires --model to be specified")
-        pricing = spec.pricing_per_token
-        pricing_status = (
-            ("free" if all(float(v) == 0.0 for v in pricing.values()) else "complete")
-            if pricing is not None
-            else "unknown"
-        )
+        pricing, pricing_status = _explicit_pricing(spec.pricing_per_token)
         return ResolvedProvider(
             alias=spec.provider_preset or "custom",
             model=model,
@@ -260,6 +272,14 @@ def _resolve_provider_bundle(spec: RunSpec) -> ResolvedProvider:
         f"Unknown model or provider {requested!r}. Registered aliases: {available}. "
         "Add a custom endpoint via `rill models add` or pass explicit --api-base."
     )
+
+
+def _explicit_pricing(rates: dict[str, float] | None) -> tuple[dict[str, float] | None, str]:
+    if not rates:
+        return None, "unknown"
+    if not {"input", "output"}.issubset(rates):
+        return None, "partial"
+    return rates, "free" if all(float(v) == 0.0 for v in rates.values()) else "complete"
 
 
 def _resolve_provider(spec: RunSpec) -> tuple[str, str, str, str]:
@@ -342,11 +362,11 @@ def _attach_modules(agent: Agent, spec: RunSpec) -> dict[str, Any]:
         agent.extra_env.update(smap_mod.env_vars())
     if ab.enable_subagent and not spec.enable_team_tool:
         # Single-entry rule: when native `team` tool is enabled, do NOT expose duplicate CLI subagent instructions
-        model, _, _, _ = _resolve_provider(spec)
+        resolved = _resolve_provider_bundle(spec)
         sub_mod = SubAgentCoordinatorModule(
             agent.h,
-            provider_preset=spec.provider_preset,
-            model=model,
+            provider_preset=resolved.alias,
+            model=resolved.model,
             max_subagents=ab.max_subagents,
             max_total_cost_usd=ab.max_total_cost_usd,
             max_depth=ab.max_subagent_depth,
@@ -527,7 +547,7 @@ def _run_local(spec: RunSpec) -> dict[str, Any]:
                 workdir=workdir,
                 session_dir=child_dir,
                 mode=spec.mode,
-                provider_preset=spec.provider_preset,
+                provider_preset=rp.alias,
                 model=model,
                 api_base=api_base,
                 api_key_env=api_key_env,
@@ -746,7 +766,7 @@ def _run_docker(spec: RunSpec) -> dict[str, Any]:
         "session_dir": "/session",
         "focus_subdir": spec.focus_subdir,
         "mode": spec.mode,
-        "provider_preset": spec.provider_preset,
+        "provider_preset": rp.alias,
         "model": model,
         "api_base": api_base,
         "api_key_env": api_key_env,

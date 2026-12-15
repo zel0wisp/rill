@@ -42,7 +42,7 @@ class CampaignConfig:
     workdir: Path
     campaign_dir: Path
     mode: str = "audit"
-    provider_preset: str = "deepseek"
+    provider_preset: str | None = None
     model: str | None = None
     reasoning_effort: str = "medium"
     sandbox: str = "docker"  # "docker" | "local"

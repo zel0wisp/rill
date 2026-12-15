@@ -60,7 +60,7 @@ class ModelProfile:
             out = float(self.pricing_per_1m["output"])
             if inp < 0.0 or out < 0.0:
                 return "unknown"
-            if inp == 0.0 and out == 0.0:
+            if inp == 0.0 and out == 0.0 and not self.pricing_per_1m.get("cached_input"):
                 return "free"
             return "complete"
         if has_in or has_out or ("cached_input" in self.pricing_per_1m):
@@ -260,7 +260,7 @@ class ModelRegistry:
             _atomic_write_json(self.models_path, store)
         return alias
 
-    def get(self, alias: str) -> ModelProfile | None:
+    def get(self, alias: str, *, alias_only: bool = False, require_unique: bool = False) -> ModelProfile | None:
         key = alias.strip()
         if not key:
             return None
@@ -269,11 +269,15 @@ class ModelRegistry:
         models = self.list_models()
         if key in models:
             return models[key]
-        # Also allow lookup by exact underlying model ID
-        for prof in models.values():
-            if prof.model == key:
-                return prof
-        return None
+        if alias_only:
+            return None
+        matches = [prof for prof in models.values() if prof.model == key]
+        if len(matches) > 1:
+            if not require_unique:
+                return None
+            aliases = ", ".join(sorted(p.alias for p in matches))
+            raise ValueError(f"Ambiguous model ID {key!r}. Select --provider from: {aliases}")
+        return matches[0] if matches else None
 
     def add_model(
         self,
