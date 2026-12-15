@@ -136,7 +136,7 @@ def test_workbench_health_doctor_config_trust_and_models_without_secret_leak(tmp
     app = create_workbench_app(service=RillService(home=home))
     with _live_workbench_server(app) as base:
         h = requests.get(f"{base}/api/v1/health", timeout=5).json()
-        assert h["ok"] is True and h["auth_required"] is False and h["static_ui_ready"] is False
+        assert h["ok"] is True and h["auth_required"] is False and h["static_ui_ready"] is True
 
         # Add custom model with secret key and verify secret NEVER leaks in GET /models
         secret_val = "sk-workbench-secret-do-not-leak-999"
@@ -580,3 +580,16 @@ def test_workbench_static_spa_mounting_and_api_priority(tmp_path: Path, monkeypa
         assert "RILL_WORKBENCH_SPA" in requests.get(f"{base}/tasks/run-abc", timeout=5).text
         assert "console.log('rill')" in requests.get(f"{base}/assets/app.js", timeout=5).text
         assert requests.get(f"{base}/api/v1/nonexistent", timeout=5).status_code == 404
+
+    # Default bundled frontend (src/rill/workbench/static) mounts cleanly out of the box
+    default_app = create_workbench_app(service=RillService(home=home))
+    with _live_workbench_server(default_app) as base:
+        assert requests.get(f"{base}/api/v1/health", timeout=5).json()["static_ui_ready"] is True
+        html = requests.get(f"{base}/", timeout=5).text
+        assert "Rill" in html and "<div id=\"root\"></div>" in html
+
+    # Missing static_dir gracefully falls back to API-only JSON landing
+    api_only_app = create_workbench_app(service=RillService(home=home), static_dir=tmp_path / "no_static")
+    with _live_workbench_server(api_only_app) as base:
+        assert requests.get(f"{base}/api/v1/health", timeout=5).json()["static_ui_ready"] is False
+        assert requests.get(f"{base}/", timeout=5).json()["status"] == "api_ready"

@@ -36,6 +36,7 @@ where = ["src"]
 
 [tool.setuptools.package-data]
 "rill.runtime" = ["prompt.md"]
+"rill.workbench" = ["static/*", "static/assets/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

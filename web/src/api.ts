@@ -1,0 +1,328 @@
+import type {
+  AddModelInput,
+  CreateTaskInput,
+  DoctorResponse,
+  DualGraphDTO,
+  FilePreviewResponse,
+  GoalDocument,
+  GoalSummary,
+  HealthResponse,
+  ModelsListResponse,
+  ResolvedConfigResponse,
+  RillEvent,
+  TaskArtifact,
+  TaskListItem,
+  TaskSnapshot,
+  TeamMember,
+} from "./types";
+
+const TOKEN_KEY = "rill_workbench_token";
+
+export function getStoredToken(): string {
+  try {
+    return localStorage.getItem(TOKEN_KEY) || "";
+  } catch {
+    return "";
+  }
+}
+
+export function setStoredToken(token: string): void {
+  try {
+    if (token.trim()) {
+      localStorage.setItem(TOKEN_KEY, token.trim());
+    } else {
+      localStorage.removeItem(TOKEN_KEY);
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export class ApiError extends Error {
+  status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.status = status;
+  }
+}
+
+async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
+  const token = getStoredToken();
+  const headers = new Headers(init.headers || {});
+  if (token) {
+    headers.set("Authorization", `Bearer ${token}`);
+  }
+  if (init.body && !headers.has("Content-Type")) {
+    headers.set("Content-Type", "application/json");
+  }
+  const resp = await fetch(path, { ...init, headers });
+  const text = await resp.text();
+  let parsed: unknown = null;
+  if (text) {
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      parsed = text;
+    }
+  }
+  if (!resp.ok) {
+    const detail =
+      parsed && typeof parsed === "object" && "detail" in parsed
+        ? String((parsed as { detail: unknown }).detail)
+        : typeof parsed === "string" && parsed.trim()
+          ? parsed
+          : `HTTP ${resp.status}`;
+    throw new ApiError(resp.status, detail);
+  }
+  return parsed as T;
+}
+
+export const api = {
+  health: () => request<HealthResponse>("/api/v1/health"),
+
+  doctor: (workspace?: string) => {
+    const qs = workspace ? `?workspace=${encodeURIComponent(workspace)}` : "";
+    return request<DoctorResponse>(`/api/v1/doctor${qs}`);
+  },
+
+  config: (workspace?: string) => {
+    const qs = workspace ? `?workspace=${encodeURIComponent(workspace)}` : "";
+    return request<ResolvedConfigResponse>(`/api/v1/config${qs}`);
+  },
+
+  updateConfig: (key: string, value: unknown, workspace?: string) => {
+    const qs = workspace ? `?workspace=${encodeURIComponent(workspace)}` : "";
+    return request<{ ok: boolean; key: string; value: unknown }>(`/api/v1/config/${encodeURIComponent(key)}${qs}`, {
+      method: "PUT",
+      body: JSON.stringify({ value }),
+    });
+  },
+
+  grantTrust: (workspace: string, note = "") =>
+    request<{ ok: boolean }>("/api/v1/trust", {
+      method: "POST",
+      body: JSON.stringify({ workspace, note }),
+    }),
+
+  revokeTrust: (workspace: string) =>
+    request<{ ok: boolean; revoked: boolean }>(`/api/v1/trust?workspace=${encodeURIComponent(workspace)}`, {
+      method: "DELETE",
+    }),
+
+  listModels: (workspace?: string) => {
+    const qs = workspace ? `?workspace=${encodeURIComponent(workspace)}` : "";
+    return request<ModelsListResponse>(`/api/v1/models${qs}`);
+  },
+
+  addModel: (payload: AddModelInput, workspace?: string) => {
+    const qs = workspace ? `?workspace=${encodeURIComponent(workspace)}` : "";
+    return request<{ ok: boolean }>(`/api/v1/models${qs}`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  },
+
+  removeModel: (alias: string, workspace?: string) => {
+    const qs = workspace ? `?workspace=${encodeURIComponent(workspace)}` : "";
+    return request<{ ok: boolean; removed: string }>(`/api/v1/models/${encodeURIComponent(alias)}${qs}`, {
+      method: "DELETE",
+    });
+  },
+
+  setDefaultModel: (alias: string, workspace?: string) => {
+    const qs = workspace ? `?workspace=${encodeURIComponent(workspace)}` : "";
+    return request<{ ok: boolean; default: string }>(`/api/v1/models/${encodeURIComponent(alias)}/default${qs}`, {
+      method: "POST",
+    });
+  },
+
+  listTasks: (status?: string, limit = 100) => {
+    const params = new URLSearchParams({ limit: String(limit) });
+    if (status) params.set("status", status);
+    return request<{ count: number; tasks: TaskListItem[] }>(`/api/v1/tasks?${params.toString()}`);
+  },
+
+  createTask: (payload: CreateTaskInput) =>
+    request<{ task_id: string; status: string; session_dir: string }>("/api/v1/tasks", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  getTask: (taskId: string) => request<TaskSnapshot>(`/api/v1/tasks/${encodeURIComponent(taskId)}`),
+
+  getTaskEvents: (taskId: string, afterSeq = 0) =>
+    request<{ task_id: string; count: number; last_seq: number; events: RillEvent[] }>(
+      `/api/v1/tasks/${encodeURIComponent(taskId)}/events?after_seq=${afterSeq}`,
+    ),
+
+  getTaskGraph: (taskId: string) => request<DualGraphDTO>(`/api/v1/tasks/${encodeURIComponent(taskId)}/graph`),
+
+  getTaskGoal: (taskId: string) =>
+    request<{ task_id: string; goal: GoalDocument; summary: GoalSummary }>(
+      `/api/v1/tasks/${encodeURIComponent(taskId)}/goal`,
+    ),
+
+  decideGoal: (taskId: string, approve: boolean, note = "") =>
+    request<{ ok: boolean; task_status: string; objective: string; goal: GoalDocument }>(
+      `/api/v1/tasks/${encodeURIComponent(taskId)}/goal/decision`,
+      {
+        method: "POST",
+        body: JSON.stringify({ approve, note }),
+      },
+    ),
+
+  reviseGoal: (taskId: string, objective?: string, scope?: string[], note = "") =>
+    request<{ ok: boolean; task_status: string; objective: string; goal: GoalDocument }>(
+      `/api/v1/tasks/${encodeURIComponent(taskId)}/goal/revise`,
+      {
+        method: "POST",
+        body: JSON.stringify({
+          ...(objective !== undefined ? { objective } : {}),
+          ...(scope !== undefined ? { scope } : {}),
+          note,
+        }),
+      },
+    ),
+
+  getTaskTeam: (taskId: string) =>
+    request<{ task_id: string; members: TeamMember[]; team_state: Record<string, unknown> | null }>(
+      `/api/v1/tasks/${encodeURIComponent(taskId)}/team`,
+    ),
+
+  steerMember: (taskId: string, member: string, message: string) =>
+    request<{ ok: boolean; name: string; delivered_live: boolean }>(
+      `/api/v1/tasks/${encodeURIComponent(taskId)}/steer`,
+      {
+        method: "POST",
+        body: JSON.stringify({ member, message }),
+      },
+    ),
+
+  stopTask: (taskId: string, reason = "user_requested") =>
+    request<{
+      ok: boolean;
+      task_id: string;
+      status: string;
+      stop_requested: boolean;
+      live_cancelled: boolean;
+      acknowledged: boolean;
+    }>(`/api/v1/tasks/${encodeURIComponent(taskId)}/stop`, {
+      method: "POST",
+      body: JSON.stringify({ reason }),
+    }),
+
+  listArtifacts: (taskId: string) =>
+    request<{ task_id: string; session_dir: string; artifacts: TaskArtifact[] }>(
+      `/api/v1/tasks/${encodeURIComponent(taskId)}/artifacts`,
+    ),
+
+  previewFile: (taskId: string, path: string, root: "workdir" | "session" = "workdir") => {
+    const params = new URLSearchParams({ path, root });
+    return request<FilePreviewResponse>(
+      `/api/v1/tasks/${encodeURIComponent(taskId)}/file?${params.toString()}`,
+    );
+  },
+};
+
+export type SseConnectionState = "connecting" | "live" | "reconnecting" | "closed";
+
+/**
+ * Resilient SSE subscriber backed by `GET /api/v1/tasks/{taskId}/stream`.
+ * Tracks the highest seen `seq` so browser reconnects never duplicate or drop events.
+ */
+export function subscribeTaskStream(
+  taskId: string,
+  options: {
+    afterSeq?: number;
+    onEvent: (ev: RillEvent) => void;
+    onStateChange?: (state: SseConnectionState) => void;
+  },
+): () => void {
+  let closed = false;
+  let cursor = Math.max(0, options.afterSeq || 0);
+  let es: EventSource | null = null;
+  let retryTimer: number | null = null;
+
+  const knownEvents = [
+    "task.created",
+    "task.status_changed",
+    "task.stop_requested",
+    "task.completed",
+    "task.failed",
+    "task.stopped",
+    "turn.started",
+    "turn.finished",
+    "tool.called",
+    "tool.finished",
+    "wave.started",
+    "wave.finished",
+    "goal.initialized",
+    "goal.revised",
+    "goal.criterion_proved",
+    "goal.criterion_failed",
+    "goal.proposal_submitted",
+    "goal.proposal_decided",
+    "goal.blocked",
+    "team.spawned",
+    "team.member_finished",
+    "team.steered",
+    "team.stopped",
+    "budget.settled",
+    "verifier.checked",
+    "stuck.detected",
+    "settlement.started",
+    "settlement.finished",
+    "memory.recorded",
+    "memory.superseded",
+    "evidence.recorded",
+    "graph.updated",
+  ];
+
+  const handleMessage = (raw: MessageEvent) => {
+    if (!raw.data) return;
+    try {
+      const ev = JSON.parse(raw.data) as RillEvent;
+      if (typeof ev.seq === "number" && ev.seq > cursor) {
+        cursor = ev.seq;
+        options.onEvent(ev);
+      }
+    } catch {
+      // ignore malformed frames
+    }
+  };
+
+  const connect = () => {
+    if (closed) return;
+    options.onStateChange?.(cursor > 0 ? "reconnecting" : "connecting");
+    const params = new URLSearchParams({ after_seq: String(cursor), follow: "true" });
+    const token = getStoredToken();
+    if (token) params.set("token", token);
+    const url = `/api/v1/tasks/${encodeURIComponent(taskId)}/stream?${params.toString()}`;
+    es = new EventSource(url);
+
+    es.onopen = () => {
+      if (!closed) options.onStateChange?.("live");
+    };
+    es.onmessage = handleMessage;
+    for (const evType of knownEvents) {
+      es.addEventListener(evType, handleMessage);
+    }
+    es.onerror = () => {
+      if (closed) return;
+      es?.close();
+      es = null;
+      options.onStateChange?.("reconnecting");
+      retryTimer = window.setTimeout(connect, 2000);
+    };
+  };
+
+  connect();
+
+  return () => {
+    closed = true;
+    if (retryTimer !== null) window.clearTimeout(retryTimer);
+    es?.close();
+    es = null;
+    options.onStateChange?.("closed");
+  };
+}
