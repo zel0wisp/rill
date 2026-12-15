@@ -1,0 +1,842 @@
+"""Core Rill runner: wires FreeHand-derived stdlib Agent with toggleable feature modules.
+
+Supports both:
+  - sandbox='local'  : Native Windows (Git Bash / PowerShell) or Linux/macOS execution
+  - sandbox='docker' : Isolated Linux Docker container execution (e.g., python:3.12-slim or n132/arvo:*)
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+import uuid
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlparse
+
+from rill.config.models import ModelRegistry
+from rill.core.budget import BudgetLedger
+from rill.core.goal import GoalStore, build_goal_tool_handler, goal_tool_meta, goal_tool_spec
+from rill.core.outcome import AcceptanceCheck, RunOutcome, evaluate_deliverables
+from rill.core.team import TeamManager, TeammateHandle, build_team_tool_handler, team_tool_meta, team_tool_spec
+from rill.packs.security import SubAgentCoordinatorModule, SurfaceMapModule
+from rill.policies import (
+    CognitiveStateModule,
+    CoverageLedgerModule,
+    IndependentVerifierModule,
+    RateLimitGuard,
+    StuckGuardModule,
+    TierRouterModule,
+)
+from rill.packs.security.hooks import register_security_bash_hooks
+from rill.runtime.agent import Agent
+from rill.runtime.egress_proxy import DockerEgressProxy
+from rill.runtime.win_shell import run_with_tree_timeout
+
+PROMPT_PATH = Path(__file__).resolve().parent / "runtime" / "prompt.md"
+
+PROVIDER_PRESETS: dict[str, dict[str, str]] = {
+    "deepseek": {
+        "api_base": "https://api.deepseek.com/v1",
+        "provider": "openai-chat",
+        "api_key_env": "DEEPSEEK_API_KEY",
+        "default_model": "deepseek-v4-flash",
+    },
+    "bigmodel": {
+        "api_base": "https://open.bigmodel.cn/api/paas/v4",
+        "provider": "openai-chat",
+        "api_key_env": "ZHIPU_API_KEY",
+        "default_model": "glm-5.3-flash",
+    },
+    "glm": {
+        "api_base": "https://open.bigmodel.cn/api/paas/v4",
+        "provider": "openai-chat",
+        "api_key_env": "ZHIPU_API_KEY",
+        "default_model": "glm-5.3-flash",
+    },
+    "openai": {
+        "api_base": "https://api.openai.com/v1",
+        "provider": "openai-responses",
+        "api_key_env": "OPENAI_API_KEY",
+        "default_model": "gpt-6-sol",
+    },
+    "anthropic": {
+        "api_base": "https://api.anthropic.com",
+        "provider": "anthropic",
+        "api_key_env": "ANTHROPIC_API_KEY",
+        "default_model": "claude-sonnet-5-5",
+    },
+}
+
+
+@dataclass
+class FeatureConfig:
+    cognitive_state: bool = False
+    coverage_ledger: bool = False
+    stuck_guard: bool = False
+    verifier: bool = False
+    tier_router: bool = False
+    surface_map: bool = False
+    enable_subagent: bool = False
+    context_pruner: bool = False
+    min_coverage_ratio: float = 0.85
+    recon_turns: int = 2
+    recon_effort: str = "low"
+    deep_effort: str = "medium"
+    max_subagents: int = 8
+    max_total_cost_usd: float = 0.40
+    max_subagent_depth: int = 1
+    max_subagent_concurrency: int = 3
+    stuck_hard_stop_nudges: int = 0
+    stuck_emit_strategy_nudge: bool = True
+
+    def tag(self) -> str:
+        flags = []
+        if self.cognitive_state:
+            flags.append("cog")
+        if self.coverage_ledger:
+            flags.append("cov")
+        if self.stuck_guard:
+            flags.append("stuck")
+        if self.verifier:
+            flags.append("ver")
+        if self.tier_router:
+            flags.append("tier")
+        if self.surface_map:
+            flags.append("map")
+        if self.enable_subagent:
+            flags.append("sub")
+        if self.context_pruner:
+            flags.append("prune")
+        return "+".join(flags) if flags else "vanilla"
+
+
+@dataclass
+class RunSpec:
+    task: str
+    workdir: Path
+    session_dir: Path | None = None
+    focus_subdir: str | None = None
+    mode: str = "ctf"  # "ctf" | "audit"
+    provider_preset: str = "deepseek"
+    model: str | None = None
+    api_base: str | None = None
+    api_key_env: str | None = None
+    provider_wire: str | None = None
+    reasoning_effort: str = "medium"
+    max_turns: int | None = 30
+    max_wall_s: int | None = None
+    max_cost_usd: float | None = None
+    bash_timeout_s: int = 45
+    subagent_timeout_s: int = 300
+    tool_output_max_chars: int = 24000
+    sandbox: str = "local"  # "local" | "docker"
+    docker_image: str = "python:3.12-slim"
+    docker_timeout_s: int | None = None
+    docker_network: str | None = None
+    docker_container_name: str | None = None
+    docker_egress_allowlist: list[str] | None = None  # Non-None enables air-gapped --internal net + allowlist proxy
+    shared_ledger_path: Path | None = None
+    shared_budget_path: Path | None = None
+    pricing_per_token: dict[str, float] | None = None
+    extra_mounts: list[str] = field(default_factory=list)
+    extra_env: dict[str, str] = field(default_factory=dict)
+    shell: str | None = None
+    features: FeatureConfig = field(default_factory=FeatureConfig)
+    verifier_model: str | None = None
+    verifier_api_base: str | None = None
+    verifier_api_key_env: str | None = None
+    acceptance_checks: list[AcceptanceCheck] | None = None
+    settlement_enabled: bool = False
+    settlement_max_turns: int = 4
+    settlement_scope: str = "task_deadline"
+    goal_path: Path | None = None
+    memory_path: Path | None = None
+    enable_goal_tool: bool = False
+    enable_team_tool: bool = False
+    profile: str | None = None
+
+
+def load_dotenv(start_dir: Path | None = None) -> None:
+    """Load key=value pairs from .env if present (never overwrites existing env vars)."""
+    candidates = [Path.cwd() / ".env"]
+    if start_dir:
+        candidates.insert(0, Path(start_dir) / ".env")
+    for env_path in candidates:
+        if not env_path.is_file():
+            continue
+        for raw in env_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            line = raw.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            k = k.strip()
+            v = v.strip().strip('"').strip("'")
+            if k and v and k not in os.environ:
+                os.environ[k] = v
+
+
+def _resolve_provider_bundle(spec: RunSpec) -> tuple[str, str, str, str, dict[str, float] | None, str | None]:
+    """Resolve model, api_base, api_key_env, wire protocol, pricing, and optional stored credential."""
+    registry = ModelRegistry(workspace=spec.workdir)
+    prof = None
+    if spec.model:
+        prof = registry.get(spec.model)
+    if prof is None and spec.provider_preset:
+        prof = registry.get(spec.provider_preset)
+
+    if prof is not None:
+        model = prof.model if (not spec.model or spec.model == prof.alias) else spec.model
+        api_base = spec.api_base or prof.api_base
+        wire = spec.provider_wire or prof.protocol
+        api_key_env = spec.api_key_env or prof.api_key_env
+        stored_key = registry.resolve_api_key(prof)
+        if not api_key_env and stored_key:
+            api_key_env = "RILL_CUSTOM_API_KEY"
+        pricing = spec.pricing_per_token or prof.pricing_per_token()
+        return model, api_base, api_key_env, wire, pricing, stored_key
+
+    preset = PROVIDER_PRESETS.get(spec.provider_preset.lower(), PROVIDER_PRESETS["deepseek"])
+    model = spec.model or preset["default_model"]
+    api_base = spec.api_base or preset["api_base"]
+    api_key_env = spec.api_key_env or preset["api_key_env"]
+    wire = spec.provider_wire or preset["provider"]
+    return model, api_base, api_key_env, wire, spec.pricing_per_token, None
+
+
+def _resolve_provider(spec: RunSpec) -> tuple[str, str, str, str]:
+    model, api_base, api_key_env, wire, _pricing, _key = _resolve_provider_bundle(spec)
+    return model, api_base, api_key_env, wire
+
+
+def _compose_prompt(spec: RunSpec, modules: dict[str, Any]) -> str:
+    base = PROMPT_PATH.read_text(encoding="utf-8").strip()
+    if os.name == "nt" and spec.sandbox == "local":
+        base += (
+            "\n\nEnvironment note: You are running on Windows with bash (Git Bash) and `python` available. "
+            'Use forward slashes or quoted paths in bash commands. For temporary files shared between bash and python, use "$TMPDIR/..." instead of /tmp/....'
+        )
+    if "cognitive" in modules:
+        base += modules["cognitive"].prompt_addon()
+    if "coverage" in modules:
+        base += modules["coverage"].prompt_addon()
+    if "surface_map" in modules:
+        base += modules["surface_map"].prompt_addon()
+    if "subagent" in modules:
+        base += modules["subagent"].prompt_addon()
+    if spec.memory_path is not None:
+        base += (
+            "\n\nRevisable project memory is available at `$RILL_MEMORY_FILE`. "
+            "Inspect or update it via `python -m rill.memory query [--scope SCOPE] [--q TEXT]`, "
+            "`python -m rill.memory record --kind lesson --scope SCOPE --summary ... --assumption ...`, "
+            "or `python -m rill.memory supersede --old-id ID --summary ... --counter-example ...`. "
+            "Treat stored lessons as candidate premises and verify them against current inputs."
+        )
+    return base + "\n"
+
+
+def _attach_modules(agent: Agent, spec: RunSpec) -> dict[str, Any]:
+    ab = spec.features
+    modules: dict[str, Any] = {}
+    workdir = Path(spec.workdir).resolve()
+    # Keep module metadata inside session_dir (outside workdir) so `ls` stays 100% clean
+    meta_dir = agent.h / "rill_meta"
+    meta_dir.mkdir(parents=True, exist_ok=True)
+    agent.extra_env["RILL_META_DIR"] = str(meta_dir)
+    if spec.extra_env:
+        agent.extra_env.update(spec.extra_env)
+
+    if ab.cognitive_state:
+        modules["cognitive"] = CognitiveStateModule(workdir, storage_dir=meta_dir)
+    if ab.coverage_ledger:
+        modules["coverage"] = CoverageLedgerModule(
+            workdir,
+            min_coverage_ratio=ab.min_coverage_ratio,
+            storage_dir=meta_dir,
+        )
+    if ab.stuck_guard:
+        modules["stuck"] = StuckGuardModule(
+            hard_stop_nudges=ab.stuck_hard_stop_nudges,
+            emit_strategy_nudge=ab.stuck_emit_strategy_nudge,
+        )
+    if ab.verifier:
+        modules["verifier"] = IndependentVerifierModule(
+            workdir,
+            model=spec.verifier_model,
+            api_base=spec.verifier_api_base,
+            api_key_env=spec.verifier_api_key_env,
+            budget_ledger=agent.budget_ledger,
+        )
+    if ab.tier_router:
+        modules["tier"] = TierRouterModule(
+            recon_turns=ab.recon_turns,
+            recon_effort=ab.recon_effort,
+            deep_effort=ab.deep_effort,
+            stuck_guard=modules.get("stuck"),
+        )
+    if ab.surface_map:
+        smap_mod = SurfaceMapModule(
+            workdir,
+            focus_subdir=spec.focus_subdir,
+            storage_dir=meta_dir,
+        )
+        modules["surface_map"] = smap_mod
+        agent.extra_env.update(smap_mod.env_vars())
+    if ab.enable_subagent and not spec.enable_team_tool:
+        # Single-entry rule: when native `team` tool is enabled, do NOT expose duplicate CLI subagent instructions
+        model, _, _, _ = _resolve_provider(spec)
+        sub_mod = SubAgentCoordinatorModule(
+            agent.h,
+            provider_preset=spec.provider_preset,
+            model=model,
+            max_subagents=ab.max_subagents,
+            max_total_cost_usd=ab.max_total_cost_usd,
+            max_depth=ab.max_subagent_depth,
+            max_concurrency=ab.max_subagent_concurrency,
+            budget_path=spec.shared_budget_path,
+            ledger_path=spec.shared_ledger_path,
+        )
+        modules["subagent"] = sub_mod
+        agent.extra_env.update(sub_mod.env_vars())
+
+    # Mount security bash hooks whenever security pack/profile is active, even under native `team` tool!
+    if spec.profile == "security" or ab.enable_subagent or ab.surface_map:
+        register_security_bash_hooks(agent)
+
+    if spec.memory_path is not None:
+        agent.extra_env["RILL_MEMORY_FILE"] = str(spec.memory_path)
+
+    def on_bash_detail(cmd: str, rc: int, dur: float, outfile: Path, text: str) -> str | None:
+        notes: list[str] = []
+        for key in ("cognitive", "coverage", "stuck"):
+            mod = modules.get(key)
+            if mod is not None:
+                n = mod.on_bash_detail(cmd, rc, dur, outfile, text)
+                if n:
+                    notes.append(n)
+        return "\n".join(notes) if notes else None
+
+    def on_post_turn(ag: Agent) -> str | None:
+        stuck = modules.get("stuck")
+        if stuck is not None:
+            return stuck.post_turn(ag)
+        return None
+
+    def on_before_finish(ag: Agent, reply: str) -> str | None:
+        cov = modules.get("coverage")
+        if cov is not None:
+            rej = cov.before_finish(ag, reply)
+            if rej:
+                return rej
+        ver = modules.get("verifier")
+        if ver is not None:
+            rej = ver.before_finish(ag, reply)
+            if rej:
+                return rej
+        return None
+
+    if any(k in modules for k in ("cognitive", "coverage", "stuck")):
+        agent.post_bash_detail_hook = on_bash_detail
+    if "stuck" in modules:
+        agent.post_turn_hook = on_post_turn
+    if "coverage" in modules or "verifier" in modules:
+        agent.before_finish_hook = on_before_finish
+    if "tier" in modules:
+        agent.model_selector_hook = modules["tier"].select_model
+
+    return modules
+
+
+def _run_local(spec: RunSpec) -> dict[str, Any]:
+    load_dotenv(spec.workdir)
+    workdir = Path(spec.workdir).resolve()
+    workdir.mkdir(parents=True, exist_ok=True)
+    sess_dir = Path(spec.session_dir).resolve() if spec.session_dir else (workdir / ".rill" / f"sess-{uuid.uuid4().hex[:8]}")
+    sess_dir.mkdir(parents=True, exist_ok=True)
+
+    model, api_base, api_key_env, wire, pricing, stored_key = _resolve_provider_bundle(spec)
+    if api_key_env and stored_key and not os.environ.get(api_key_env):
+        os.environ[api_key_env] = stored_key
+    is_glm = ("bigmodel.cn" in api_base) or ("z.ai" in api_base) or model.lower().startswith("glm-")
+
+    cfg = {
+        "model": model,
+        "api_base": api_base,
+        "provider": wire,
+        "api_key_env": api_key_env,
+        "auth": "api_key",
+        **({"pricing_per_token": pricing} if pricing else {}),
+        "stream": True,
+        "reasoning_effort": spec.reasoning_effort,
+        "workdir": str(workdir),
+        "shell": spec.shell,
+        "max_turns": spec.max_turns,
+        "max_wall_s": spec.max_wall_s,
+        "max_cost_usd": spec.max_cost_usd,
+        "settlement_enabled": spec.settlement_enabled,
+        "settlement_max_turns": spec.settlement_max_turns,
+        "settlement_scope": spec.settlement_scope,
+        "bash_timeout_s": spec.bash_timeout_s,
+        "subagent_timeout_s": spec.subagent_timeout_s,
+        "tool_output_max_chars": spec.tool_output_max_chars,
+        "hide_session_paths": True,
+        "prune_stale_tool_outputs": bool(spec.features.context_pruner),
+        "status_line": True,
+        "progress_updates": False,
+        "keep_reasoning_items": True,
+        "unbounded_connection_retries": False,
+        "retry_budget_s": 45,
+        "stream_idle_timeout_ms": 90000,
+    }
+    (sess_dir / "config.json").write_text(json.dumps(cfg, indent=2, ensure_ascii=False), encoding="utf-8")
+    (sess_dir / "task.md").write_text(spec.task, encoding="utf-8")
+
+    agent = Agent(root=sess_dir)
+    unified_cap = spec.max_cost_usd if spec.max_cost_usd is not None else (
+        spec.features.max_total_cost_usd if spec.features.enable_subagent else None
+    )
+    budget_ledger = BudgetLedger(
+        sess_dir / "rill_meta" / "budget_ledger.json",
+        max_total_cost_usd=unified_cap,
+        hard_limit=True,
+    )
+    agent.budget_ledger = budget_ledger
+    goal_store: GoalStore | None = None
+    if spec.enable_goal_tool or spec.goal_path is not None:
+        gpath = Path(spec.goal_path) if spec.goal_path else (sess_dir / "rill_meta" / "goal.json")
+        goal_store = GoalStore(gpath, objective=spec.task)
+        if spec.enable_goal_tool:
+            agent.register_tool(goal_tool_spec(), build_goal_tool_handler(goal_store, workdir), goal_tool_meta())
+
+    team_manager: TeamManager | None = None
+    if spec.enable_team_tool:
+        def _team_worker_runner(handle: TeammateHandle, wspec: dict[str, Any]) -> dict[str, Any]:
+            child_dir = Path(wspec["session_dir"])
+            child_dir.mkdir(parents=True, exist_ok=True)
+            child_cfg = {
+                "model": model,
+                "api_base": api_base,
+                "provider": wire,
+                "api_key_env": api_key_env,
+                "auth": "api_key",
+                **({"pricing_per_token": pricing} if pricing else {}),
+                "stream": True,
+                "reasoning_effort": wspec.get("effort", spec.reasoning_effort),
+                "workdir": str(workdir),
+                "shell": spec.shell,
+                "max_turns": int(wspec.get("max_turns") or 14),
+                "max_wall_s": int(wspec.get("max_wall_s") or 300),
+                "max_cost_usd": wspec.get("budget_cap_usd"),
+                "bash_timeout_s": spec.bash_timeout_s,
+                "tool_output_max_chars": spec.tool_output_max_chars,
+                "hide_session_paths": True,
+                "prune_stale_tool_outputs": bool(spec.features.context_pruner),
+                "status_line": False,
+                "progress_updates": False,
+                "keep_reasoning_items": True,
+                "unbounded_connection_retries": False,
+                "retry_budget_s": 45,
+                "stream_idle_timeout_ms": 90000,
+            }
+            (child_dir / "config.json").write_text(json.dumps(child_cfg, indent=2, ensure_ascii=False), encoding="utf-8")
+            (child_dir / "task.md").write_text(str(wspec["task"]), encoding="utf-8")
+            child = Agent(root=child_dir)
+            child.log_to_stderr = False
+            child.budget_ledger = budget_ledger
+            child.budget_category = "team"
+            child.budget_actor = handle.name
+            # Parity with campaign sub-agents: attach aligned L2 policies & security hooks (no recursive spawn)
+            child_ab = FeatureConfig(
+                cognitive_state=spec.features.cognitive_state,
+                coverage_ledger=False,
+                stuck_guard=spec.features.stuck_guard,
+                stuck_emit_strategy_nudge=spec.features.stuck_emit_strategy_nudge,
+                stuck_hard_stop_nudges=spec.features.stuck_hard_stop_nudges,
+                verifier=False,
+                tier_router=spec.features.tier_router,
+                surface_map=False,
+                enable_subagent=False,
+                context_pruner=spec.features.context_pruner,
+            )
+            child_spec = RunSpec(
+                task=str(wspec["task"]),
+                workdir=workdir,
+                session_dir=child_dir,
+                mode=spec.mode,
+                provider_preset=spec.provider_preset,
+                model=model,
+                api_base=api_base,
+                api_key_env=api_key_env,
+                provider_wire=wire,
+                reasoning_effort=wspec.get("effort", spec.reasoning_effort),
+                sandbox="local",
+                memory_path=spec.memory_path,
+                profile=spec.profile,
+                features=child_ab,
+            )
+            child_mods = _attach_modules(child, child_spec)
+            base_p = _compose_prompt(child_spec, child_mods)
+            role_hdr = f"\n[Team Member: {handle.name} | Role: {handle.role}]\nFocus strictly on your assigned task and return concise, evidence-backed results.\n"
+            (child_dir / "prompt.md").write_text(base_p + role_hdr, encoding="utf-8")
+            handle._live_steer_cb = lambda msg: child.queue_message(msg)
+            handle._live_cancel_cb = child.cancel
+            if handle._cancel_event.is_set():
+                child.cancel()
+            child.run()
+            cmeta_p = child_dir / ".state" / "meta.json"
+            creply_p = child_dir / "log" / "result.md"
+            cmeta = json.loads(cmeta_p.read_text(encoding="utf-8")) if cmeta_p.exists() else {}
+            creply = creply_p.read_text(encoding="utf-8", errors="replace") if creply_p.exists() else ""
+            return {
+                "status": cmeta.get("status") or "done",
+                "reply": creply,
+                "turns": int(cmeta.get("turn") or 0),
+                "cost_usd": cmeta.get("cost_usd"),
+                "cost_known": bool(cmeta.get("cost_known", True)),
+                "input_tokens": int(cmeta.get("input_tokens") or 0),
+                "cached_tokens": int(cmeta.get("cached_tokens") or 0),
+                "output_tokens": int(cmeta.get("output_tokens") or 0),
+                "model": model,
+                "settled_in_ledger": True,
+            }
+
+        team_manager = TeamManager(
+            team_dir=sess_dir / "rill_meta" / "team",
+            workdir=workdir,
+            budget_ledger=budget_ledger,
+            worker_runner=_team_worker_runner,
+            current_depth=0,
+            max_depth=max(1, int(spec.features.max_subagent_depth)),
+            max_members=max(1, int(spec.features.max_subagents)),
+            max_concurrency=max(1, int(spec.features.max_subagent_concurrency)),
+        )
+        agent.register_tool(team_tool_spec(), build_team_tool_handler(team_manager), team_tool_meta())
+    modules = _attach_modules(agent, spec)
+    prompt_text = _compose_prompt(spec, modules)
+    (sess_dir / "prompt.md").write_text(prompt_text, encoding="utf-8")
+
+    t0 = time.time()
+    if is_glm:
+        RateLimitGuard.acquire_slot("glm", max_concurrency=1, min_interval_s=2.0)
+    try:
+        rc = agent.run()
+    finally:
+        if team_manager is not None:
+            team_manager.shutdown_all()
+        if is_glm:
+            RateLimitGuard.release_slot("glm")
+    elapsed = round(time.time() - t0, 2)
+
+    meta_path = sess_dir / ".state" / "meta.json"
+    result_path = sess_dir / "log" / "result.md"
+    meta = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.exists() else {}
+    reply = result_path.read_text(encoding="utf-8", errors="replace") if result_path.exists() else ""
+
+    mod_stats: dict[str, Any] = {}
+    if "coverage" in modules:
+        mod_stats["coverage"] = modules["coverage"].stats()
+    if "stuck" in modules:
+        mod_stats["stuck_nudges"] = modules["stuck"].nudges_sent
+    if "verifier" in modules:
+        vstat = modules["verifier"].stats()
+        mod_stats["verifier_checks"] = vstat["checks_run"]
+        mod_stats["verifier_rejections"] = vstat["rejections"]
+        mod_stats["verifier"] = vstat
+    if "tier" in modules:
+        mod_stats["tier_escalations"] = modules["tier"].escalations
+    if "surface_map" in modules:
+        smap = modules["surface_map"].data
+        mod_stats["surface_map"] = {
+            "total_auditable_files": smap.get("total_auditable_files"),
+            "total_shards": smap.get("total_shards"),
+        }
+    sub_cost = 0.0
+    sub_in = 0
+    sub_cac = 0
+    if "subagent" in modules:
+        bstat = modules["subagent"].budget.stats()
+        ldg = modules["subagent"].ledger.load()
+        runs = ldg.get("subagent_runs") or []
+        sub_cost = sum(float(x.get("cost_usd") or 0.0) for x in runs)
+        sub_in = sum(int(x.get("input_tokens") or 0) for x in runs)
+        sub_cac = sum(int(x.get("cached_tokens") or 0) for x in runs)
+        if sub_cost > 0:
+            budget_ledger.settle(
+                "subagent",
+                actual_usd=round(sub_cost, 6),
+                cost_known=True,
+                actor="subagent_pool",
+                input_tokens=sub_in,
+                cached_tokens=sub_cac,
+                note=f"{len(runs)} subagent runs",
+            )
+        mod_stats["subagent"] = {
+            **bstat,
+            "covered_shards": ldg.get("covered_shards") or [],
+            "ledger_hypotheses": len(ldg.get("hypotheses") or []),
+            "ledger_verified": len(ldg.get("verified") or []),
+            "sub_input_tokens": sub_in,
+            "sub_cached_tokens": sub_cac,
+            "sub_cost_usd": round(sub_cost, 6),
+        }
+
+    bsum = budget_ledger.summary()
+    total_known = bool(meta.get("cost_known", True) and bsum.get("cost_known", True))
+    effective_checks = spec.acceptance_checks
+    if effective_checks is None and goal_store is not None:
+        gdata = goal_store.load()
+        if gdata.get("criteria"):
+            from rill.core.goal import GoalCriterion
+
+            effective_checks = [
+                GoalCriterion(
+                    id=c["id"],
+                    description=c.get("description", ""),
+                    kind=c.get("kind", "human_review"),
+                    path=c.get("path"),
+                    required_keys=list(c.get("required_keys") or []),
+                    nonempty_list_keys=list(c.get("nonempty_list_keys") or []),
+                    min_bytes=int(c.get("min_bytes", 1)),
+                ).to_acceptance_check()
+                for c in gdata["criteria"]
+            ]
+    acceptance = evaluate_deliverables(workdir, effective_checks)
+    # Honest model_claim semantics: NEVER infer "completed" from bare status=="done" text replies
+    # (which would misclassify honest failure reports like "cannot complete due to missing data"!).
+    if goal_store is not None:
+        g_status = str(goal_store.load().get("status") or "active")
+        claim_map = {
+            "satisfied": "completed",
+            "blocked": "blocked",
+            "needs_clarification": "needs_clarification",
+            "proposed_revision": "proposed_revision",
+            "partial": "partial",
+        }
+        model_claim = claim_map.get(g_status, "unclaimed")
+    else:
+        model_claim = "unknown"
+    outcome = RunOutcome(
+        stop_reason=agent.last_stop_reason or str(meta.get("status") or "unknown"),
+        model_claim=model_claim,
+        acceptance=acceptance,
+    )
+    return {
+        "harness": f"Rill({spec.features.tag()})",
+        "sandbox": "local",
+        "platform": os.name,
+        "mode": spec.mode,
+        "model": model,
+        "exit_code": rc,
+        "status": meta.get("status"),
+        "elapsed_s": elapsed,
+        "turns": meta.get("turn"),
+        "tool_calls": meta.get("tool_calls"),
+        "input_tokens": int(meta.get("input_tokens") or 0) + sub_in,
+        "cached_tokens": int(meta.get("cached_tokens") or 0) + sub_cac,
+        "output_tokens": meta.get("output_tokens"),
+        "reasoning_tokens": meta.get("reasoning_tokens"),
+        "last_context_tokens": meta.get("last_context_tokens"),
+        "cost_usd": bsum["settled_usd"] if total_known else None,
+        "cost_known": total_known,
+        "budget_summary": bsum,
+        "outcome": outcome.to_dict(),
+        "effective_config": {
+            "profile": spec.profile,
+            "settlement_enabled": spec.settlement_enabled,
+            "settlement_scope": spec.settlement_scope,
+            "enable_goal_tool": spec.enable_goal_tool,
+            "enable_team_tool": spec.enable_team_tool,
+            "memory_enabled": spec.memory_path is not None,
+            "features": asdict(spec.features),
+        },
+        **({"goal_summary": goal_store.summary()} if goal_store is not None else {}),
+        **({"team_summary": team_manager.status()} if team_manager is not None else {}),
+        **({"profile": spec.profile} if spec.profile else {}),
+        "session_dir": str(sess_dir),
+        "module_stats": mod_stats,
+        "reply": reply,
+    }
+
+
+def _run_docker(spec: RunSpec) -> dict[str, Any]:
+    load_dotenv(spec.workdir)
+    workdir = Path(spec.workdir).resolve()
+    workdir.mkdir(parents=True, exist_ok=True)
+    sess_dir = Path(spec.session_dir).resolve() if spec.session_dir else (workdir / ".rill" / f"sess-{uuid.uuid4().hex[:8]}")
+    sess_dir.mkdir(parents=True, exist_ok=True)
+
+    model, api_base, api_key_env, wire, pricing, stored_key = _resolve_provider_bundle(spec)
+    api_key = os.environ.get(api_key_env, "") or (stored_key or "")
+    is_glm = ("bigmodel.cn" in api_base) or ("z.ai" in api_base) or model.lower().startswith("glm-")
+
+    src_root = Path(__file__).resolve().parent.parent  # .../src
+    payload = {
+        "task": spec.task,
+        "workdir": "/work",
+        "session_dir": "/session",
+        "focus_subdir": spec.focus_subdir,
+        "mode": spec.mode,
+        "provider_preset": spec.provider_preset,
+        "model": model,
+        "api_base": api_base,
+        "api_key_env": api_key_env,
+        "provider_wire": wire,
+        "pricing_per_token": pricing,
+        "reasoning_effort": spec.reasoning_effort,
+        "max_turns": spec.max_turns,
+        "max_wall_s": spec.max_wall_s,
+        "max_cost_usd": spec.max_cost_usd,
+        "settlement_enabled": spec.settlement_enabled,
+        "settlement_max_turns": spec.settlement_max_turns,
+        "settlement_scope": spec.settlement_scope,
+        "bash_timeout_s": spec.bash_timeout_s,
+        "subagent_timeout_s": spec.subagent_timeout_s,
+        "tool_output_max_chars": spec.tool_output_max_chars,
+        "sandbox": "local",
+        "shared_ledger_path": spec.shared_ledger_path.as_posix() if spec.shared_ledger_path else None,
+        "shared_budget_path": spec.shared_budget_path.as_posix() if spec.shared_budget_path else None,
+        "goal_path": spec.goal_path.as_posix() if spec.goal_path else None,
+        "memory_path": spec.memory_path.as_posix() if spec.memory_path else None,
+        "enable_goal_tool": spec.enable_goal_tool,
+        "enable_team_tool": spec.enable_team_tool,
+        "settlement_enabled": spec.settlement_enabled,
+        "settlement_max_turns": spec.settlement_max_turns,
+        "settlement_scope": spec.settlement_scope,
+        "profile": spec.profile,
+        "extra_env": dict(spec.extra_env),
+        "features": asdict(spec.features),
+        "verifier_model": spec.verifier_model,
+        "verifier_api_base": spec.verifier_api_base,
+        "verifier_api_key_env": spec.verifier_api_key_env,
+    }
+    (sess_dir / "docker_spec.json").write_text(json.dumps(payload, indent=2), encoding="utf-8")
+
+    py_bootstrap = (
+        "import json, pathlib; "
+        "from rill.runner import RunSpec, FeatureConfig, _run_local; "
+        "d = json.loads(pathlib.Path('/session/docker_spec.json').read_text()); "
+        "ab = FeatureConfig(**d.pop('features')); "
+        "sl = d.pop('shared_ledger_path', None); sb = d.pop('shared_budget_path', None); gp = d.pop('goal_path', None); mp = d.pop('memory_path', None); "
+        "spec = RunSpec(workdir=pathlib.Path(d.pop('workdir')), session_dir=pathlib.Path(d.pop('session_dir')), "
+        "shared_ledger_path=pathlib.Path(sl) if sl else None, shared_budget_path=pathlib.Path(sb) if sb else None, "
+        "goal_path=pathlib.Path(gp) if gp else None, memory_path=pathlib.Path(mp) if mp else None, features=ab, **d); "
+        "res = _run_local(spec); "
+        "pathlib.Path('/session/docker_result.json').write_text(json.dumps(res, ensure_ascii=False, indent=2))"
+    )
+    container_name = spec.docker_container_name or f"rill-{uuid.uuid4().hex[:10]}"
+
+    proxy_mgr: DockerEgressProxy | None = None
+    eff_network = spec.docker_network
+    proxy_env: dict[str, str] = {}
+    if spec.docker_egress_allowlist is not None:
+        allow_hosts = list(spec.docker_egress_allowlist)
+        for url in (api_base, spec.verifier_api_base):
+            if url:
+                h = urlparse(url).hostname
+                if h:
+                    allow_hosts.append(h)
+        proxy_mgr = DockerEgressProxy(allow_hosts, image=spec.docker_image)
+
+    docker_timeout = (
+        int(spec.docker_timeout_s)
+        if spec.docker_timeout_s
+        else (max(600, int(spec.max_wall_s) + 120) if spec.max_wall_s else 600)
+    )
+    t0 = time.time()
+    if is_glm:
+        RateLimitGuard.acquire_slot("glm", max_concurrency=1, min_interval_s=2.0)
+    try:
+        if proxy_mgr is not None:
+            eff_network, proxy_url = proxy_mgr.start()
+            proxy_env = {
+                "HTTP_PROXY": proxy_url,
+                "HTTPS_PROXY": proxy_url,
+                "http_proxy": proxy_url,
+                "https_proxy": proxy_url,
+                "NO_PROXY": "localhost,127.0.0.1",
+                "no_proxy": "localhost,127.0.0.1",
+            }
+            # Ensure proxy logs stay inspectable in session_dir on stop
+        cmd = [
+            "docker", "run", "--rm",
+            "--name", container_name,
+            "-e", "PYTHONPATH=/rill_src",
+            "-e", f"{api_key_env}={api_key}",
+        ]
+        if eff_network:
+            cmd.extend(["--network", eff_network])
+        for k, v in proxy_env.items():
+            cmd.extend(["-e", f"{k}={v}"])
+        for k, v in (spec.extra_env or {}).items():
+            cmd.extend(["-e", f"{k}={v}"])
+        cmd.extend([
+            "-v", f"{str(src_root.resolve())}:/rill_src:ro",
+            "-v", f"{str(sess_dir.resolve())}:/session",
+            "-v", f"{str(workdir.resolve())}:/work",
+        ])
+        for mnt in (spec.extra_mounts or []):
+            cmd.extend(["-v", mnt])
+        cmd.extend([
+            "-w", "/work",
+            spec.docker_image,
+            "python3", "-c", py_bootstrap,
+        ])
+        rc, stdout_text, stderr_text, timed_out = run_with_tree_timeout(cmd, timeout_s=docker_timeout)
+        if timed_out:
+            subprocess.run(
+                ["docker", "rm", "-f", container_name],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                stdin=subprocess.DEVNULL,
+                timeout=15,
+                check=False,
+            )
+    finally:
+        if proxy_mgr is not None:
+            try:
+                plogs = subprocess.run(
+                    ["docker", "logs", proxy_mgr.container_name],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=10,
+                    check=False,
+                )
+                (sess_dir / "egress_proxy.log").write_text(
+                    (plogs.stderr or "") + (plogs.stdout or ""),
+                    encoding="utf-8",
+                )
+            except Exception:
+                pass
+            proxy_mgr.stop()
+        if is_glm:
+            RateLimitGuard.release_slot("glm")
+    elapsed = round(time.time() - t0, 2)
+
+    out_json = sess_dir / "docker_result.json"
+    if out_json.exists():
+        res = json.loads(out_json.read_text(encoding="utf-8"))
+        res["sandbox"] = f"docker:{spec.docker_image}"
+        res["elapsed_s"] = elapsed
+        return res
+    return {
+        "harness": f"Rill({spec.features.tag()})",
+        "sandbox": f"docker:{spec.docker_image}",
+        "model": model,
+        "status": "timeout" if timed_out else "error",
+        "exit_code": rc,
+        "elapsed_s": elapsed,
+        "error": (stderr_text or stdout_text)[-800:],
+        "reply": "",
+    }
+
+
+def run_agent(spec: RunSpec) -> dict[str, Any]:
+    if spec.sandbox == "docker":
+        return _run_docker(spec)
+    return _run_local(spec)
