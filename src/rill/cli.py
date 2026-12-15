@@ -23,6 +23,7 @@ from rill.memory import dispatch_memory, register_memory_subparsers
 from rill.profiles import resolve_profile
 from rill.reporting import main as reporting_main
 from rill.runner import FeatureConfig, RunSpec, run_agent
+from rill.service import RillService, TaskRequest
 
 
 def _coerce_config_value(key: str, raw: str) -> Any:
@@ -46,67 +47,48 @@ def _resolve_budget_cap(cli_value: float | None, cfg_values: dict[str, Any], *, 
 
 
 def _cmd_run(args: argparse.Namespace) -> int:
-    workdir = Path(args.workdir)
-    cfg = resolve_config(workspace=workdir)["values"]
-    profile_name = args.profile or str(cfg.get("profile") or "security")
-    mode = args.mode or str(cfg.get("mode") or "audit")
-    default_model = str(cfg.get("default_model") or "deepseek")
-    provider_preset = args.provider or (None if args.model else default_model)
-    sandbox = args.sandbox or str(cfg.get("sandbox") or "local")
-    docker_image = args.docker_image or str(cfg.get("docker_image") or "rill-sandbox:latest")
-    airgap = bool(args.airgap or cfg.get("airgap"))
-    raw_turns = args.max_turns if args.max_turns is not None else cfg.get("max_turns")
-    max_turns = int(raw_turns) if raw_turns is not None else 30
-    max_cost = _resolve_budget_cap(args.max_total_cost, cfg, fallback=0.40)
-
-    feat, _ = resolve_profile(
-        profile_name,
-        mode=mode,
-        enable_subagent=args.subagent,
-        max_subagents=args.max_subagents,
-        max_total_cost_usd=max_cost,
-    )
-    if args.cognitive_state:
-        feat.cognitive_state = True
-    if args.coverage_ledger:
-        feat.coverage_ledger = True
-    if args.stuck_guard:
-        feat.stuck_guard = True
-    if args.verifier:
-        feat.verifier = True
-    if args.tier_router:
-        feat.tier_router = True
-    if args.surface_map:
-        feat.surface_map = True
-    if args.context_pruner:
-        feat.context_pruner = True
-
-    spec = RunSpec(
+    if args.max_total_cost is not None and float(args.max_total_cost) < 0.0:
+        print("Budget cap (--max-total-cost) cannot be negative.", file=sys.stderr)
+        return 2
+    svc = RillService(run_executor=run_agent, campaign_executor=run_campaign)
+    req = TaskRequest(
         task=args.task,
-        workdir=workdir,
+        workdir=Path(args.workdir),
+        kind="run",
         session_dir=Path(args.session_dir) if args.session_dir else None,
-        mode=mode,
-        provider_preset=provider_preset,
+        profile=args.profile,
+        mode=args.mode,
+        provider=args.provider,
         model=args.model,
-        reasoning_effort=args.effort or str(cfg.get("effort") or "medium"),
-        max_turns=max_turns,
-        max_wall_s=args.max_wall_s,
-        max_cost_usd=max_cost,
-        sandbox=sandbox,
-        docker_image=docker_image,
-        docker_egress_allowlist=(args.egress_allow if (airgap or args.egress_allow) else None),
-        extra_mounts=args.extra_mount or [],
+        effort=args.effort,
+        sandbox=args.sandbox,
+        docker_image=args.docker_image,
+        airgap=(True if args.airgap else None),
+        egress_allow=list(args.egress_allow or []),
+        extra_mounts=list(args.extra_mount or []),
         shell=args.shell,
-        features=feat,
-        enable_goal_tool=bool(args.goal_tool if args.goal_tool is not None else cfg.get("goal_tool", True)),
-        enable_team_tool=bool(args.team_tool if args.team_tool is not None else cfg.get("team_tool", False)),
-        settlement_enabled=bool(args.settlement if args.settlement is not None else cfg.get("settlement", True)),
+        max_turns=args.max_turns,
+        max_wall_s=args.max_wall_s,
+        max_total_cost=args.max_total_cost,
+        max_subagents=args.max_subagents,
+        enable_subagent=bool(args.subagent),
+        enable_goal_tool=args.goal_tool,
+        enable_team_tool=args.team_tool,
+        settlement_enabled=args.settlement,
         settlement_max_turns=args.settlement_max_turns,
         memory_path=Path(args.memory_file) if args.memory_file else None,
-        profile=profile_name,
+        feature_overrides={
+            "cognitive_state": bool(args.cognitive_state),
+            "coverage_ledger": bool(args.coverage_ledger),
+            "stuck_guard": bool(args.stuck_guard),
+            "verifier": bool(args.verifier),
+            "tier_router": bool(args.tier_router),
+            "surface_map": bool(args.surface_map),
+            "context_pruner": bool(args.context_pruner),
+        },
     )
     try:
-        res = run_agent(spec)
+        res = svc.run_task(req)
     except ValueError as exc:
         print(f"Configuration error: {exc}", file=sys.stderr)
         return 2
@@ -118,57 +100,113 @@ def _cmd_run(args: argparse.Namespace) -> int:
 
 
 def _cmd_campaign(args: argparse.Namespace) -> int:
-    workdir = Path(args.workdir)
-    cfg_bundle = resolve_config(workspace=workdir)
-    cfg_vals = cfg_bundle["values"]
-    cfg_sources = cfg_bundle["sources"]
-    profile_name = args.profile or str(cfg_vals.get("profile") or "security")
-    airgap = False if args.allow_unrestricted_egress else bool(args.airgap or args.egress_allow or cfg_vals.get("airgap"))
-    default_model = str(cfg_vals.get("default_model") or "deepseek")
-    provider_preset = args.provider or (None if args.model else default_model)
-    # Follow unified budget config when set by user/workspace/env; otherwise use campaign default ($2.50)
-    if args.max_total_cost is not None:
-        max_cost = _resolve_budget_cap(args.max_total_cost, cfg_vals, fallback=2.50)
-    elif cfg_sources.get("max_total_cost_usd") != "default":
-        max_cost = _resolve_budget_cap(None, cfg_vals, fallback=2.50)
-    else:
-        max_cost = 2.50
-
-    cfg = CampaignConfig(
+    if args.max_total_cost is not None and float(args.max_total_cost) < 0.0:
+        print("Budget cap (--max-total-cost) cannot be negative.", file=sys.stderr)
+        return 2
+    svc = RillService(run_executor=run_agent, campaign_executor=run_campaign)
+    airgap: bool | None = False if args.allow_unrestricted_egress else (True if (args.airgap or args.egress_allow) else None)
+    req = TaskRequest(
         task=args.task,
-        workdir=workdir,
-        campaign_dir=Path(args.out_dir),
-        mode=args.mode or str(cfg_vals.get("mode") or "audit"),
-        provider_preset=provider_preset,
+        workdir=Path(args.workdir),
+        kind="campaign",
+        out_dir=Path(args.out_dir) if args.out_dir else None,
+        profile=args.profile,
+        mode=args.mode,
+        provider=args.provider,
         model=args.model,
-        reasoning_effort=args.effort or str(cfg_vals.get("effort") or "medium"),
-        sandbox=args.sandbox or "docker",
-        docker_image=args.docker_image or str(cfg_vals.get("docker_image") or "rill-sandbox:latest"),
-        docker_egress_allowlist=(list(args.egress_allow or []) if airgap else None),
-        extra_mounts=args.extra_mount or [],
-        max_total_wall_s=args.max_total_wall_s,
-        max_total_cost_usd=max_cost,
+        effort=args.effort,
+        sandbox=args.sandbox,
+        docker_image=args.docker_image,
+        airgap=airgap,
+        egress_allow=list(args.egress_allow or []),
+        extra_mounts=list(args.extra_mount or []),
+        max_wall_s=args.max_total_wall_s,
+        max_total_cost=args.max_total_cost,
         wave_max_wall_s=args.wave_max_wall_s,
         wave_max_turns=(args.wave_max_turns if (args.wave_max_turns and args.wave_max_turns > 0) else None),
         max_waves=args.max_waves,
         stall_timeout_s=args.stall_timeout_s,
-        max_subagents_total=args.max_subagents,
-        stuck_hard_stop_nudges=args.stuck_hard_stop,
-        resume=args.resume,
-        enable_goal_tool=args.goal_tool,
-        enable_team_tool=args.team_tool,
-        settlement_enabled=args.settlement,
+        max_subagents=args.max_subagents,
+        stuck_hard_stop=args.stuck_hard_stop,
+        resume=bool(args.resume),
+        enable_goal_tool=bool(args.goal_tool),
+        enable_team_tool=bool(args.team_tool),
+        settlement_enabled=bool(args.settlement),
         settlement_max_turns=args.settlement_max_turns,
-        profile=profile_name,
         memory_path=Path(args.memory_file) if args.memory_file else None,
     )
     try:
-        summary = run_campaign(cfg)
+        summary = svc.run_task(req)
     except ValueError as exc:
         print(f"Configuration error: {exc}", file=sys.stderr)
         return 2
     print(json.dumps(summary, indent=2, ensure_ascii=False))
     return 0
+
+
+def _cmd_tasks(args: argparse.Namespace) -> int:
+    svc = RillService()
+    action = args.tasks_cmd
+    try:
+        if action == "list":
+            rows = svc.store.list_tasks(status=args.status, limit=args.limit)
+            if args.json:
+                print(json.dumps({"count": len(rows), "tasks": rows}, indent=2, ensure_ascii=False))
+            else:
+                if not rows:
+                    print("No recorded tasks.")
+                for r in rows:
+                    print(
+                        f"{r['task_id']:18s} {str(r.get('status') or ''):16s} "
+                        f"{str(r.get('profile') or ''):10s} {str(r.get('provider_alias') or ''):12s} {r.get('title', '')}"
+                    )
+            return 0
+        if action == "show":
+            snap = svc.get_snapshot(args.task_id)
+            print(json.dumps(snap, indent=2, ensure_ascii=False))
+            return 0
+        if action == "events":
+            evs = svc.store.get_events(
+                args.task_id,
+                after_seq=args.since,
+                event_types=(args.type or None),
+                limit=args.limit,
+            )
+            if args.sse:
+                for ev in evs:
+                    print(ev.to_sse(), end="")
+            else:
+                print(json.dumps({"count": len(evs), "events": [e.to_dict() for e in evs]}, indent=2, ensure_ascii=False))
+            return 0
+        if action == "graph":
+            g = svc.store.build_dual_graph(args.task_id)
+            print(json.dumps(g, indent=2, ensure_ascii=False))
+            return 0
+        if action == "goal":
+            if args.approve or args.reject:
+                res = svc.approve_goal_proposal(args.task_id, approve=bool(args.approve), note=args.note or "")
+            elif args.revise:
+                res = svc.revise_goal(args.task_id, objective=args.revise, note=args.note or "")
+            else:
+                gpath = svc.store.resolve_goal_path(args.task_id)
+                if gpath is None:
+                    raise FileNotFoundError(f"No goal.json found for task {args.task_id!r}")
+                from rill.core.goal import GoalStore
+                res = {"task_id": args.task_id, "goal": GoalStore(gpath).load()}
+            print(json.dumps(res, indent=2, ensure_ascii=False))
+            return 0
+        if action == "steer":
+            res = svc.steer_team_member(args.task_id, args.member, args.message)
+            print(json.dumps(res, indent=2, ensure_ascii=False))
+            return 0
+        if action == "stop":
+            res = svc.stop_task(args.task_id, reason=args.reason or "user_requested")
+            print(json.dumps(res, indent=2, ensure_ascii=False))
+            return 0
+    except (KeyError, FileNotFoundError, ValueError) as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    return 1
 
 
 def _cmd_models(args: argparse.Namespace) -> int:
@@ -396,7 +434,11 @@ def main(argv: list[str] | None = None) -> int:
     p_camp = sub.add_parser("campaign", help="Run a long-horizon multi-wave campaign with Watchdog and --resume")
     p_camp.add_argument("--task", required=True, help="Mission prompt")
     p_camp.add_argument("--workdir", default=".")
-    p_camp.add_argument("--out-dir", default="runs/campaign_latest")
+    p_camp.add_argument(
+        "--out-dir",
+        default=None,
+        help="Output directory (default: isolated ~/.rill/tasks/<task_id>; required when using --resume)",
+    )
     p_camp.add_argument("--mode", choices=["ctf", "audit"], default=None)
     p_camp.add_argument("--provider", default=None)
     p_camp.add_argument("--model", default=None)
@@ -500,6 +542,45 @@ def main(argv: list[str] | None = None) -> int:
     p_rep.add_argument("--require-json", action="append", default=[])
     p_rep.add_argument("--sha256", action="append", nargs=2, default=[], metavar=("PATH", "HEX"))
     p_rep.set_defaults(func=_cmd_report)
+
+    # ---- rill tasks ----
+    p_tsk = sub.add_parser("tasks", help="Inspect, stream events, approve goals, steer teams, and stop tasks")
+    tsk_sub = p_tsk.add_subparsers(dest="tasks_cmd", required=True)
+
+    pt_list = tsk_sub.add_parser("list", help="List tracked tasks and lifecycle status")
+    pt_list.add_argument("--status", default=None)
+    pt_list.add_argument("--limit", type=int, default=30)
+    pt_list.add_argument("--json", action="store_true")
+
+    pt_show = tsk_sub.add_parser("show", help="Show full task snapshot (lifecycle, goal, events, graph summary)")
+    pt_show.add_argument("task_id")
+
+    pt_ev = tsk_sub.add_parser("events", help="Read structured events.jsonl (or SSE frames) for a task")
+    pt_ev.add_argument("task_id")
+    pt_ev.add_argument("--since", type=int, default=0, help="Only events with seq > N")
+    pt_ev.add_argument("--type", action="append", default=None, help="Filter by event type (repeatable)")
+    pt_ev.add_argument("--limit", type=int, default=None)
+    pt_ev.add_argument("--sse", action="store_true", help="Format output as Server-Sent Events frames")
+
+    pt_gr = tsk_sub.add_parser("graph", help="Export Exploration + Code Asset Dual-Graph JSON for a task")
+    pt_gr.add_argument("task_id")
+
+    pt_go = tsk_sub.add_parser("goal", help="Inspect, revise, or approve/reject proposed goal revisions")
+    pt_go.add_argument("task_id")
+    pt_go.add_argument("--approve", action="store_true")
+    pt_go.add_argument("--reject", action="store_true")
+    pt_go.add_argument("--revise", default=None, help="New authoritative user objective text")
+    pt_go.add_argument("--note", default="")
+
+    pt_st = tsk_sub.add_parser("steer", help="Send a live steer directive to a team member")
+    pt_st.add_argument("task_id")
+    pt_st.add_argument("member")
+    pt_st.add_argument("message")
+
+    pt_sp = tsk_sub.add_parser("stop", help="Stop a running or paused task cleanly")
+    pt_sp.add_argument("task_id")
+    pt_sp.add_argument("--reason", default="user_requested")
+    p_tsk.set_defaults(func=_cmd_tasks)
 
     # ---- rill ui (reserved entry point) ----
     p_ui = sub.add_parser("ui", help="Launch local Rill Workbench web console (optional [ui] extra)")

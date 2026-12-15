@@ -773,6 +773,7 @@ class Agent:
         self._summary_request: Any = None
         self.request_ends: list[int] = []               # message counts of the last requests (Claude cache points)
         self.observer: Callable[[str, dict[str, Any]], Any] | None = None   # a display: model calls, tools, edits, logs
+        self.event_bus: Any = None                                           # optional L1 EventBus for unified events.jsonl
         self.pre_bash_hook: Callable[[str], str | None] | None = None
         self.post_bash_hook: Callable[[str, int, float], Any] | None = None
         self.post_bash_detail_hook: Callable[[str, int, float, Path, str], str | None] | None = None
@@ -941,6 +942,22 @@ class Agent:
         rec = {"ts": round(now(), 3), "turn": self.meta["turn"], "kind": kind, **fields}
         with open(self.log_dir / "journal.jsonl", "a", encoding="utf-8") as f:
             f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        if self.event_bus is not None:
+            _map = {
+                "settlement_start": "settlement.started",
+                "settlement_exit": "settlement.finished",
+                "verifier_check": "verifier.checked",
+                "stuck_nudge": "stuck.detected",
+                "tool_call": "tool.called",
+                "tool_result": "tool.finished",
+                "turn": "turn.started",
+            }
+            ev_type = _map.get(kind)
+            if ev_type is not None:
+                try:
+                    self.event_bus.emit(ev_type, actor=self.budget_category, payload={"turn": self.meta["turn"], **fields})
+                except Exception:
+                    pass
 
     def load_config(self) -> None:
         p = self.h / "config.json"
@@ -1828,7 +1845,12 @@ class Agent:
                          f"api={self.cfg['api_base']}")
             else:
                 self.log(f"resumed at turn {self.meta['turn']} ({len(self.items)} items)")
-            status, summary = self.run_turn(interactive=False)
+            try:
+                status, summary = self.run_turn(interactive=False)
+            except Cancelled:
+                self.last_stop_reason = "cancelled"
+                self.finish("cancelled", "Cancelled by user or control plane.")
+                return 130
             self.finish(status, summary)
             return 1 if status in ("error", "stopped_usage_limit") else 0
 

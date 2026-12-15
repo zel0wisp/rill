@@ -114,9 +114,18 @@ rill campaign \
   --task "Conduct an exhaustive defensive security audit."
 ```
 
-### 4. Inspect Memory & Offline Verification
+### 4. Inspect Tasks, Live Events, Dual-Graph & Offline Verification
 
 ```bash
+# Task lifecycle, unified event stream (JSON / SSE), Dual-Graph export, goal approval & live team steer
+rill tasks list
+rill tasks show <task_id>
+rill tasks events <task_id> --since 0 --sse
+rill tasks graph <task_id>
+rill tasks goal <task_id> --approve
+rill tasks steer <task_id> <member> "Focus on bounds checks in parser.c"
+rill tasks stop <task_id>
+
 # Revisable exploration memory (SHA-256 freshness + supersede lineage + graph export)
 rill memory --file memory.json query --scope vendor:Acme
 rill memory --file memory.json export-graph --workspace ./my-project
