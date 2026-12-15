@@ -1,0 +1,107 @@
+"""Pydantic request schemas for the Rill Workbench HTTP/SSE API."""
+from __future__ import annotations
+
+from typing import Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field
+
+
+class CreateTaskPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    task: str = Field(..., min_length=1, description="Authoritative initial user goal / task prompt")
+    workdir: str = Field(..., min_length=1, description="Target workspace directory path")
+    kind: Literal["run", "campaign"] = "run"
+    title: str = ""
+    session_dir: str | None = None
+    out_dir: str | None = None
+    profile: Literal["neutral", "objective", "security"] | None = None
+    mode: Literal["ctf", "audit"] | None = None
+    provider: str | None = None
+    model: str | None = None
+    effort: Literal["low", "medium", "high"] | None = None
+    sandbox: Literal["local", "docker"] | None = None
+    docker_image: str | None = None
+    airgap: bool | None = None
+    egress_allow: list[str] = Field(default_factory=list)
+    extra_mounts: list[str] = Field(default_factory=list)
+    shell: str | None = None
+    max_turns: int | None = None
+    max_wall_s: int | None = None
+    max_total_cost: float | None = None
+    max_subagents: int = 8
+    enable_subagent: bool = False
+    enable_goal_tool: bool | None = None
+    enable_team_tool: bool | None = None
+    settlement_enabled: bool | None = None
+    settlement_max_turns: int = 4
+    memory_path: str | None = None
+    feature_overrides: dict[str, bool] = Field(default_factory=dict)
+    # Campaign-specific
+    wave_max_wall_s: int = 3600
+    wave_max_turns: int | None = None
+    max_waves: int = 24
+    stall_timeout_s: int = 600
+    stuck_hard_stop: int = 4
+    resume: bool = False
+
+
+class GoalDecisionPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    approve: bool
+    note: str = ""
+
+
+class GoalRevisePayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    objective: str | None = None
+    scope: list[str] | None = None
+    note: str = ""
+
+
+class TeamSteerPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    member: str = Field(..., min_length=1)
+    message: str = Field(..., min_length=1)
+
+
+class StopTaskPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    reason: str = "user_requested"
+
+
+class AddModelPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    alias: str = Field(..., min_length=1)
+    model: str = Field(..., min_length=1)
+    api_base: str = Field(..., min_length=1)
+    protocol: str = "openai-chat"
+    api_key_env: str = ""
+    api_key: str | None = None
+    input_price_per_1m: float | None = None
+    output_price_per_1m: float | None = None
+    cached_price_per_1m: float | None = None
+    free: bool = False
+    max_concurrency: int = Field(default=3, ge=1)
+    default_effort: Literal["low", "medium", "high"] = "medium"
+    description: str = ""
+    set_as_default: bool = False
+
+
+class UpdateConfigPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    value: Any
+
+
+class TrustWorkspacePayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    workspace: str = Field(..., min_length=1)
+    scopes: list[str] | None = None
+    note: str = ""

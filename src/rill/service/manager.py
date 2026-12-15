@@ -774,6 +774,10 @@ class RillService:
             raise
         return {"task_id": task_id, "status": "running", "session_dir": str(handle.lifecycle.load().session_dir)}
 
+    def is_active(self, task_id: str) -> bool:
+        with self._lock:
+            return task_id in self._active
+
     def wait_task(self, task_id: str, *, timeout_s: float = 10.0) -> TaskRecord | None:
         with self._lock:
             h = self._active.get(task_id)
