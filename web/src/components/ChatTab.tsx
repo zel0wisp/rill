@@ -1,13 +1,17 @@
-import { useMemo, useState, type KeyboardEvent } from "react";
+import { useEffect, useRef, useMemo, useState, type KeyboardEvent } from "react";
 import {
   Check,
   Download,
   FileText,
   FolderOpen,
   PanelRight,
-  Send,
+  ArrowUp,
   Sparkles,
-  Square,
+  Plus,
+  ChevronRight,
+  Ellipsis,
+  Copy,
+  List,
   Target,
   Users,
   Workflow,
@@ -22,6 +26,13 @@ import type {
   TeamMember,
 } from "../types";
 import { downloadText, formatBytes, formatClock, isActiveStatus, statusLabel } from "../utils";
+import { WorkProgress, describeEvent, isProgressEvent } from "./WorkProgress";
+import { UsagePopover } from "./UsagePopover";
+
+function displayState(value: string) {
+  const labels: Record<string, string> = { active: "进行中", proved: "已通过", pending: "待处理", done: "已完成" };
+  return labels[value] ?? statusLabel(value);
+}
 
 interface ChatTabProps {
   task: TaskRecord;
@@ -46,7 +57,7 @@ interface SlashCmd {
 
 const SLASH_CMDS: SlashCmd[] = [
   { key: "/goal", label: "/goal <新目标>", hint: "修订权威任务目标并更新版本" },
-  { key: "/steer", label: "/steer <成员> <指令>", hint: "向指定 Team 成员发送实时纠偏" },
+  { key: "/steer", label: "/steer <成员> <指令>", hint: "向指定 团队成员发送实时纠偏" },
   { key: "/graph", label: "/graph", hint: "切换到探索 × 资产双图" },
   { key: "/files", label: "/files", hint: "打开右侧工作区产物与文件面板" },
   { key: "/stop", label: "/stop", hint: "向运行中任务发送优雅停止信号" },
@@ -93,34 +104,43 @@ export function ChatTab({
       ? goal.proposed_revision
       : null;
 
-  const keyEvents = useMemo(
-    () =>
-      events.filter((ev) =>
-        [
-          "task.status_changed",
-          "task.stop_requested",
-          "task.completed",
-          "task.failed",
-          "task.stopped",
-          "turn.started",
-          "tool.called",
-          "wave.started",
-          "wave.finished",
-          "goal.proposal_submitted",
-          "goal.proposal_decided",
-          "goal.revised",
-          "goal.criterion_proved",
-          "goal.blocked",
-          "team.spawned",
-          "team.steered",
-          "verifier.checked",
-          "stuck.detected",
-          "settlement.started",
-          "settlement.finished",
-        ].includes(ev.type),
-      ),
-    [events],
-  );
+  const keyEvents = useMemo(() => events.filter(isProgressEvent), [events]);
+  const [menu, setMenu] = useState<"index" | "more" | null>(null);
+  const toolbar = useRef<HTMLDivElement>(null);
+  const input = useRef<HTMLTextAreaElement>(null);
+  const stream = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!menu) return;
+    const outside = (e: PointerEvent) => {
+      if (!toolbar.current?.contains(e.target as Node)) setMenu(null);
+    };
+    const escape = (e: globalThis.KeyboardEvent) => {
+      if (e.key === "Escape") setMenu(null);
+    };
+    document.addEventListener("pointerdown", outside);
+    document.addEventListener("keydown", escape);
+    return () => {
+      document.removeEventListener("pointerdown", outside);
+      document.removeEventListener("keydown", escape);
+    };
+  }, [menu]);
+
+  async function copy(value: string) {
+    setMenu(null);
+    try {
+      await navigator.clipboard.writeText(value);
+      onToast("已复制到剪贴板");
+    } catch {
+      onToast("浏览器未允许复制，请检查剪贴板权限");
+    }
+  }
+
+  function exportSession() {
+    setMenu(null);
+    downloadText(task.task_id + "-export.json", JSON.stringify({ task, goal, events }, null, 2), "application/json");
+    onToast("已导出会话 JSON");
+  }
 
   const handleDecision = async (approve: boolean) => {
     setBusy(true);
@@ -153,12 +173,7 @@ export function ChatTab({
     }
     if (text === "/export") {
       setDraft("");
-      downloadText(
-        `${task.task_id}-export.json`,
-        JSON.stringify({ task, goal, events }, null, 2),
-        "application/json",
-      );
-      onToast("已导出任务与事件快照 JSON");
+      exportSession();
       return;
     }
     if (text.startsWith("/goal ")) {
@@ -217,6 +232,7 @@ export function ChatTab({
   };
 
   const onKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
     if (matchedCmds.length > 0) {
       if (e.key === "ArrowDown") {
         e.preventDefault();
@@ -256,13 +272,35 @@ export function ChatTab({
         <div className="spread" style={{ padding: "10px 14px", borderBottom: "1px solid var(--border)" }}>
           <div className="row">
             <Sparkles size={15} style={{ color: "var(--accent)" }} />
-            <strong>主会话与目标治理</strong>
-            <span className="tag">{task.provider_alias || "default"}</span>
+            <strong>主会话</strong>
+            {goal && <span className="tag">目标 v{goal.version}</span>}
           </div>
-          <div className="row">
+          <div className="row session-tools" ref={toolbar}>
+            <button className="btn-icon" aria-label="会话目录" title="会话目录" aria-expanded={menu === "index"}
+              onClick={() => setMenu(menu === "index" ? null : "index")}><List size={17} /></button>
+            <button className="btn-icon" aria-label="更多操作" title="更多操作" aria-expanded={menu === "more"}
+              onClick={() => setMenu(menu === "more" ? null : "more")}><Ellipsis size={18} /></button>
+            {menu && <div className="session-popover">
+              {menu === "index" ? <>
+                <small>会话目录</small>
+                {["当前目标", "执行动态", "最新记录"].map((label, i) => (
+                  <button key={label} onClick={() => {
+                    const box = stream.current;
+                    if (box) box.scrollTop = i === 2 ? box.scrollHeight : i === 1 ? (box.querySelector<HTMLElement>(".agent-msg")?.offsetTop ?? 0) : 0;
+                    setMenu(null);
+                  }}>{label}</button>
+                ))}
+              </> : <>
+                <button onClick={() => void copy(["# " + task.title, task.objective, ...keyEvents.map(ev => "- " + formatClock(ev.ts) + " " + describeEvent(ev))].join("\n\n"))}><Copy size={15}/>复制会话摘要为 Markdown</button>
+                <button onClick={exportSession}><Download size={15}/>下载会话记录 JSON</button>
+                <button onClick={() => void copy(task.task_id)}><Copy size={15}/>复制任务 ID</button>
+              </>}
+            </div>}
             <button
-              className="btn-icon btn-edge"
-              title="切换工作区侧栏"
+              className="btn-icon"
+              aria-label="切换工作区"
+              aria-expanded={drawerOpen}
+              title="切换工作区"
               onClick={() => setDrawerOpen((v) => !v)}
             >
               <PanelRight size={15} />
@@ -270,13 +308,8 @@ export function ChatTab({
           </div>
         </div>
 
-        <div className="chat-stream">
-          <div className="bubble">
-            <div style={{ fontSize: 11, color: "var(--accent)", marginBottom: 4 }}>
-              AUTHORITATIVE GOAL {goal ? `· v${goal.version}` : ""}
-            </div>
-            {task.objective}
-          </div>
+        <div className="chat-stream" ref={stream}>
+          <div className="bubble" aria-label="当前目标">{task.objective}</div>
 
           {pendingProposal ? (
             <div className="proposal-banner">
@@ -331,62 +364,14 @@ export function ChatTab({
           ) : null}
 
           <div className="agent-msg">
-            <div className="row" style={{ marginBottom: 8 }}>
-              <Sparkles size={15} style={{ color: "var(--accent)" }} />
-              <strong>Rill Runtime</strong>
-              <small>
-                {statusLabel(task.status)} · {events.length} 条结构化事件
-              </small>
-            </div>
-
-            {keyEvents.length === 0 ? (
-              <p className="muted">等待运行事件流入…</p>
-            ) : (
-              <details open>
-                <summary style={{ cursor: "pointer", marginBottom: 8 }}>
-                  执行过程事件 · {keyEvents.length} 步
-                </summary>
-                <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                  {keyEvents.slice(-30).map((ev) => (
-                    <div
-                      key={ev.seq}
-                      className="row"
-                      style={{
-                        padding: "6px 10px",
-                        borderRadius: 8,
-                        background: "var(--bg)",
-                        fontSize: 13,
-                      }}
-                    >
-                      <span className="mono muted">#{ev.seq}</span>
-                      <span className="mono muted">{formatClock(ev.ts)}</span>
-                      <span className="tag mono">{ev.type}</span>
-                      <span className="muted grow" style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                        {Object.keys(ev.payload || {}).length > 0
-                          ? JSON.stringify(ev.payload)
-                          : ev.actor}
-                      </span>
-                    </div>
-                  ))}
-                </div>
-              </details>
-            )}
-
-            <div className="row wrap" style={{ marginTop: 12 }}>
-              <button className="btn-edge" onClick={() => onSwitchTab("graph")}>
-                <Workflow size={14} />
-                <span>打开探索双图</span>
+            <WorkProgress key={task.task_id} events={events} task={task} />
+            <div className="work-links">
+              <button onClick={() => onSwitchTab("graph")}>
+                <Workflow size={14} />探索双图
               </button>
-              <button className="btn-edge" onClick={() => onSwitchTab("files")}>
-                <FolderOpen size={14} />
-                <span>产物与文件 ({artifacts.length})</span>
+              <button onClick={() => onSwitchTab("files")}>
+                <FolderOpen size={14} />文件与产物 ({artifacts.length})
               </button>
-              {isActiveStatus(task.status) ? (
-                <button className="btn-danger" onClick={() => void onStopTask()}>
-                  <Square size={14} />
-                  <span>请求停止</span>
-                </button>
-              ) : null}
             </div>
           </div>
         </div>
@@ -415,8 +400,10 @@ export function ChatTab({
           ) : null}
 
           <textarea
+            ref={input}
             rows={2}
-            placeholder="输入 / 调用指令（/goal 修订目标、/steer 纠偏团队、/stop 停止、/graph 双图、/export 导出）"
+            aria-label="会话输入"
+            placeholder="输入消息，按 / 查看指令"
             value={draft}
             onChange={(e) => {
               setDraft(e.target.value);
@@ -424,38 +411,29 @@ export function ChatTab({
             }}
             onKeyDown={onKeyDown}
           />
-          <div className="spread">
-            <div className="row">
+          <div className="compose-tools">
               <button
-                className="btn-edge"
-                style={{ padding: "4px 9px", fontSize: 12 }}
-                onClick={() => setDraft("/")}
+                className="composer-tool"
+                aria-label="查看指令"
+                title="查看指令"
+                disabled={!!draft.trim()}
+                onClick={() => {setDraft("/"); setPicked(0); input.current?.focus();}}
               >
-                / 指令
+                <Plus size={18}/>
               </button>
-              <button
-                className="btn-edge"
-                style={{ padding: "4px 9px", fontSize: 12 }}
-                onClick={() => {
-                  downloadText(
-                    `${task.task_id}-export.json`,
-                    JSON.stringify({ task, goal, events }, null, 2),
-                    "application/json",
-                  );
-                  onToast("已导出会话 JSON");
-                }}
-              >
-                <Download size={12} />
-                <span>导出</span>
-              </button>
-            </div>
+            <span className="model-name" title={task.model_id || task.provider_alias}>
+              <Sparkles size={15}/><span>{task.model_id || task.provider_alias || "默认模型"}</span>
+            </span>
+            <span className="compose-hint">{teamMembers.length && isActiveStatus(task.status) ? "发送给 " + teamMembers[0].name : goal ? "直接输入将修改目标" : "指令模式"}</span>
+            <UsagePopover key={task.task_id} task={task} />
             <button
-              className="btn-primary"
+              className="compose-send"
+              aria-label="执行"
+              title="执行 (Enter)"
               disabled={busy || !draft.trim()}
               onClick={() => void executeInput()}
             >
-              <Send size={14} />
-              <span>执行</span>
+              <ArrowUp size={19} />
             </button>
           </div>
         </div>
@@ -464,46 +442,46 @@ export function ChatTab({
       {drawerOpen ? (
         <div className="side-drawer">
           <div className="spread">
-            <strong>工作区侧栏</strong>
+            <strong>工作区</strong>
             <button className="btn-icon" onClick={() => setDrawerOpen(false)} aria-label="收起侧栏">
               <X size={14} />
             </button>
           </div>
 
           {goal ? (
-            <div className="box" style={{ padding: 12 }}>
-              <div className="spread" style={{ marginBottom: 6 }}>
+            <details className="drawer-section" open>
+              <summary className="spread">
                 <span className="row" style={{ gap: 6 }}>
                   <Target size={14} style={{ color: "var(--accent)" }} />
-                  <strong>Goal v{goal.version}</strong>
+                  <strong>目标 v{goal.version}</strong>
                 </span>
-                <span className="tag">{goal.status}</span>
-              </div>
+                <span className="tag">{displayState(goal.status)}</span>
+              <ChevronRight size={14}/></summary>
               {goal.criteria.length === 0 ? (
-                <small>暂无声明式验收标准</small>
+                <small>暂无验收标准</small>
               ) : (
                 <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
                   {goal.criteria.map((c) => (
                     <div key={c.id} className="spread" style={{ fontSize: 12 }}>
-                      <span className="mono">{c.id}</span>
-                      <span className="tag">{c.status}</span>
+                      <span>{c.description || c.id}</span>
+                      <span className="tag">{displayState(c.status)}</span>
                     </div>
                   ))}
                 </div>
               )}
-            </div>
+            </details>
           ) : null}
 
-          <div className="box" style={{ padding: 12 }}>
-            <div className="spread" style={{ marginBottom: 8 }}>
+          <details className="drawer-section" open>
+              <summary className="spread">
               <span className="row" style={{ gap: 6 }}>
                 <FileText size={14} style={{ color: "var(--blue)" }} />
                 <strong>会话产物</strong>
               </span>
               <small>{artifacts.length} 个</small>
-            </div>
+            <ChevronRight size={14}/></summary>
             {artifacts.length === 0 ? (
-              <small>尚无落盘产物文件</small>
+              <small>暂无文件</small>
             ) : (
               <div className="file-list">
                 {artifacts.slice(0, 8).map((a) => (
@@ -520,29 +498,30 @@ export function ChatTab({
                 ))}
               </div>
             )}
-          </div>
+          </details>
 
-          <div className="box" style={{ padding: 12 }}>
-            <div className="spread" style={{ marginBottom: 8 }}>
+          <details className="drawer-section" open>
+            <summary className="spread">
               <span className="row" style={{ gap: 6 }}>
                 <Users size={14} style={{ color: "var(--green)" }} />
-                <strong>Team 成员</strong>
+                <strong>团队成员</strong>
               </span>
               <small>{teamMembers.length} 名</small>
-            </div>
+              <ChevronRight size={14}/>
+            </summary>
             {teamMembers.length === 0 ? (
-              <small>当前任务未派生 Team 成员</small>
+              <small>暂无团队成员</small>
             ) : (
               <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
                 {teamMembers.map((m) => (
                   <div key={m.name} className="spread" style={{ fontSize: 12 }}>
                     <span className="mono">{m.name}</span>
-                    <span className="tag">{m.status || "done"}</span>
+                    <span className="tag">{displayState(m.status || "done")}</span>
                   </div>
                 ))}
               </div>
             )}
-          </div>
+          </details>
         </div>
       ) : null}
     </div>

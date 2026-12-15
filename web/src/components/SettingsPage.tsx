@@ -1,4 +1,5 @@
 import { useState, type FormEvent } from "react";
+import { ColorPreferences } from "./ColorPreferences";
 import { KeyRound, Monitor, Moon, Plus, Star, Sun, Trash2 } from "lucide-react";
 import type {
   AddModelInput,
@@ -98,7 +99,7 @@ export function SettingsPage({
             <div>主题</div>
             <small>切换后立即生效</small>
           </div>
-          <div className="row">
+          <div className="row wrap">
             {(
               [
                 ["light", "浅色", Sun],
@@ -117,6 +118,8 @@ export function SettingsPage({
             ))}
           </div>
         </div>
+
+        <ColorPreferences prefs={prefs} onChange={onChangePrefs} />
 
         <div className="spread wrap">
           <div>
@@ -152,7 +155,7 @@ export function SettingsPage({
         <div className="spread wrap">
           <div>
             <div>动效开关</div>
-            <small>开启双图锚点流动动画与过渡效果</small>
+            <small>启用菜单和按钮的切换过渡</small>
           </div>
           <input
             type="checkbox"
@@ -172,7 +175,7 @@ export function SettingsPage({
               className="spread wrap"
               style={{
                 padding: "10px 12px",
-                borderRadius: 10,
+                borderRadius: "var(--control-radius)",
                 background: "var(--card-2)",
                 border: "1px solid var(--border)",
               }}
@@ -367,7 +370,7 @@ export function SettingsPage({
                   className="spread wrap"
                   style={{
                     padding: "8px 10px",
-                    borderRadius: 8,
+                    borderRadius: "var(--control-radius)",
                     background: "var(--card-2)",
                     fontSize: 13,
                   }}

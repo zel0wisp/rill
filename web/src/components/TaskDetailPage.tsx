@@ -35,7 +35,7 @@ const TABS: { id: TaskTabId; label: string }[] = [
   { id: "chat", label: "主会话" },
   { id: "activity", label: "活动记录" },
   { id: "graph", label: "探索双图" },
-  { id: "team", label: "Team 协作" },
+  { id: "team", label: "团队协作" },
   { id: "files", label: "文件与产物" },
   { id: "raw", label: "原始事件流" },
 ];
@@ -70,8 +70,8 @@ export function TaskDetailPage({
             <span className="dot" />
             {statusLabel(task.status)}
           </span>
-          <span className="tag">{task.kind}</span>
-          <span className="tag">{task.profile}</span>
+          <span className="tag">{task.kind === "run" ? "单次任务" : "多轮任务"}</span>
+          <span className="tag">{task.profile === "neutral" ? "通用" : task.profile}</span>
           {task.summary?.cancel_requested && !task.summary?.cancel_acknowledged ? (
             <span className="tag status-waiting_approval">已请求停止，等待执行器确认…</span>
           ) : null}

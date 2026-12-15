@@ -97,7 +97,7 @@ export function UsageDoctorPage({
                 className="spread wrap"
                 style={{
                   padding: "10px 12px",
-                  borderRadius: 9,
+                  borderRadius: "var(--control-radius)",
                   background: "var(--card-2)",
                   border: "1px solid var(--border)",
                 }}

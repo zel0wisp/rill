@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
+import { applyColors, resolveColors } from "./colors";
 import {
   ApiError,
   api,
@@ -108,6 +109,8 @@ export function App() {
         .filter(Boolean)
         .join(" ");
       document.body.style.setProperty("--fontsize", `${prefs.fontSize}px`);
+      const scheme = light ? "light" : "dark";
+      applyColors(resolveColors(prefs.colors, scheme), scheme);
     };
     apply();
     media.addEventListener("change", apply);

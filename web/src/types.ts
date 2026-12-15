@@ -298,6 +298,7 @@ export type PageId = "overview" | "tasks" | "usage" | "settings";
 export type TaskTabId = "chat" | "activity" | "graph" | "team" | "files" | "raw";
 
 export interface UiPrefs {
+  colors?: import("./colors").ColorSettings;
   theme: "dark" | "light" | "system";
   fontSize: number;
   compact: boolean;
