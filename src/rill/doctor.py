@@ -106,13 +106,12 @@ def run_doctor(*, workspace: Path | None = None, home: Path | None = None) -> di
         "mcp_sdk": _has_module("mcp"),
         "ui_backend": _has_module("fastapi") and _has_module("uvicorn"),
     }
+    mcp_note = 'installed' if extras["mcp_sdk"] else 'not installed (pip install "rill-agent[mcp]")'
+    ui_note = 'installed' if extras["ui_backend"] else 'not installed (pip install "rill-agent[ui]")'
     checks.append({
         "name": "optional_extras",
         "ok": True,
-        "detail": (
-            f"mcp={'installed' if extras['mcp_sdk'] else 'not installed (pip install \"rill-agent[mcp]\")'}, "
-            f"ui={'installed' if extras['ui_backend'] else 'not installed (pip install \"rill-agent[ui]\")'}"
-        ),
+        "detail": f"mcp={mcp_note}, ui={ui_note}",
     })
 
     return {
