@@ -1,0 +1,32 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Local secrets & runtime state
+.env
+.env.*
+!.env.example
+.rill/credentials.json
+.rill/local.*
+runs/
+*.cookies
+
+# Frontend
+web/node_modules/
+web/dist/
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
