@@ -1,0 +1,530 @@
+import { useCallback, useEffect, useState } from "react";
+import {
+  ApiError,
+  api,
+  getStoredToken,
+  setStoredToken,
+  subscribeTaskStream,
+  type SseConnectionState,
+} from "./api";
+import { OverviewPage } from "./components/OverviewPage";
+import { SettingsPage } from "./components/SettingsPage";
+import { Sidebar } from "./components/Sidebar";
+import { TaskDetailPage } from "./components/TaskDetailPage";
+import {
+  AuthModal,
+  CreateTaskModal,
+  FilePreviewModal,
+  SearchModal,
+} from "./components/TaskModals";
+import { TopBar } from "./components/TopBar";
+import { UsageDoctorPage } from "./components/UsageDoctorPage";
+import type {
+  AddModelInput,
+  CreateTaskInput,
+  DoctorResponse,
+  DualGraphDTO,
+  FilePreviewResponse,
+  GoalDocument,
+  HealthResponse,
+  ModelProfilePublic,
+  PageId,
+  ResolvedConfigResponse,
+  RillEvent,
+  TaskArtifact,
+  TaskListItem,
+  TaskSnapshot,
+  TaskTabId,
+  TeamMember,
+  UiPrefs,
+} from "./types";
+
+const PREFS_KEY = "rill_workbench_prefs_v1";
+
+function loadPrefs(): UiPrefs {
+  const defaults: UiPrefs = { theme: "dark", fontSize: 14, compact: false, motion: true };
+  try {
+    const raw = localStorage.getItem(PREFS_KEY);
+    if (!raw) return defaults;
+    return { ...defaults, ...JSON.parse(raw) };
+  } catch {
+    return defaults;
+  }
+}
+
+export function App() {
+  const [prefs, setPrefs] = useState<UiPrefs>(loadPrefs);
+  const [page, setPage] = useState<PageId>("overview");
+  const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
+  const [taskTab, setTaskTab] = useState<TaskTabId>("chat");
+  const [mobileNavOpen, setMobileNavOpen] = useState(false);
+
+  const [health, setHealth] = useState<HealthResponse | null>(null);
+  const [tasks, setTasks] = useState<TaskListItem[]>([]);
+  const [models, setModels] = useState<ModelProfilePublic[]>([]);
+  const [defaultModel, setDefaultModel] = useState("deepseek");
+  const [config, setConfig] = useState<ResolvedConfigResponse | null>(null);
+  const [doctor, setDoctor] = useState<DoctorResponse | null>(null);
+
+  const [snapshot, setSnapshot] = useState<TaskSnapshot | null>(null);
+  const [events, setEvents] = useState<RillEvent[]>([]);
+  const [graph, setGraph] = useState<DualGraphDTO | null>(null);
+  const [goal, setGoal] = useState<GoalDocument | null>(null);
+  const [teamMembers, setTeamMembers] = useState<TeamMember[]>([]);
+  const [artifacts, setArtifacts] = useState<TaskArtifact[]>([]);
+  const [sseState, setSseState] = useState<SseConnectionState | null>(null);
+
+  const [showCreate, setShowCreate] = useState(false);
+  const [showSearch, setShowSearch] = useState(false);
+  const [showAuth, setShowAuth] = useState(false);
+  const [filePreview, setFilePreview] = useState<FilePreviewResponse | null>(null);
+  const [toastMsg, setToastMsg] = useState("");
+
+  const toast = useCallback((msg: string) => {
+    setToastMsg(msg);
+  }, []);
+
+  useEffect(() => {
+    if (!toastMsg) return;
+    const t = window.setTimeout(() => setToastMsg(""), 2600);
+    return () => window.clearTimeout(t);
+  }, [toastMsg]);
+
+  // Apply appearance preferences to body
+  useEffect(() => {
+    try {
+      localStorage.setItem(PREFS_KEY, JSON.stringify(prefs));
+    } catch {
+      // ignore
+    }
+    const media = window.matchMedia("(prefers-color-scheme: light)");
+    const apply = () => {
+      const light = prefs.theme === "light" || (prefs.theme === "system" && media.matches);
+      document.body.className = [
+        light ? "light" : "",
+        prefs.compact ? "compact" : "",
+        prefs.motion ? "" : "still",
+      ]
+        .filter(Boolean)
+        .join(" ");
+      document.body.style.setProperty("--fontsize", `${prefs.fontSize}px`);
+    };
+    apply();
+    media.addEventListener("change", apply);
+    return () => media.removeEventListener("change", apply);
+  }, [prefs]);
+
+  const handleApiError = useCallback(
+    (err: unknown) => {
+      if (err instanceof ApiError && err.status === 401) {
+        setShowAuth(true);
+        toast("需要提供有效的 Workbench 访问令牌");
+        return;
+      }
+      toast(err instanceof Error ? err.message : String(err));
+    },
+    [toast],
+  );
+
+  const refreshGlobal = useCallback(async () => {
+    try {
+      const h = await api.health();
+      setHealth(h);
+      const [tRes, mRes, cRes, dRes] = await Promise.all([
+        api.listTasks(undefined, 100),
+        api.listModels(),
+        api.config(),
+        api.doctor(),
+      ]);
+      setTasks(tRes.tasks);
+      setModels(mRes.models);
+      setDefaultModel(mRes.default);
+      setConfig(cRes);
+      setDoctor(dRes);
+    } catch (err) {
+      handleApiError(err);
+    }
+  }, [handleApiError]);
+
+  const refreshTaskDetail = useCallback(
+    async (taskId: string) => {
+      try {
+        const [snap, evs, gr, tm, arts] = await Promise.all([
+          api.getTask(taskId),
+          api.getTaskEvents(taskId, 0),
+          api.getTaskGraph(taskId),
+          api.getTaskTeam(taskId),
+          api.listArtifacts(taskId),
+        ]);
+        setSnapshot(snap);
+        setEvents(evs.events);
+        setGraph(gr);
+        setTeamMembers(tm.members);
+        setArtifacts(arts.artifacts);
+        try {
+          const gRes = await api.getTaskGoal(taskId);
+          setGoal(gRes.goal);
+        } catch {
+          setGoal(null);
+        }
+      } catch (err) {
+        handleApiError(err);
+      }
+    },
+    [handleApiError],
+  );
+
+  useEffect(() => {
+    void refreshGlobal();
+  }, [refreshGlobal]);
+
+  // Subscribe to real-time SSE stream whenever a task is open
+  useEffect(() => {
+    if (page !== "tasks" || !selectedTaskId) {
+      setSseState(null);
+      return;
+    }
+    let cancelled = false;
+    let unsub: (() => void) | null = null;
+
+    const boot = async () => {
+      await refreshTaskDetail(selectedTaskId);
+      if (cancelled) return;
+      const latest = await api.getTaskEvents(selectedTaskId, 0);
+      if (cancelled) return;
+      setEvents(latest.events);
+      unsub = subscribeTaskStream(selectedTaskId, {
+        afterSeq: latest.last_seq,
+        onStateChange: (st) => {
+          if (!cancelled) setSseState(st);
+        },
+        onEvent: (ev) => {
+          if (cancelled) return;
+          setEvents((prev) => {
+            if (prev.some((x) => x.seq === ev.seq)) return prev;
+            return [...prev, ev];
+          });
+          if (
+            ev.type.startsWith("task.") ||
+            ev.type.startsWith("goal.") ||
+            ev.type.startsWith("team.") ||
+            ev.type.startsWith("settlement.") ||
+            ev.type === "graph.updated"
+          ) {
+            void api.getTask(selectedTaskId).then((s) => !cancelled && setSnapshot(s)).catch(() => {});
+            void api.getTaskGraph(selectedTaskId).then((g) => !cancelled && setGraph(g)).catch(() => {});
+            void api.getTaskGoal(selectedTaskId).then((g) => !cancelled && setGoal(g.goal)).catch(() => {});
+            void api.getTaskTeam(selectedTaskId).then((t) => !cancelled && setTeamMembers(t.members)).catch(() => {});
+            void api.listArtifacts(selectedTaskId).then((a) => !cancelled && setArtifacts(a.artifacts)).catch(() => {});
+            void api.listTasks(undefined, 100).then((r) => !cancelled && setTasks(r.tasks)).catch(() => {});
+          }
+        },
+      });
+    };
+
+    void boot();
+    return () => {
+      cancelled = true;
+      unsub?.();
+    };
+  }, [page, selectedTaskId, refreshTaskDetail]);
+
+  // Global keyboard shortcuts (Ctrl+K search, C/A/G task tabs, Esc close modals)
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setShowSearch((v) => !v);
+        return;
+      }
+      if (e.key === "Escape") {
+        setShowCreate(false);
+        setShowSearch(false);
+        setShowAuth(false);
+        setFilePreview(null);
+        return;
+      }
+      const target = e.target as HTMLElement | null;
+      if (
+        page !== "tasks" ||
+        !selectedTaskId ||
+        showCreate ||
+        showSearch ||
+        showAuth ||
+        filePreview ||
+        e.ctrlKey ||
+        e.metaKey ||
+        e.altKey ||
+        target?.matches("input, textarea, select")
+      ) {
+        return;
+      }
+      const k = e.key.toLowerCase();
+      if (k === "c") setTaskTab("chat");
+      if (k === "a") setTaskTab("activity");
+      if (k === "g") setTaskTab("graph");
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [page, selectedTaskId, showCreate, showSearch, showAuth, filePreview]);
+
+  const openTask = (taskId: string) => {
+    setSelectedTaskId(taskId);
+    setPage("tasks");
+    setTaskTab("chat");
+  };
+
+  const handleCreateTask = async (input: CreateTaskInput) => {
+    const created = await api.createTask(input);
+    toast(`已启动任务 ${created.task_id}`);
+    await refreshGlobal();
+    openTask(created.task_id);
+  };
+
+  const handleStopTask = async () => {
+    if (!selectedTaskId) return;
+    try {
+      const res = await api.stopTask(selectedTaskId, "user_requested");
+      toast(res.acknowledged ? "任务已停止" : "已发送停止请求，等待执行器确认…");
+      await refreshTaskDetail(selectedTaskId);
+      await refreshGlobal();
+    } catch (err) {
+      handleApiError(err);
+    }
+  };
+
+  const handleApproveGoal = async (approve: boolean, note: string) => {
+    if (!selectedTaskId) return;
+    try {
+      await api.decideGoal(selectedTaskId, approve, note);
+      toast(approve ? "已批准目标修订" : "已拒绝提案并保留原目标");
+      await refreshTaskDetail(selectedTaskId);
+      await refreshGlobal();
+    } catch (err) {
+      handleApiError(err);
+    }
+  };
+
+  const handleReviseGoal = async (objective: string, note: string) => {
+    if (!selectedTaskId) return;
+    try {
+      await api.reviseGoal(selectedTaskId, objective, undefined, note);
+      toast("目标修订已生效并同步任务状态");
+      await refreshTaskDetail(selectedTaskId);
+      await refreshGlobal();
+    } catch (err) {
+      handleApiError(err);
+    }
+  };
+
+  const handleSteerMember = async (member: string, message: string) => {
+    if (!selectedTaskId) return;
+    try {
+      const res = await api.steerMember(selectedTaskId, member, message);
+      toast(res.delivered_live ? `已实时纠偏 ${member}` : `已写入 ${member} 纠偏邮箱`);
+      await refreshTaskDetail(selectedTaskId);
+    } catch (err) {
+      handleApiError(err);
+    }
+  };
+
+  const handlePreviewFile = async (path: string, root: "workdir" | "session") => {
+    if (!selectedTaskId) return;
+    try {
+      const res = await api.previewFile(selectedTaskId, path, root);
+      setFilePreview(res);
+    } catch (err) {
+      handleApiError(err);
+    }
+  };
+
+  const handleAddModel = async (payload: AddModelInput) => {
+    await api.addModel(payload);
+    toast(`已添加模型 ${payload.alias}`);
+    await refreshGlobal();
+  };
+
+  const handleRemoveModel = async (alias: string) => {
+    try {
+      await api.removeModel(alias);
+      toast(`已删除模型 ${alias}`);
+      await refreshGlobal();
+    } catch (err) {
+      handleApiError(err);
+    }
+  };
+
+  const handleSetDefaultModel = async (alias: string) => {
+    try {
+      await api.setDefaultModel(alias);
+      toast(`默认模型已切换为 ${alias}`);
+      await refreshGlobal();
+    } catch (err) {
+      handleApiError(err);
+    }
+  };
+
+  const handleUpdateConfig = async (key: string, value: unknown) => {
+    try {
+      await api.updateConfig(key, value);
+      toast(`已更新配置 ${key}=${String(value)}`);
+      await refreshGlobal();
+    } catch (err) {
+      handleApiError(err);
+    }
+  };
+
+  return (
+    <div className="shell">
+      <Sidebar
+        page={page}
+        selectedTaskId={selectedTaskId}
+        tasks={tasks}
+        health={health}
+        mobileOpen={mobileNavOpen}
+        onCloseMobile={() => setMobileNavOpen(false)}
+        onNavigate={(nextPage, taskId) => {
+          setPage(nextPage);
+          if (taskId !== undefined) setSelectedTaskId(taskId);
+          else if (nextPage === "tasks" && !selectedTaskId && tasks.length > 0) {
+            setSelectedTaskId(tasks[0].task_id);
+          }
+        }}
+        onCreateTask={() => setShowCreate(true)}
+        onOpenAuth={() => setShowAuth(true)}
+      />
+
+      <div className="main-area">
+        <TopBar
+          page={page}
+          taskTitle={page === "tasks" && snapshot ? snapshot.task.title || snapshot.task.task_id : undefined}
+          sseState={page === "tasks" ? sseState : null}
+          lastSeq={events.length > 0 ? events[events.length - 1].seq : snapshot?.last_seq}
+          onOpenMobile={() => setMobileNavOpen(true)}
+          onOpenSearch={() => setShowSearch(true)}
+          onOpenCreate={() => setShowCreate(true)}
+          onRefresh={() => {
+            void refreshGlobal();
+            if (page === "tasks" && selectedTaskId) void refreshTaskDetail(selectedTaskId);
+          }}
+        />
+
+        <main className="page-body">
+          {page === "overview" ? (
+            <OverviewPage
+              tasks={tasks}
+              doctor={doctor}
+              onSelectTask={openTask}
+              onCreateTask={() => setShowCreate(true)}
+            />
+          ) : null}
+
+          {page === "tasks" ? (
+            snapshot && selectedTaskId ? (
+              <TaskDetailPage
+                snapshot={snapshot}
+                tab={taskTab}
+                events={events}
+                graph={graph}
+                goal={goal}
+                teamMembers={teamMembers}
+                artifacts={artifacts}
+                onSwitchTab={setTaskTab}
+                onStopTask={handleStopTask}
+                onApproveGoal={handleApproveGoal}
+                onReviseGoal={handleReviseGoal}
+                onSteerMember={handleSteerMember}
+                onRefreshGraph={async () => {
+                  const g = await api.getTaskGraph(selectedTaskId);
+                  setGraph(g);
+                  toast("已刷新探索双图");
+                }}
+                onPreviewFile={handlePreviewFile}
+                onToast={toast}
+              />
+            ) : (
+              <OverviewPage
+                tasks={tasks}
+                doctor={doctor}
+                onSelectTask={openTask}
+                onCreateTask={() => setShowCreate(true)}
+              />
+            )
+          ) : null}
+
+          {page === "usage" ? (
+            <UsageDoctorPage
+              tasks={tasks}
+              doctor={doctor}
+              onRefreshDoctor={async (ws) => {
+                const d = await api.doctor(ws);
+                setDoctor(d);
+              }}
+              onGrantTrust={async (ws, note) => {
+                await api.grantTrust(ws, note);
+                toast("已授予工作区信任");
+                await refreshGlobal();
+              }}
+              onRevokeTrust={async (ws) => {
+                await api.revokeTrust(ws);
+                toast("已撤销工作区信任");
+                await refreshGlobal();
+              }}
+              onSelectTask={openTask}
+            />
+          ) : null}
+
+          {page === "settings" ? (
+            <SettingsPage
+              prefs={prefs}
+              onChangePrefs={(patch) => setPrefs((p) => ({ ...p, ...patch }))}
+              models={models}
+              defaultModel={defaultModel}
+              config={config}
+              onAddModel={handleAddModel}
+              onRemoveModel={handleRemoveModel}
+              onSetDefaultModel={handleSetDefaultModel}
+              onUpdateConfig={handleUpdateConfig}
+              onOpenAuth={() => setShowAuth(true)}
+            />
+          ) : null}
+        </main>
+      </div>
+
+      {showCreate ? (
+        <CreateTaskModal
+          models={models}
+          defaultModel={defaultModel}
+          onClose={() => setShowCreate(false)}
+          onSubmit={handleCreateTask}
+        />
+      ) : null}
+
+      {showSearch ? (
+        <SearchModal
+          tasks={tasks}
+          onClose={() => setShowSearch(false)}
+          onSelect={openTask}
+        />
+      ) : null}
+
+      {filePreview ? (
+        <FilePreviewModal preview={filePreview} onClose={() => setFilePreview(null)} />
+      ) : null}
+
+      {showAuth ? (
+        <AuthModal
+          initialToken={getStoredToken()}
+          onClose={() => setShowAuth(false)}
+          onSave={(tok) => {
+            setStoredToken(tok);
+            toast(tok ? "已保存访问令牌，正在重连…" : "已清除访问令牌");
+            void refreshGlobal();
+          }}
+        />
+      ) : null}
+
+      {toastMsg ? <div className="toast">{toastMsg}</div> : null}
+    </div>
+  );
+}
