@@ -43,6 +43,7 @@ interface ChatTabProps {
   artifacts: TaskArtifact[];
   teamMembers: TeamMember[];
   onSwitchTab: (tab: TaskTabId) => void;
+  onSendMessage: (message: string) => Promise<boolean>;
   onApproveGoal: (approve: boolean, note: string) => Promise<boolean>;
   onReviseGoal: (objective: string, note: string) => Promise<boolean>;
   onSteerMember: (member: string, message: string) => Promise<boolean>;
@@ -75,6 +76,7 @@ export function ChatTab({
   artifacts,
   teamMembers,
   onSwitchTab,
+  onSendMessage,
   onApproveGoal,
   onReviseGoal,
   onSteerMember,
@@ -113,10 +115,87 @@ export function ChatTab({
       : null;
 
   const keyEvents = useMemo(() => events.filter(isProgressEvent), [events]);
+
+  const chatTurns = useMemo(() => {
+    type TurnSegment = {
+      id: number;
+      userText: string;
+      userTs?: number;
+      progressEvents: RillEvent[];
+      replies: { seq: number; ts: number; text: string }[];
+      streamingText: string;
+    };
+    const turns: TurnSegment[] = [];
+    const ensureTurn = (fallbackText: string, ts?: number): TurnSegment => {
+      if (turns.length === 0) {
+        turns.push({ id: 0, userText: fallbackText, userTs: ts, progressEvents: [], replies: [], streamingText: "" });
+      }
+      return turns[turns.length - 1];
+    };
+
+    for (const ev of events) {
+      if (ev.type === "chat.user_message") {
+        const msgText = typeof ev.payload?.text === "string" ? ev.payload.text : "";
+        if (msgText.trim()) {
+          turns.push({
+            id: ev.seq,
+            userText: msgText,
+            userTs: ev.ts,
+            progressEvents: [],
+            replies: [],
+            streamingText: "",
+          });
+        }
+        continue;
+      }
+      if (ev.type === "chat.assistant_delta") {
+        const cur = ensureTurn(task.objective, task.created_at);
+        const delta = typeof ev.payload?.delta === "string" ? ev.payload.delta : "";
+        if (delta) cur.streamingText += delta;
+        continue;
+      }
+      if (ev.type === "chat.assistant_message") {
+        const cur = ensureTurn(task.objective, task.created_at);
+        const msgText = typeof ev.payload?.text === "string" ? ev.payload.text : "";
+        cur.streamingText = "";
+        if (msgText.trim()) {
+          cur.replies.push({ seq: ev.seq, ts: ev.ts, text: msgText });
+        }
+        continue;
+      }
+      if (isProgressEvent(ev)) {
+        const cur = ensureTurn(task.objective, task.created_at);
+        cur.progressEvents.push(ev);
+      }
+    }
+
+    if (turns.length === 0) {
+      turns.push({
+        id: 0,
+        userText: task.objective,
+        userTs: task.created_at,
+        progressEvents: [],
+        replies: [],
+        streamingText: "",
+      });
+    }
+    return turns;
+  }, [events, task.objective, task.created_at]);
+
+  const active = isActiveStatus(task.status);
   const [menu, setMenu] = useState<"index" | "more" | null>(null);
   const toolbar = useRef<HTMLDivElement>(null);
   const input = useRef<HTMLTextAreaElement>(null);
   const stream = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    const box = stream.current;
+    if (!box) return;
+    const nearBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 140;
+    if (nearBottom) {
+      box.scrollTop = box.scrollHeight;
+    }
+  }, [events.length]);
 
   useEffect(() => {
     if (!menu) return;
@@ -222,26 +301,13 @@ export function ChatTab({
       return;
     }
 
-    // Default behavior: if team has an active member, steer first member; otherwise revise goal when goal exists
-    if (teamMembers.length > 0 && isActiveStatus(task.status)) {
-      setBusy(true);
-      try {
-        if (await onSteerMember(teamMembers[0].name, text)) setDraft("");
-      } finally {
-        setBusy(false);
-      }
-      return;
+    // Direct conversational reply with Rill (live-queued if running, or follow-up turn if idle/completed)
+    setBusy(true);
+    try {
+      if (await onSendMessage(text)) setDraft("");
+    } finally {
+      setBusy(false);
     }
-    if (goal) {
-      setBusy(true);
-      try {
-        if (await onReviseGoal(text, "updated objective from workbench")) setDraft("");
-      } finally {
-        setBusy(false);
-      }
-      return;
-    }
-    onToast("请使用 /goal、/steer、/stop、/graph 或 /export 指令操作当前任务。");
   };
 
   const chooseCommand = (key: string) => {
@@ -315,72 +381,112 @@ export function ChatTab({
         </div>
 
         <div className="chat-stream" ref={stream}>
-          <div className="bubble" aria-label="当前目标">{task.objective}</div>
+          {chatTurns.map((turn, idx) => {
+            const isLatest = idx === chatTurns.length - 1;
+            const turnTask: TaskRecord = isLatest ? task : { ...task, status: "completed" };
+            return (
+              <div key={turn.id} className="chat-turn">
+                <div className="bubble" aria-label={idx === 0 ? "当前目标" : "用户消息"}>
+                  {turn.userText}
+                </div>
 
-          {pendingProposal ? (
-            <div className="proposal-banner">
-              <div className="spread wrap" style={{ marginBottom: 8 }}>
-                <div className="row">
-                  <Target size={16} style={{ color: "var(--amber)" }} />
-                  <strong>Agent 提出了目标修订提案（等待人工审批）</strong>
-                </div>
-                <span className="tag status-waiting_approval">基于 v{pendingProposal.base_version}</span>
-              </div>
-              <p style={{ marginBottom: 8 }}>理由：{pendingProposal.rationale}</p>
-              {pendingProposal.proposed_objective ? (
-                <div style={{ marginBottom: 6 }}>
-                  <small>建议目标：</small>
-                  <div style={{ fontWeight: 600 }}>{pendingProposal.proposed_objective}</div>
-                </div>
-              ) : null}
-              {pendingProposal.proposed_scope && pendingProposal.proposed_scope.length > 0 ? (
-                <div style={{ marginBottom: 10 }}>
-                  <small>建议授权范围：</small>
-                  <span className="mono" style={{ fontSize: 12 }}>
-                    {" "}
-                    {pendingProposal.proposed_scope.join(", ")}
-                  </span>
-                </div>
-              ) : null}
-              <div className="row wrap">
-                <input
-                  className="field-input grow"
-                  placeholder="审批备注（可选）"
-                  readOnly={busy}
-                  value={decisionNote}
-                  onChange={(e) => setDecisionNote(e.target.value)}
-                />
-                <button
-                  className="btn-success"
-                  disabled={busy}
-                  onClick={() => void handleDecision(true)}
-                >
-                  <Check size={14} />
-                  <span>批准修订</span>
-                </button>
-                <button
-                  className="btn-danger"
-                  disabled={busy}
-                  onClick={() => void handleDecision(false)}
-                >
-                  <X size={14} />
-                  <span>拒绝保持原目标</span>
-                </button>
-              </div>
-            </div>
-          ) : null}
+                {idx === 0 && pendingProposal ? (
+                  <div className="proposal-banner">
+                    <div className="spread wrap" style={{ marginBottom: 8 }}>
+                      <div className="row">
+                        <Target size={16} style={{ color: "var(--amber)" }} />
+                        <strong>Agent 提出了目标修订提案（等待人工审批）</strong>
+                      </div>
+                      <span className="tag status-waiting_approval">基于 v{pendingProposal.base_version}</span>
+                    </div>
+                    <p style={{ marginBottom: 8 }}>理由：{pendingProposal.rationale}</p>
+                    {pendingProposal.proposed_objective ? (
+                      <div style={{ marginBottom: 6 }}>
+                        <small>建议目标：</small>
+                        <div style={{ fontWeight: 600 }}>{pendingProposal.proposed_objective}</div>
+                      </div>
+                    ) : null}
+                    {pendingProposal.proposed_scope && pendingProposal.proposed_scope.length > 0 ? (
+                      <div style={{ marginBottom: 10 }}>
+                        <small>建议授权范围：</small>
+                        <span className="mono" style={{ fontSize: 12 }}>
+                          {" "}
+                          {pendingProposal.proposed_scope.join(", ")}
+                        </span>
+                      </div>
+                    ) : null}
+                    <div className="row wrap">
+                      <input
+                        className="field-input grow"
+                        placeholder="审批备注（可选）"
+                        readOnly={busy}
+                        value={decisionNote}
+                        onChange={(e) => setDecisionNote(e.target.value)}
+                      />
+                      <button
+                        className="btn-success"
+                        disabled={busy}
+                        onClick={() => void handleDecision(true)}
+                      >
+                        <Check size={14} />
+                        <span>批准修订</span>
+                      </button>
+                      <button
+                        className="btn-danger"
+                        disabled={busy}
+                        onClick={() => void handleDecision(false)}
+                      >
+                        <X size={14} />
+                        <span>拒绝保持原目标</span>
+                      </button>
+                    </div>
+                  </div>
+                ) : null}
 
-          <div className="agent-msg">
-            <WorkProgress key={task.task_id} events={events} task={task} />
-            <div className="work-links">
-              <button onClick={() => onSwitchTab("graph")}>
-                <Workflow size={14} />探索双图
-              </button>
-              <button onClick={() => onSwitchTab("files")}>
-                <FolderOpen size={14} />文件与产物 ({artifacts.length})
-              </button>
-            </div>
-          </div>
+                <div className="agent-msg">
+                  {(turn.progressEvents.length > 0 || (isLatest && active)) ? (
+                    <WorkProgress key={`${task.task_id}-${turn.id}`} events={turn.progressEvents} task={turnTask} />
+                  ) : null}
+
+                  {turn.replies.map((rep) => (
+                    <div key={rep.seq} className="assistant-reply">
+                      <div className="assistant-header">
+                        <Sparkles size={14} style={{ color: "var(--accent)" }} />
+                        <strong>Rill</strong>
+                        <small className="mono">{formatClock(rep.ts)}</small>
+                      </div>
+                      <div className="assistant-body">{rep.text}</div>
+                    </div>
+                  ))}
+
+                  {isLatest && active && turn.streamingText ? (
+                    <div className="assistant-reply streaming">
+                      <div className="assistant-header">
+                        <Sparkles size={14} style={{ color: "var(--accent)" }} />
+                        <strong>Rill</strong>
+                        <small>正在回复…</small>
+                      </div>
+                      <div className="assistant-body">
+                        {turn.streamingText}
+                        <span className="stream-cursor" aria-hidden="true" />
+                      </div>
+                    </div>
+                  ) : null}
+
+                  {isLatest ? (
+                    <div className="work-links">
+                      <button onClick={() => onSwitchTab("graph")}>
+                        <Workflow size={14} />探索双图
+                      </button>
+                      <button onClick={() => onSwitchTab("files")}>
+                        <FolderOpen size={14} />文件与产物 ({artifacts.length})
+                      </button>
+                    </div>
+                  ) : null}
+                </div>
+              </div>
+            );
+          })}
         </div>
 
         <div className="composer">
@@ -427,7 +533,9 @@ export function ChatTab({
             <span className="model-name" title={task.model_id || task.provider_alias}>
               <Sparkles size={15}/><span>{task.model_id || task.provider_alias || "默认模型"}</span>
             </span>
-            <span className="compose-hint">{teamMembers.length && isActiveStatus(task.status) ? "发送给 " + teamMembers[0].name : goal ? "直接输入将修改目标" : "指令模式"}</span>
+            <span className="compose-hint">
+              {active ? "正在回复，发送消息将实时插入" : "Enter 发送消息与 Rill 对话 · / 调用指令"}
+            </span>
             <UsagePopover key={task.task_id} task={task} />
             <button
               className="compose-send"

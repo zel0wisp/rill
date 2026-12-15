@@ -23,7 +23,6 @@ import {
 import { TopBar } from "./components/TopBar";
 import { UsageDoctorPage } from "./components/UsageDoctorPage";
 import type {
-  AddModelInput,
   CreateTaskInput,
   DoctorResponse,
   DualGraphDTO,
@@ -84,6 +83,7 @@ export function App() {
   const [sseState, setSseState] = useState<SseConnectionState | null>(null);
 
   const [showCreate, setShowCreate] = useState(false);
+  const [quickStarting, setQuickStarting] = useState(false);
   const [showSearch, setShowSearch] = useState(false);
   const [showAuth, setShowAuth] = useState(false);
   const [filePreview, setFilePreview] = useState<FilePreviewResponse | null>(null);
@@ -230,11 +230,11 @@ export function App() {
             if (prev.some((x) => x.seq === ev.seq)) return prev;
             return [...prev, ev];
           });
-          if (["turn.started", "wave.finished", "budget.settled"].includes(ev.type) && timer === undefined) {
+          if (["turn.started", "wave.finished", "budget.settled", "chat.assistant_message"].includes(ev.type) && timer === undefined) {
             timer = window.setTimeout(() => {
               timer = undefined;
               if (!cancelled) updateSnapshot();
-            }, 500);
+            }, 400);
           }
           if (
             ev.type.startsWith("task.") ||
@@ -331,6 +331,54 @@ export function App() {
     openTask(created.task_id);
   };
 
+  const handleQuickStartChat = async () => {
+    const prompt = draft.task.trim();
+    if (!prompt || quickStarting) return;
+    setQuickStarting(true);
+    try {
+      const cfgProfile = config?.values?.profile;
+      const profile =
+        cfgProfile === "neutral" || cfgProfile === "objective" || cfgProfile === "security"
+          ? cfgProfile
+          : "security";
+      const provider = draft.provider || defaultModel || undefined;
+      await handleCreateTask({
+        task: prompt,
+        workdir: draft.workdir.trim() || ".",
+        kind: "run",
+        title: prompt.slice(0, 36),
+        profile,
+        mode: "audit",
+        provider,
+        sandbox: "local",
+        enable_goal_tool: true,
+        settlement_enabled: true,
+      });
+    } catch (err) {
+      handleApiError(err);
+    } finally {
+      setQuickStarting(false);
+    }
+  };
+
+  const handleSendMessage = async (message: string) => {
+    if (!selectedTaskId) return false;
+    try {
+      const res = await api.sendMessage(selectedTaskId, message);
+      if (res.mode === "queued_live") {
+        toast("消息已插入当前对话，Rill 将立即响应");
+      }
+      void api.getTask(selectedTaskId).then((s) => {
+        if (currentTask.current === selectedTaskId) setSnapshot(s);
+      }).catch(() => {});
+      void api.listTasks(undefined, 100).then((r) => setTasks(r.tasks)).catch(() => {});
+      return true;
+    } catch (err) {
+      handleApiError(err);
+      return false;
+    }
+  };
+
   const handleStopTask = async () => {
     if (!selectedTaskId) return false;
     try {
@@ -396,32 +444,6 @@ export function App() {
     }
   };
 
-  const handleAddModel = async (payload: AddModelInput) => {
-    await api.addModel(payload);
-    toast(`已添加模型 ${payload.alias}`);
-    await refreshGlobal();
-  };
-
-  const handleRemoveModel = async (alias: string) => {
-    try {
-      await api.removeModel(alias);
-      toast(`已删除模型 ${alias}`);
-      await refreshGlobal();
-    } catch (err) {
-      handleApiError(err);
-    }
-  };
-
-  const handleSetDefaultModel = async (alias: string) => {
-    try {
-      await api.setDefaultModel(alias);
-      toast(`默认模型已切换为 ${alias}`);
-      await refreshGlobal();
-    } catch (err) {
-      handleApiError(err);
-    }
-  };
-
   const handleUpdateConfig = async (key: string, value: unknown) => {
     try {
       await api.updateConfig(key, value);
@@ -465,6 +487,8 @@ export function App() {
         <main className={page === "new" ? "start-page" : "page-body"}>
           {page === "new" && (
             <NewChat draft={draft} onChange={setDraft} models={models} defaultModel={defaultModel}
+              starting={quickStarting}
+              onStart={handleQuickStartChat}
               onSearch={() => setShowSearch(true)} onSettings={setSettings}
               onReview={() => setShowCreate(true)} />
           )}
@@ -487,6 +511,7 @@ export function App() {
                 teamMembers={teamMembers}
                 artifacts={artifacts}
                 onSwitchTab={setTaskTab}
+                onSendMessage={handleSendMessage}
                 onStopTask={handleStopTask}
                 onApproveGoal={handleApproveGoal}
                 onReviseGoal={handleReviseGoal}
@@ -545,9 +570,7 @@ export function App() {
               models={models}
               defaultModel={defaultModel}
               config={config}
-              onAddModel={handleAddModel}
-              onRemoveModel={handleRemoveModel}
-              onSetDefaultModel={handleSetDefaultModel}
+              onModelsChanged={async message => { await refreshGlobal(); toast(message); }}
               onUpdateConfig={handleUpdateConfig}
               onOpenAuth={() => { setSettings(null); setShowAuth(true); }}
             />

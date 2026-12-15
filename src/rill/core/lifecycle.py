@@ -133,6 +133,7 @@ class TaskLifecycleStore:
         reason: str = "",
         summary_update: dict[str, Any] | None = None,
         allow_noop: bool = True,
+        allow_reopen: bool = False,
     ) -> tuple[TaskRecord, str]:
         """Atomically transition status, returning `(updated_record, previous_status)`."""
         if target not in TASK_STATUSES:
@@ -152,7 +153,7 @@ class TaskLifecycleStore:
                 return TaskRecord.from_dict(data), prev
 
             allowed = ALLOWED_TRANSITIONS.get(prev, frozenset())
-            if target not in allowed:
+            if target not in allowed and not (allow_reopen and prev == "completed" and target == "running"):
                 raise InvalidTransitionError(
                     f"Illegal lifecycle transition for {data.get('task_id')}: {prev!r} -> {target!r}"
                 )

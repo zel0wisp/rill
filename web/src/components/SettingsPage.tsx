@@ -1,8 +1,8 @@
-import { useEffect, useRef, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState } from "react";
+import { ModelSettings } from "./ModelSettings";
 import { ColorPreferences } from "./ColorPreferences";
-import { Boxes, SlidersHorizontal, Palette, Puzzle, Settings, X, KeyRound, Monitor, Moon, Plus, Star, Sun, Trash2 } from "lucide-react";
+import { Boxes, SlidersHorizontal, Palette, Puzzle, Settings, X, KeyRound, Monitor, Moon, Sun } from "lucide-react";
 import type {
-  AddModelInput,
   DoctorResponse,
   ModelProfilePublic,
   ResolvedConfigResponse,
@@ -29,9 +29,7 @@ interface SettingsPageProps {
   models: ModelProfilePublic[];
   defaultModel: string;
   config: ResolvedConfigResponse | null;
-  onAddModel: (payload: AddModelInput) => Promise<void>;
-  onRemoveModel: (alias: string) => Promise<void>;
-  onSetDefaultModel: (alias: string) => Promise<void>;
+  onModelsChanged: (message: string) => Promise<void>;
   onUpdateConfig: (key: string, value: unknown) => Promise<void>;
   onOpenAuth: () => void;
 }
@@ -43,9 +41,7 @@ export function SettingsPage({
   models,
   defaultModel,
   config,
-  onAddModel,
-  onRemoveModel,
-  onSetDefaultModel,
+  onModelsChanged,
   onUpdateConfig,
   onOpenAuth,
 }: SettingsPageProps) {
@@ -59,53 +55,9 @@ export function SettingsPage({
   }, []);
   useEffect(() => { content.current?.scrollTo(0, 0); }, [section]);
   const sdk = doctor?.extras?.mcp_sdk;
-  const [alias, setAlias] = useState("");
-  const [modelId, setModelId] = useState("");
-  const [apiBase, setApiBase] = useState("http://127.0.0.1:11434/v1");
-  const [protocol, setProtocol] = useState("openai-chat");
-  const [apiKeyEnv, setApiKeyEnv] = useState("");
-  const [apiKey, setApiKey] = useState("");
-  const [pricingMode, setPricingMode] = useState<"free" | "priced" | "unknown">("free");
-  const [inPrice, setInPrice] = useState("0.50");
-  const [outPrice, setOutPrice] = useState("1.50");
-  const [maxConc, setMaxConc] = useState("2");
-  const [setAsDefault, setSetAsDefault] = useState(false);
-  const [busy, setBusy] = useState(false);
-  const [err, setErr] = useState("");
-
-  const handleAddModel = async (e: FormEvent) => {
-    e.preventDefault();
-    setErr("");
-    setBusy(true);
-    try {
-      const payload: AddModelInput = {
-        alias: alias.trim(),
-        model: modelId.trim(),
-        api_base: apiBase.trim(),
-        protocol,
-        api_key_env: apiKeyEnv.trim() || undefined,
-        api_key: apiKey.trim() || undefined,
-        free: pricingMode === "free",
-        max_concurrency: Math.max(1, Number(maxConc) || 1),
-        set_as_default: setAsDefault,
-      };
-      if (pricingMode === "priced") {
-        payload.input_price_per_1m = Number(inPrice);
-        payload.output_price_per_1m = Number(outPrice);
-      }
-      await onAddModel(payload);
-      setAlias("");
-      setModelId("");
-      setApiKey("");
-    } catch (e2) {
-      setErr(e2 instanceof Error ? e2.message : String(e2));
-    } finally {
-      setBusy(false);
-    }
-  };
 
   return (
-    <dialog ref={dialog} className="settings-window" aria-label="设置" onCancel={onClose}
+    <dialog ref={dialog} className="settings-window" data-section={section} aria-label="设置" onCancel={onClose}
       onClick={e => { if (e.target === e.currentTarget) onClose(); }}>
       <div className="settings-inner">
         <header className="spread">
@@ -211,187 +163,7 @@ export function SettingsPage({
 
             </section>
             <section hidden={section !== "models"}>
-              <div className="box" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-                <h2>模型注册表（默认：{defaultModel}）</h2>
-                <div style={{ display: "grid", gap: 8 }}>
-                  {models.map((m) => (
-                    <div
-                      key={m.alias}
-                      className="spread wrap"
-                      style={{
-                        padding: "10px 12px",
-                        borderRadius: "var(--control-radius)",
-                        background: "var(--card-2)",
-                        border: "1px solid var(--border)",
-                      }}
-                    >
-                      <div>
-                        <div className="row wrap">
-                          <strong className="mono">{m.alias}</strong>
-                          <span className="tag mono">{m.model}</span>
-                          <span className="tag">{m.protocol}</span>
-                          <span className="tag">{m.pricing_status}</span>
-                          <span className="tag">conc≤{m.max_concurrency}</span>
-                          {m.default ? (
-                            <span className="tag" style={{ color: "var(--green)" }}>
-                              ★ 默认
-                            </span>
-                          ) : null}
-                        </div>
-                        <small className="mono">
-                          {m.api_base} · source={m.source} · key={m.key_configured ? "configured" : "missing"}
-                        </small>
-                      </div>
-                      <div className="row">
-                        {!m.default ? (
-                          <button className="btn-edge" onClick={() => void onSetDefaultModel(m.alias)}>
-                            <Star size={13} />
-                            <span>设为默认</span>
-                          </button>
-                        ) : null}
-                        {m.source === "user" ? (
-                          <button className="btn-danger" onClick={() => void onRemoveModel(m.alias)}>
-                            <Trash2 size={13} />
-                            <span>删除</span>
-                          </button>
-                        ) : null}
-                      </div>
-                    </div>
-                  ))}
-                </div>
-
-                <hr />
-                <form onSubmit={handleAddModel} style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-                  <h3>添加自定义模型（OpenAI 兼容 / Anthropic / Ollama）</h3>
-                  <div className="form-grid">
-                    <label className="field-label">
-                      别名（alias）
-                      <input
-                        className="field-input mono"
-                        required
-                        placeholder="例如：my-qwen 或 ollama-coder"
-                        value={alias}
-                        onChange={(e) => setAlias(e.target.value)}
-                      />
-                    </label>
-                    <label className="field-label">
-                      模型 ID（model）
-                      <input
-                        className="field-input mono"
-                        required
-                        placeholder="例如：qwen3-coder-plus"
-                        value={modelId}
-                        onChange={(e) => setModelId(e.target.value)}
-                      />
-                    </label>
-                    <label className="field-label">
-                      API Base URL
-                      <input
-                        className="field-input mono"
-                        required
-                        value={apiBase}
-                        onChange={(e) => setApiBase(e.target.value)}
-                      />
-                    </label>
-                    <label className="field-label">
-                      协议与并发上限
-                      <div className="row">
-                        <select className="field-select" value={protocol} onChange={(e) => setProtocol(e.target.value)}>
-                          <option value="openai-chat">openai-chat</option>
-                          <option value="openai-responses">openai-responses</option>
-                          <option value="anthropic">anthropic</option>
-                        </select>
-                        <input
-                          className="field-input mono"
-                          type="number"
-                          min={1}
-                          style={{ width: 90 }}
-                          value={maxConc}
-                          onChange={(e) => setMaxConc(e.target.value)}
-                        />
-                      </div>
-                    </label>
-                    <label className="field-label">
-                      环境变量名（可选）
-                      <input
-                        className="field-input mono"
-                        placeholder="如 DASHSCOPE_API_KEY"
-                        value={apiKeyEnv}
-                        onChange={(e) => setApiKeyEnv(e.target.value)}
-                      />
-                    </label>
-                    <label className="field-label">
-                      直接写入用户凭据库（可选，保存在 ~/.rill/credentials.json）
-                      <input
-                        className="field-input mono"
-                        type="password"
-                        placeholder="留空则使用环境变量或无密钥本地模型"
-                        value={apiKey}
-                        onChange={(e) => setApiKey(e.target.value)}
-                      />
-                    </label>
-                  </div>
-
-                  <div className="row wrap" style={{ gap: 14 }}>
-                    <label className="field-label" style={{ width: 170 }}>
-                      定价状态（4 态定价）
-                      <select
-                        className="field-select"
-                        value={pricingMode}
-                        onChange={(e) => setPricingMode(e.target.value as "free" | "priced" | "unknown")}
-                      >
-                        <option value="free">free（免费/本地模型）</option>
-                        <option value="priced">complete（输入+输出定价）</option>
-                        <option value="unknown">unknown（未知价格）</option>
-                      </select>
-                    </label>
-                    {pricingMode === "priced" ? (
-                      <>
-                        <label className="field-label" style={{ width: 150 }}>
-                          Input $/1M tokens
-                          <input
-                            className="field-input mono"
-                            type="number"
-                            min={0}
-                            step="0.01"
-                            value={inPrice}
-                            onChange={(e) => setInPrice(e.target.value)}
-                          />
-                        </label>
-                        <label className="field-label" style={{ width: 150 }}>
-                          Output $/1M tokens
-                          <input
-                            className="field-input mono"
-                            type="number"
-                            min={0}
-                            step="0.01"
-                            value={outPrice}
-                            onChange={(e) => setOutPrice(e.target.value)}
-                          />
-                        </label>
-                      </>
-                    ) : null}
-                    <label className="row" style={{ marginTop: 14, cursor: "pointer" }}>
-                      <input
-                        type="checkbox"
-                        checked={setAsDefault}
-                        onChange={(e) => setSetAsDefault(e.target.checked)}
-                      />
-                      <span>设为默认模型</span>
-                    </label>
-                  </div>
-
-                  {err ? <div style={{ color: "var(--red)", fontSize: 13 }}>{err}</div> : null}
-
-                  <div>
-                    <button type="submit" className="btn-primary" disabled={busy}>
-                      <Plus size={14} />
-                      <span>{busy ? "保存中…" : "添加自定义模型"}</span>
-                    </button>
-                  </div>
-                </form>
-              </div>
-
+              <ModelSettings models={models} defaultModel={defaultModel} onChanged={onModelsChanged} />
             </section>
             <section hidden={section !== "config"}>
                       <button className="btn-edge" onClick={onOpenAuth}>

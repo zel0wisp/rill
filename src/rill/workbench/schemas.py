@@ -74,6 +74,12 @@ class StopTaskPayload(BaseModel):
     reason: str = "user_requested"
 
 
+class SendMessagePayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    message: str = Field(..., min_length=1)
+
+
 class AddModelPayload(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -91,6 +97,23 @@ class AddModelPayload(BaseModel):
     default_effort: Literal["low", "medium", "high"] = "medium"
     description: str = ""
     set_as_default: bool = False
+
+
+class UpdateModelPayload(AddModelPayload):
+    clear_key: bool = False
+
+
+class ProviderCheckPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    api_base: str = Field(..., min_length=1)
+    protocol: Literal["openai-chat", "openai-responses", "anthropic"]
+    saved_alias: str | None = None
+    api_key: str | None = None
+
+
+class ModelTestPayload(ProviderCheckPayload):
+    model: str = Field(..., min_length=1)
 
 
 class UpdateConfigPayload(BaseModel):

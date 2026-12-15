@@ -8,6 +8,7 @@ import type {
   GoalSummary,
   HealthResponse,
   ModelsListResponse,
+  ProviderCheck,
   ResolvedConfigResponse,
   RillEvent,
   TaskArtifact,
@@ -122,6 +123,21 @@ export const api = {
     });
   },
 
+  editModel: (alias: string, payload: AddModelInput) =>
+    request<{ ok: boolean }>("/api/v1/models/" + encodeURIComponent(alias), {
+      method: "PUT", body: JSON.stringify(payload),
+    }),
+
+  discoverModels: (payload: ProviderCheck, signal: AbortSignal) =>
+    request<{ models: string[]; latency_ms: number; has_more: boolean }>("/api/v1/models/discover", {
+      method: "POST", body: JSON.stringify(payload), signal,
+    }),
+
+  testModel: (payload: ProviderCheck & { model: string }, signal: AbortSignal) =>
+    request<{ latency_ms: number }>("/api/v1/models/test", {
+      method: "POST", body: JSON.stringify(payload), signal,
+    }),
+
   removeModel: (alias: string, workspace?: string) => {
     const qs = workspace ? `?workspace=${encodeURIComponent(workspace)}` : "";
     return request<{ ok: boolean; removed: string }>(`/api/v1/models/${encodeURIComponent(alias)}${qs}`, {
@@ -197,6 +213,18 @@ export const api = {
         body: JSON.stringify({ member, message }),
       },
     ),
+
+  sendMessage: (taskId: string, message: string) =>
+    request<{
+      ok: boolean;
+      task_id: string;
+      mode: "queued_live" | "followup_started";
+      delivered_live: boolean;
+      status: string;
+    }>(`/api/v1/tasks/${encodeURIComponent(taskId)}/messages`, {
+      method: "POST",
+      body: JSON.stringify({ message }),
+    }),
 
   stopTask: (taskId: string, reason = "user_requested") =>
     request<{
@@ -276,6 +304,9 @@ export function subscribeTaskStream(
     "memory.superseded",
     "evidence.recorded",
     "graph.updated",
+    "chat.user_message",
+    "chat.assistant_delta",
+    "chat.assistant_message",
   ];
 
   const handleMessage = (raw: MessageEvent) => {

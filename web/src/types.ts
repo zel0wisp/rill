@@ -216,7 +216,16 @@ export interface FilePreviewResponse {
   content: string;
 }
 
+export interface ProviderCheck {
+  api_base: string;
+  protocol: string;
+  saved_alias?: string;
+  api_key?: string;
+}
+
 export interface ModelProfilePublic {
+  has_saved_key?: boolean;
+  builtin_alias?: boolean;
   alias: string;
   model: string;
   api_base: string;
@@ -226,7 +235,7 @@ export interface ModelProfilePublic {
   pricing_status: string;
   pricing_per_1m?: Record<string, number> | null;
   max_concurrency: number;
-  default_effort: string;
+  default_effort: "low" | "medium" | "high";
   description: string;
   key_configured: boolean;
   default?: boolean;
@@ -279,6 +288,7 @@ export interface CreateTaskInput {
 }
 
 export interface AddModelInput {
+  clear_key?: boolean;
   alias: string;
   model: string;
   api_base: string;
