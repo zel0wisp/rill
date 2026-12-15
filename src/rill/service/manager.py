@@ -1,12 +1,14 @@
 """Shared Application Service (`RillService`) for CLI and Workbench UI.
 
 Coordinates unified configuration, provider/budget pre-validation, formal task lifecycle
-transitions, structured `events.jsonl` emission, live cancellation, goal approval/revisions,
+transitions, structured `events.jsonl` emission, live & cross-process cancellation with
+executor acknowledgement, goal approval/revisions with synchronized lifecycle updates,
 and live `team.steer` control — without introducing any web/UI dependency.
 """
 from __future__ import annotations
 
 import json
+import os
 import threading
 import time
 from dataclasses import dataclass, field
@@ -17,10 +19,103 @@ from rill.campaign import CampaignConfig, run_campaign
 from rill.config.settings import resolve_config
 from rill.core.events import EventBus, EventSubscriber
 from rill.core.goal import GoalStore
-from rill.core.lifecycle import TaskLifecycleStore, TaskRecord, new_task_id
+from rill.core.lifecycle import (
+    InvalidTransitionError,
+    TaskLifecycleStore,
+    TaskRecord,
+    ack_cancel_request,
+    cancel_request_path_for,
+    clear_cancel_request,
+    new_task_id,
+    read_cancel_request,
+    write_cancel_request,
+)
 from rill.profiles import resolve_profile
-from rill.runner import FeatureConfig, RunSpec, _resolve_provider_bundle, run_agent
+from rill.runner import RunSpec, _resolve_provider_bundle, run_agent
 from rill.service.store import TaskRegistryStore
+
+_COMPLETED_RAW_STATUSES: frozenset[str] = frozenset({
+    "done",
+    "replied",
+    "idle",
+    "completed",
+    "completed_by_model",
+})
+
+_LIMIT_STOPPED_RAW_STATUSES: frozenset[str] = frozenset({
+    "stopped_max_turns",
+    "stopped_max_cost",
+    "stopped_max_wall",
+    "completed_budget",
+    "completed_cost_budget",
+    "completed_wall_budget",
+})
+
+_FAILED_RAW_STATUSES: frozenset[str] = frozenset({
+    "error",
+    "timeout",
+    "failed",
+    "stopped_stuck_loop",
+    "stopped_usage_limit",
+    "stopped_refusal",
+    "watchdog_tripped",
+    "aborted_watchdog_loop",
+    "aborted_watchdog_no_progress",
+})
+
+_LIMIT_STOP_REASONS: frozenset[str] = frozenset({
+    "max_turns",
+    "max_cost",
+    "max_wall",
+    "budget_exhausted",
+})
+
+_FAILED_STOP_REASONS: frozenset[str] = frozenset({
+    "stuck_loop",
+    "error",
+    "timeout",
+    "usage_limit",
+    "refusal",
+    "watchdog_tripped",
+})
+
+
+def classify_terminal_status(
+    *,
+    raw_status: str,
+    goal_status: str = "",
+    stop_reason: str = "",
+    cancelled: bool = False,
+) -> tuple[str, str]:
+    """Map raw runtime/campaign exit status into `(lifecycle_status, terminal_event)`.
+
+    Uses an explicit allowlist for `completed` so resource limits (turns/cost/wall),
+    watchdog aborts, stuck circuit breakers, and unknown statuses are NEVER falsely
+    classified as `completed`.
+    """
+    raw = str(raw_status or "").strip().lower()
+    goal_st = str(goal_status or "").strip().lower()
+    reason = str(stop_reason or "").strip().lower()
+
+    if cancelled or raw in ("cancelled", "stopped"):
+        return "stopped", "task.stopped"
+    if raw in _FAILED_RAW_STATUSES or raw.startswith(("aborted_", "watchdog_")):
+        return "failed", "task.failed"
+    if raw in _LIMIT_STOPPED_RAW_STATUSES:
+        return "stopped", "task.stopped"
+    if goal_st == "blocked":
+        return "blocked", "task.status_changed"
+    if goal_st in ("proposed_revision", "needs_clarification"):
+        return "waiting_approval", "task.status_changed"
+    if reason in _FAILED_STOP_REASONS:
+        return "failed", "task.failed"
+    if reason in _LIMIT_STOP_REASONS:
+        return "stopped", "task.stopped"
+    if raw in _COMPLETED_RAW_STATUSES:
+        return "completed", "task.completed"
+    if raw.startswith("stopped_"):
+        return "stopped", "task.stopped"
+    return "failed", "task.failed"
 
 
 @dataclass
@@ -63,16 +158,70 @@ class TaskRequest:
 
 
 class _ActiveHandle:
-    def __init__(self, *, task_id: str, lifecycle: TaskLifecycleStore, bus: EventBus) -> None:
+    def __init__(
+        self,
+        *,
+        task_id: str,
+        lifecycle: TaskLifecycleStore,
+        bus: EventBus,
+        cancel_path: Path,
+    ) -> None:
         self.task_id = task_id
         self.lifecycle = lifecycle
         self.bus = bus
+        self.cancel_path = cancel_path
         self.cancel_event = threading.Event()
+        self.cancel_reason: str = ""
         self.cancel_cb: Callable[[], None] | None = None
         self.team_manager: Any = None
         self.thread: threading.Thread | None = None
         self.result: dict[str, Any] | None = None
         self.error: str | None = None
+        self._signal_lock = threading.Lock()
+        self._cancel_cb_invoked = False
+        self._team_shutdown_invoked = False
+
+    def trigger_live_cancel(self, reason: str = "") -> bool:
+        """Signal the in-process runtime/team once; safe to call from multiple threads."""
+        if reason and not self.cancel_reason:
+            self.cancel_reason = reason
+        self.cancel_event.set()
+        signaled = False
+        with self._signal_lock:
+            cb = self.cancel_cb if not self._cancel_cb_invoked else None
+            if cb is not None:
+                self._cancel_cb_invoked = True
+            tm = self.team_manager if not self._team_shutdown_invoked else None
+            if tm is not None:
+                self._team_shutdown_invoked = True
+        if cb is not None:
+            signaled = True
+            try:
+                cb()
+            except Exception:
+                pass
+        if tm is not None:
+            signaled = True
+            try:
+                tm.shutdown_all()
+            except Exception:
+                pass
+        return signaled
+
+
+@dataclass
+class _PreparedTaskPlan:
+    req: TaskRequest
+    task_id: str
+    is_resume: bool
+    sess_dir: Path
+    meta_dir: Path
+    state_path: Path
+    events_path: Path
+    goal_path: Path
+    exec_cfg: RunSpec | CampaignConfig
+    meta: dict[str, Any]
+    title: str
 
 
 class RillService:
@@ -91,7 +240,26 @@ class RillService:
         self._lock = threading.Lock()
         self._active: dict[str, _ActiveHandle] = {}
 
-    def _resolve_budget_cap(self, explicit: float | None, cfg_bundle: dict[str, Any], *, fallback: float, is_campaign: bool) -> float:
+    def _get_event_bus(self, task_id: str, events_path: Path | None = None) -> EventBus:
+        with self._lock:
+            h = self._active.get(task_id)
+        if h is not None:
+            return h.bus
+        if events_path is None:
+            entry = self.store.get_entry(task_id)
+            if not entry or not entry.get("events_path"):
+                raise KeyError(f"Unknown task_id: {task_id!r}")
+            events_path = Path(entry["events_path"])
+        return EventBus.for_path(events_path, task_id=task_id)
+
+    def _resolve_budget_cap(
+        self,
+        explicit: float | None,
+        cfg_bundle: dict[str, Any],
+        *,
+        fallback: float,
+        is_campaign: bool,
+    ) -> float:
         cfg_vals = cfg_bundle["values"]
         cfg_sources = cfg_bundle["sources"]
         if explicit is not None:
@@ -104,6 +272,28 @@ class RillService:
         if val < 0.0:
             raise ValueError("Budget cap cannot be negative")
         return val
+
+    def _validate_provider_config(self, exec_cfg: RunSpec | CampaignConfig) -> None:
+        if isinstance(exec_cfg, RunSpec):
+            _resolve_provider_bundle(exec_cfg)
+            return
+        probe_feat, _ = resolve_profile(
+            exec_cfg.profile,
+            mode=exec_cfg.mode,
+            max_total_cost_usd=exec_cfg.max_total_cost_usd,
+        )
+        _resolve_provider_bundle(
+            RunSpec(
+                task=exec_cfg.task,
+                workdir=exec_cfg.workdir,
+                mode=exec_cfg.mode,
+                provider_preset=exec_cfg.provider_preset,
+                model=exec_cfg.model,
+                max_cost_usd=exec_cfg.max_total_cost_usd,
+                features=probe_feat,
+                profile=exec_cfg.profile,
+            )
+        )
 
     def build_run_spec(
         self,
@@ -186,6 +376,8 @@ class RillService:
         task_id: str,
         campaign_dir: Path,
         event_bus: EventBus | None = None,
+        cancel_event: threading.Event | None = None,
+        on_runtime_ready: Callable[[dict[str, Any]], None] | None = None,
     ) -> tuple[CampaignConfig, dict[str, Any]]:
         workdir = Path(req.workdir).resolve()
         cfg_bundle = resolve_config(workspace=workdir, home=self.store.home)
@@ -228,6 +420,8 @@ class RillService:
             memory_path=req.memory_path,
             task_id=task_id,
             event_bus=event_bus,
+            cancel_event=cancel_event,
+            on_runtime_ready=on_runtime_ready,
         )
         return ccfg, {
             "profile": profile_name,
@@ -239,82 +433,157 @@ class RillService:
             "max_cost_usd": max_cost,
         }
 
-    def _create_task_context(self, req: TaskRequest) -> tuple[str, _ActiveHandle, RunSpec | CampaignConfig]:
-        task_id = new_task_id("camp" if req.kind == "campaign" else "run")
-        if req.kind == "campaign":
-            sess_dir = Path(req.out_dir).resolve() if req.out_dir else (self.store.tasks_root / task_id)
-        else:
-            sess_dir = Path(req.session_dir).resolve() if req.session_dir else (self.store.tasks_root / task_id)
-        sess_dir.mkdir(parents=True, exist_ok=True)
-        meta_dir = sess_dir / ("campaign_meta" if req.kind == "campaign" else "rill_meta")
-        meta_dir.mkdir(parents=True, exist_ok=True)
+    def _prepare_task_plan(
+        self,
+        req: TaskRequest,
+        *,
+        prevalidate_provider: bool = False,
+    ) -> _PreparedTaskPlan:
+        """Pure validation and planning step with zero disk, registry, or active-handle side effects."""
+        meta_subdir = "campaign_meta" if req.kind == "campaign" else "rill_meta"
+        explicit_dir = req.out_dir if req.kind == "campaign" else req.session_dir
+        is_resume = False
 
-        state_path = meta_dir / "task_state.json"
+        if req.resume:
+            if explicit_dir is None:
+                raise ValueError("--resume requires an explicit output/session directory containing an existing task.")
+            sess_dir = Path(explicit_dir).resolve()
+            meta_dir = sess_dir / meta_subdir
+            state_path = meta_dir / "task_state.json"
+            if state_path.is_file():
+                existing = TaskLifecycleStore(state_path).load()
+                if existing.status == "completed":
+                    raise ValueError(
+                        f"Task {existing.task_id!r} in {sess_dir} is already completed and cannot be resumed."
+                    )
+                if existing.status in ("running", "settling"):
+                    raise ValueError(
+                        f"Task {existing.task_id!r} in {sess_dir} is currently active ({existing.status})."
+                    )
+                task_id = existing.task_id
+                is_resume = True
+            else:
+                task_id = new_task_id("camp" if req.kind == "campaign" else "run")
+        else:
+            task_id = new_task_id("camp" if req.kind == "campaign" else "run")
+            sess_dir = Path(explicit_dir).resolve() if explicit_dir is not None else (self.store.tasks_root / task_id)
+            meta_dir = sess_dir / meta_subdir
+            state_path = meta_dir / "task_state.json"
+            if state_path.is_file():
+                existing_id = "unknown"
+                try:
+                    existing_id = TaskLifecycleStore(state_path).load().task_id
+                except Exception:
+                    pass
+                raise ValueError(
+                    f"Output directory {sess_dir} already contains task {existing_id!r}; "
+                    "pass --resume to continue it or choose a different output directory."
+                )
+
         events_path = meta_dir / "events.jsonl"
-        bus = EventBus(events_path, task_id=task_id)
-
-        handle_box: list[_ActiveHandle] = []
-
-        def _on_runtime_ready(rt: dict[str, Any]) -> None:
-            if not handle_box:
-                return
-            h = handle_box[0]
-            h.cancel_cb = rt.get("cancel_cb")
-            h.team_manager = rt.get("team_manager")
+        goal_path = meta_dir / "goal.json"
 
         if req.kind == "campaign":
-            exec_cfg, meta = self.build_campaign_config(req, task_id=task_id, campaign_dir=sess_dir, event_bus=bus)
-            goal_path = meta_dir / "goal.json"
+            exec_cfg, meta = self.build_campaign_config(req, task_id=task_id, campaign_dir=sess_dir)
         else:
-            exec_cfg, meta = self.build_run_spec(
-                req,
-                task_id=task_id,
-                session_dir=sess_dir,
-                event_bus=bus,
-                cancel_event=None,
-                on_runtime_ready=_on_runtime_ready,
-            )
-            goal_path = meta_dir / "goal.json"
+            exec_cfg, meta = self.build_run_spec(req, task_id=task_id, session_dir=sess_dir)
+
+        if prevalidate_provider:
+            self._validate_provider_config(exec_cfg)
 
         title = req.title.strip() or f"{Path(req.workdir).resolve().name} ({meta['mode']})"
-        rec = TaskRecord(
+        return _PreparedTaskPlan(
+            req=req,
             task_id=task_id,
-            kind=req.kind,
-            title=title,
-            objective=req.task,
-            workdir=str(Path(req.workdir).resolve()),
-            session_dir=str(sess_dir),
-            profile=meta["profile"],
-            mode=meta["mode"],
-            provider_alias=meta["provider_alias"],
-            model_id=meta["model_id"],
-            sandbox=meta["sandbox"],
-            airgap=meta["airgap"],
-            max_cost_usd=meta["max_cost_usd"],
-            status="pending",
-        )
-        lifecycle = TaskLifecycleStore(state_path, initial=rec)
-        handle = _ActiveHandle(task_id=task_id, lifecycle=lifecycle, bus=bus)
-        handle_box.append(handle)
-        if isinstance(exec_cfg, RunSpec):
-            exec_cfg.cancel_event = handle.cancel_event
-
-        self.store.register(
-            rec,
+            is_resume=is_resume,
+            sess_dir=sess_dir,
+            meta_dir=meta_dir,
             state_path=state_path,
             events_path=events_path,
             goal_path=goal_path,
-            memory_path=req.memory_path,
+            exec_cfg=exec_cfg,
+            meta=meta,
+            title=title,
         )
-        bus.emit("task.created", actor="user", payload={"kind": req.kind, "title": title, **meta})
+
+    def _commit_task_context(self, plan: _PreparedTaskPlan) -> tuple[str, _ActiveHandle, RunSpec | CampaignConfig]:
+        """Materialize task directories, lifecycle store, EventBus, registry entry, and active handle."""
+        plan.sess_dir.mkdir(parents=True, exist_ok=True)
+        plan.meta_dir.mkdir(parents=True, exist_ok=True)
+        bus = EventBus.for_path(plan.events_path, task_id=plan.task_id)
+        cancel_path = cancel_request_path_for(plan.state_path)
+
+        if plan.is_resume:
+            clear_cancel_request(cancel_path)
+            lifecycle = TaskLifecycleStore(plan.state_path)
+            rec = lifecycle.load()
+        else:
+            rec = TaskRecord(
+                task_id=plan.task_id,
+                kind=plan.req.kind,
+                title=plan.title,
+                objective=plan.req.task,
+                workdir=str(Path(plan.req.workdir).resolve()),
+                session_dir=str(plan.sess_dir),
+                profile=plan.meta["profile"],
+                mode=plan.meta["mode"],
+                provider_alias=plan.meta["provider_alias"],
+                model_id=plan.meta["model_id"],
+                sandbox=plan.meta["sandbox"],
+                airgap=plan.meta["airgap"],
+                max_cost_usd=plan.meta["max_cost_usd"],
+                status="pending",
+            )
+            lifecycle = TaskLifecycleStore(plan.state_path, initial=rec)
+
+        handle = _ActiveHandle(
+            task_id=plan.task_id,
+            lifecycle=lifecycle,
+            bus=bus,
+            cancel_path=cancel_path,
+        )
+
+        def _on_runtime_ready(rt: dict[str, Any]) -> None:
+            handle.cancel_cb = rt.get("cancel_cb")
+            handle.team_manager = rt.get("team_manager")
+            creq = read_cancel_request(handle.cancel_path)
+            if handle.cancel_event.is_set() or (creq is not None and creq.get("acknowledged_at") is None):
+                reason = handle.cancel_reason or str((creq or {}).get("reason") or "user_requested")
+                handle.trigger_live_cancel(reason=reason)
+
+        plan.exec_cfg.event_bus = bus
+        plan.exec_cfg.cancel_event = handle.cancel_event
+        plan.exec_cfg.on_runtime_ready = _on_runtime_ready
+
+        self.store.register(
+            rec,
+            state_path=plan.state_path,
+            events_path=plan.events_path,
+            goal_path=plan.goal_path,
+            memory_path=plan.req.memory_path,
+        )
+        if not plan.is_resume:
+            bus.emit("task.created", actor="user", payload={"kind": plan.req.kind, "title": plan.title, **plan.meta})
         with self._lock:
-            self._active[task_id] = handle
-        return task_id, handle, exec_cfg
+            self._active[plan.task_id] = handle
+        return plan.task_id, handle, plan.exec_cfg
 
     def _execute_handle(self, handle: _ActiveHandle, exec_cfg: RunSpec | CampaignConfig) -> dict[str, Any]:
-        rec, prev = handle.lifecycle.transition("running", reason="execution started")
+        rec, prev = handle.lifecycle.transition(
+            "running",
+            reason="execution started",
+            summary_update={
+                "executor_pid": os.getpid(),
+                "cancel_requested": False,
+                "cancel_acknowledged": False,
+            },
+        )
         self.store.sync_record(rec)
-        handle.bus.emit("task.status_changed", actor="system", payload={"from": prev, "to": "running", "reason": "execution started"})
+        handle.bus.emit(
+            "task.status_changed",
+            actor="system",
+            payload={"from": prev, "to": "running", "reason": "execution started"},
+        )
 
         # Observe settlement.started events to keep lifecycle status in sync
         def _watch_settlement(ev) -> None:
@@ -328,6 +597,22 @@ class RillService:
                     pass
 
         sub_id = handle.bus.subscribe(_watch_settlement)
+        done_watch = threading.Event()
+
+        def _watch_control_plane() -> None:
+            while not done_watch.wait(0.05):
+                try:
+                    handle.bus.sync_external()
+                except Exception:
+                    pass
+                creq = read_cancel_request(handle.cancel_path)
+                if creq is not None and creq.get("acknowledged_at") is None:
+                    reason = str(creq.get("reason") or "user_requested")
+                    handle.trigger_live_cancel(reason=reason)
+
+        watcher = threading.Thread(target=_watch_control_plane, name=f"rill-ctrl-{handle.task_id}", daemon=True)
+        watcher.start()
+
         try:
             if isinstance(exec_cfg, CampaignConfig):
                 res = self._campaign_executor(exec_cfg)
@@ -335,21 +620,24 @@ class RillService:
                 res = self._run_executor(exec_cfg)
             handle.result = res
 
+            creq = read_cancel_request(handle.cancel_path)
+            pending_cancel = creq is not None and creq.get("acknowledged_at") is None
+            raw_status = str(res.get("status") or "")
             goal_status = str((res.get("goal_summary") or {}).get("status") or "")
-            raw_status = str(res.get("status") or "done")
-            if handle.cancel_event.is_set() or raw_status in ("cancelled", "stopped"):
-                final_st, final_ev = "stopped", "task.stopped"
-            elif goal_status == "blocked":
-                final_st, final_ev = "blocked", "task.status_changed"
-            elif goal_status in ("proposed_revision", "needs_clarification"):
-                final_st, final_ev = "waiting_approval", "task.status_changed"
-            elif raw_status in ("error", "timeout", "failed"):
-                final_st, final_ev = "failed", "task.failed"
-            else:
-                final_st, final_ev = "completed", "task.completed"
+            outcome_reason = str((res.get("outcome") or {}).get("stop_reason") or "")
+            stop_reason = str(res.get("stop_reason") or outcome_reason or raw_status)
+            was_cancelled = bool(handle.cancel_event.is_set() or pending_cancel or raw_status in ("cancelled", "stopped"))
 
-            summary_patch = {
+            final_st, final_ev = classify_terminal_status(
+                raw_status=raw_status,
+                goal_status=goal_status,
+                stop_reason=stop_reason,
+                cancelled=was_cancelled,
+            )
+
+            summary_patch: dict[str, Any] = {
                 "raw_status": raw_status,
+                "stop_reason": stop_reason,
                 "cost_usd": res.get("cost_usd", res.get("total_cost_usd")),
                 "cost_known": res.get("cost_known"),
                 "elapsed_s": res.get("elapsed_s", res.get("total_elapsed_s")),
@@ -358,49 +646,100 @@ class RillService:
                 "outcome": res.get("outcome"),
                 "team_summary": res.get("team_summary"),
             }
-            rec, prev = handle.lifecycle.transition(final_st, reason=str(res.get("stop_reason") or raw_status), summary_update=summary_patch)
+            if was_cancelled:
+                cancel_reason = handle.cancel_reason or str((creq or {}).get("reason") or stop_reason or "user_requested")
+                ack = ack_cancel_request(
+                    handle.cancel_path,
+                    task_id=handle.task_id,
+                    acknowledged_by=f"executor:{os.getpid()}",
+                    reason=cancel_reason,
+                )
+                stop_reason = cancel_reason
+                summary_patch.update({
+                    "cancel_requested": True,
+                    "cancel_reason": cancel_reason,
+                    "cancel_acknowledged": True,
+                    "cancel_acknowledged_at": ack["acknowledged_at"],
+                    "cancel_acknowledged_by": ack["acknowledged_by"],
+                })
+
+            rec, prev = handle.lifecycle.transition(
+                final_st,
+                reason=stop_reason or final_st,
+                summary_update=summary_patch,
+            )
             self.store.sync_record(rec)
-            handle.bus.emit("task.status_changed", actor="system", payload={"from": prev, "to": final_st, "reason": rec.status_reason})
+            handle.bus.emit(
+                "task.status_changed",
+                actor="system",
+                payload={"from": prev, "to": final_st, "reason": rec.status_reason},
+            )
             if final_ev != "task.status_changed":
-                handle.bus.emit(final_ev, actor="system", payload={"status": final_st, "cost_usd": summary_patch["cost_usd"]})
+                ev_payload: dict[str, Any] = {
+                    "status": final_st,
+                    "raw_status": raw_status,
+                    "reason": rec.status_reason,
+                    "cost_usd": summary_patch["cost_usd"],
+                }
+                if was_cancelled:
+                    ev_payload["acknowledged"] = True
+                handle.bus.emit(final_ev, actor="system", payload=ev_payload)
             res["task_id"] = handle.task_id
             res["lifecycle_status"] = final_st
             return res
         except Exception as exc:
             handle.error = str(exc)
-            rec, prev = handle.lifecycle.transition("failed", reason=str(exc))
-            self.store.sync_record(rec)
-            handle.bus.emit("task.failed", actor="system", payload={"error": str(exc)})
-            handle.bus.emit("task.status_changed", actor="system", payload={"from": prev, "to": "failed", "reason": str(exc)})
+            creq = read_cancel_request(handle.cancel_path)
+            pending_cancel = creq is not None and creq.get("acknowledged_at") is None
+            if handle.cancel_event.is_set() or pending_cancel:
+                cancel_reason = handle.cancel_reason or str((creq or {}).get("reason") or "user_requested")
+                ack = ack_cancel_request(
+                    handle.cancel_path,
+                    task_id=handle.task_id,
+                    acknowledged_by=f"executor:{os.getpid()}",
+                    reason=cancel_reason,
+                )
+                rec, prev = handle.lifecycle.transition(
+                    "stopped",
+                    reason=cancel_reason,
+                    summary_update={
+                        "cancel_requested": True,
+                        "cancel_reason": cancel_reason,
+                        "cancel_acknowledged": True,
+                        "cancel_acknowledged_at": ack["acknowledged_at"],
+                        "cancel_acknowledged_by": ack["acknowledged_by"],
+                    },
+                )
+                self.store.sync_record(rec)
+                handle.bus.emit("task.status_changed", actor="system", payload={"from": prev, "to": "stopped", "reason": cancel_reason})
+                handle.bus.emit("task.stopped", actor="system", payload={"reason": cancel_reason, "acknowledged": True})
+            else:
+                rec, prev = handle.lifecycle.transition("failed", reason=str(exc))
+                self.store.sync_record(rec)
+                handle.bus.emit("task.failed", actor="system", payload={"error": str(exc)})
+                handle.bus.emit("task.status_changed", actor="system", payload={"from": prev, "to": "failed", "reason": str(exc)})
             raise
         finally:
+            done_watch.set()
+            watcher.join(timeout=1.0)
             handle.bus.unsubscribe(sub_id)
             with self._lock:
                 self._active.pop(handle.task_id, None)
 
     def run_task(self, req: TaskRequest) -> dict[str, Any]:
         """Synchronously create and run a task (used by CLI `rill run` / `rill campaign`)."""
-        _tid, handle, exec_cfg = self._create_task_context(req)
+        plan = self._prepare_task_plan(req, prevalidate_provider=False)
+        _tid, handle, exec_cfg = self._commit_task_context(plan)
         return self._execute_handle(handle, exec_cfg)
 
     def start_task(self, req: TaskRequest) -> dict[str, Any]:
-        """Start a task asynchronously on a background worker thread (used by Workbench UI)."""
-        task_id, handle, exec_cfg = self._create_task_context(req)
-        # Validate provider & zero-budget synchronously for async callers before spawning thread
-        if isinstance(exec_cfg, RunSpec):
-            _resolve_provider_bundle(exec_cfg)
-        else:
-            probe_feat, _ = resolve_profile(exec_cfg.profile, mode=exec_cfg.mode, max_total_cost_usd=exec_cfg.max_total_cost_usd)
-            _resolve_provider_bundle(RunSpec(
-                task=exec_cfg.task,
-                workdir=exec_cfg.workdir,
-                mode=exec_cfg.mode,
-                provider_preset=exec_cfg.provider_preset,
-                model=exec_cfg.model,
-                max_cost_usd=exec_cfg.max_total_cost_usd,
-                features=probe_feat,
-                profile=exec_cfg.profile,
-            ))
+        """Start a task asynchronously on a background worker thread (used by Workbench UI).
+
+        Validates config, output-directory isolation, provider resolution, and zero-budget
+        constraints BEFORE creating any disk state, registry entry, or active handle.
+        """
+        plan = self._prepare_task_plan(req, prevalidate_provider=True)
+        task_id, handle, exec_cfg = self._commit_task_context(plan)
 
         def _bg() -> None:
             try:
@@ -410,7 +749,14 @@ class RillService:
 
         th = threading.Thread(target=_bg, name=f"rill-{task_id}", daemon=True)
         handle.thread = th
-        th.start()
+        try:
+            th.start()
+        except Exception:
+            with self._lock:
+                self._active.pop(task_id, None)
+            if not plan.is_resume:
+                self.store.unregister(task_id)
+            raise
         return {"task_id": task_id, "status": "running", "session_dir": str(handle.lifecycle.load().session_dir)}
 
     def wait_task(self, task_id: str, *, timeout_s: float = 10.0) -> TaskRecord | None:
@@ -424,35 +770,155 @@ class RillService:
         with self._lock:
             h = self._active.get(task_id)
         if h is not None:
-            h.cancel_event.set()
-            if h.cancel_cb is not None:
-                try:
-                    h.cancel_cb()
-                except Exception:
-                    pass
-            if h.team_manager is not None:
-                try:
-                    h.team_manager.shutdown_all()
-                except Exception:
-                    pass
-            rec, prev = h.lifecycle.transition("stopped", reason=reason)
-            self.store.sync_record(rec)
-            h.bus.emit("task.stopped", actor="user", payload={"reason": reason})
-            if prev != "stopped":
-                h.bus.emit("task.status_changed", actor="user", payload={"from": prev, "to": "stopped", "reason": reason})
-            return {"ok": True, "task_id": task_id, "status": rec.status, "live_cancelled": True}
+            creq = write_cancel_request(h.cancel_path, task_id=task_id, reason=reason, requested_by="user")
+            h.trigger_live_cancel(reason=reason)
+            updated = h.lifecycle.update_summary({
+                "cancel_requested": True,
+                "cancel_reason": reason,
+                "cancel_requested_at": creq["requested_at"],
+                "cancel_acknowledged": False,
+            })
+            self.store.sync_record(updated)
+            h.bus.emit("task.stop_requested", actor="user", payload={"reason": reason, "live_signaled": True})
+            return {
+                "ok": True,
+                "task_id": task_id,
+                "status": updated.status,
+                "stop_requested": True,
+                "live_cancelled": True,
+                "acknowledged": updated.status == "stopped",
+                "cancel_request_path": str(h.cancel_path),
+            }
 
         entry = self.store.get_entry(task_id)
         if not entry or not entry.get("state_path"):
             raise KeyError(f"Unknown task_id: {task_id!r}")
-        lc = TaskLifecycleStore(Path(entry["state_path"]))
-        bus = EventBus(Path(entry["events_path"]), task_id=task_id)
-        rec, prev = lc.transition("stopped", reason=reason)
+        state_path = Path(entry["state_path"])
+        lc = TaskLifecycleStore(state_path)
+        cur_rec = lc.load()
+        bus = self._get_event_bus(task_id, Path(entry["events_path"]))
+        cancel_path = cancel_request_path_for(state_path)
+
+        if cur_rec.status == "stopped":
+            return {
+                "ok": True,
+                "task_id": task_id,
+                "status": "stopped",
+                "stop_requested": False,
+                "live_cancelled": False,
+                "acknowledged": True,
+                "cancel_request_path": str(cancel_path),
+            }
+        if cur_rec.status == "completed":
+            raise InvalidTransitionError(f"Task {task_id!r} is already completed and cannot be stopped")
+
+        creq = write_cancel_request(cancel_path, task_id=task_id, reason=reason, requested_by="user")
+        if cur_rec.status in ("running", "settling"):
+            # Active in another process: persist cancel request and wait for owning executor to acknowledge
+            updated = lc.update_summary({
+                "cancel_requested": True,
+                "cancel_reason": reason,
+                "cancel_requested_at": creq["requested_at"],
+                "cancel_acknowledged": False,
+            })
+            self.store.sync_record(updated)
+            bus.emit(
+                "task.stop_requested",
+                actor="user",
+                payload={"reason": reason, "live_signaled": False, "cross_process": True},
+            )
+            return {
+                "ok": True,
+                "task_id": task_id,
+                "status": updated.status,
+                "stop_requested": True,
+                "live_cancelled": False,
+                "acknowledged": False,
+                "cancel_request_path": str(cancel_path),
+            }
+
+        # Non-executing state (pending / paused / waiting_approval / blocked / failed): stop immediately
+        ack = ack_cancel_request(
+            cancel_path,
+            task_id=task_id,
+            acknowledged_by="service_offline",
+            reason=reason,
+        )
+        rec, prev = lc.transition(
+            "stopped",
+            reason=reason,
+            summary_update={
+                "cancel_requested": True,
+                "cancel_reason": reason,
+                "cancel_requested_at": creq["requested_at"],
+                "cancel_acknowledged": True,
+                "cancel_acknowledged_at": ack["acknowledged_at"],
+                "cancel_acknowledged_by": ack["acknowledged_by"],
+            },
+        )
         self.store.sync_record(rec)
-        bus.emit("task.stopped", actor="user", payload={"reason": reason})
-        if prev != "stopped":
-            bus.emit("task.status_changed", actor="user", payload={"from": prev, "to": "stopped", "reason": reason})
-        return {"ok": True, "task_id": task_id, "status": rec.status, "live_cancelled": False}
+        bus.emit("task.stop_requested", actor="user", payload={"reason": reason, "live_signaled": False})
+        bus.emit("task.status_changed", actor="user", payload={"from": prev, "to": "stopped", "reason": reason})
+        bus.emit("task.stopped", actor="user", payload={"reason": reason, "acknowledged": True})
+        return {
+            "ok": True,
+            "task_id": task_id,
+            "status": rec.status,
+            "stop_requested": True,
+            "live_cancelled": False,
+            "acknowledged": True,
+            "cancel_request_path": str(cancel_path),
+        }
+
+    def _sync_after_goal_mutation(
+        self,
+        task_id: str,
+        goal_store: GoalStore,
+        *,
+        action_reason: str,
+        bus: EventBus | None,
+        unblock_if_active: bool = False,
+    ) -> TaskRecord | None:
+        entry = self.store.get_entry(task_id)
+        if not entry or not entry.get("state_path"):
+            return None
+        with self._lock:
+            h = self._active.get(task_id)
+        lc = h.lifecycle if h is not None else TaskLifecycleStore(Path(entry["state_path"]))
+        gdata = goal_store.load()
+        gsummary = goal_store.summary()
+        new_objective = str(gdata.get("objective") or "")
+
+        cur = lc.load()
+        target_status: str | None = None
+        if cur.status == "waiting_approval":
+            target_status = "running" if h is not None else "paused"
+        elif unblock_if_active and cur.status == "blocked" and gdata.get("status") == "active":
+            target_status = "running" if h is not None else "paused"
+
+        if target_status is not None and target_status != cur.status:
+            rec, prev = lc.transition(
+                target_status,
+                reason=action_reason,
+                summary_update={"goal_summary": gsummary},
+            )
+            if new_objective and rec.objective != new_objective:
+                rec = lc.update_fields(objective=new_objective)
+            self.store.sync_record(rec)
+            if bus is not None:
+                bus.emit(
+                    "task.status_changed",
+                    actor="user",
+                    payload={"from": prev, "to": target_status, "reason": action_reason},
+                )
+            return rec
+
+        rec = lc.update_fields(
+            objective=(new_objective if new_objective else None),
+            summary_update={"goal_summary": gsummary},
+        )
+        self.store.sync_record(rec)
+        return rec
 
     def approve_goal_proposal(self, task_id: str, *, approve: bool, note: str = "") -> dict[str, Any]:
         gpath = self.store.resolve_goal_path(task_id)
@@ -461,16 +927,30 @@ class RillService:
         store = GoalStore(gpath)
         updated = store.confirm_proposed_revision(approve=approve, note=note)
         entry = self.store.get_entry(task_id)
-        if entry and entry.get("events_path"):
-            bus = EventBus(Path(entry["events_path"]), task_id=task_id)
+        bus = self._get_event_bus(task_id, Path(entry["events_path"])) if (entry and entry.get("events_path")) else None
+        if bus is not None:
             bus.emit(
                 "goal.proposal_decided",
                 actor="user",
                 payload={"approved": approve, "version": updated.get("version"), "note": note},
             )
             if approve:
-                bus.emit("goal.revised", actor="user", payload={"version": updated.get("version"), "objective": updated.get("objective")})
-        return {"ok": True, "task_id": task_id, "approved": approve, "goal": updated}
+                bus.emit(
+                    "goal.revised",
+                    actor="user",
+                    payload={"version": updated.get("version"), "objective": updated.get("objective")},
+                )
+        action_reason = note or ("goal proposal approved" if approve else "goal proposal rejected")
+        rec = self._sync_after_goal_mutation(task_id, store, action_reason=action_reason, bus=bus)
+        return {
+            "ok": True,
+            "task_id": task_id,
+            "approved": approve,
+            "goal": updated,
+            "goal_summary": store.summary(),
+            "task_status": rec.status if rec is not None else None,
+            "objective": rec.objective if rec is not None else updated.get("objective"),
+        }
 
     def revise_goal(
         self,
@@ -486,20 +966,40 @@ class RillService:
         store = GoalStore(gpath)
         updated = store.apply_user_revision(objective=objective, scope=scope, note=note)
         entry = self.store.get_entry(task_id)
-        if entry and entry.get("events_path"):
-            EventBus(Path(entry["events_path"]), task_id=task_id).emit(
+        bus = self._get_event_bus(task_id, Path(entry["events_path"])) if (entry and entry.get("events_path")) else None
+        if bus is not None:
+            bus.emit(
                 "goal.revised",
                 actor="user",
                 payload={"version": updated.get("version"), "objective": updated.get("objective"), "note": note},
             )
-        return {"ok": True, "task_id": task_id, "goal": updated}
+        action_reason = note or "goal revised by user"
+        rec = self._sync_after_goal_mutation(
+            task_id,
+            store,
+            action_reason=action_reason,
+            bus=bus,
+            unblock_if_active=True,
+        )
+        return {
+            "ok": True,
+            "task_id": task_id,
+            "goal": updated,
+            "goal_summary": store.summary(),
+            "task_status": rec.status if rec is not None else None,
+            "objective": rec.objective if rec is not None else updated.get("objective"),
+        }
 
     def steer_team_member(self, task_id: str, member_name: str, message: str) -> dict[str, Any]:
         with self._lock:
             h = self._active.get(task_id)
         if h is not None and h.team_manager is not None:
             res = h.team_manager.send_message(member_name, message, steer=True)
-            h.bus.emit("team.steered", actor="user", payload={"member": member_name, "message": message, "delivered_live": res.get("delivered_live", False)})
+            h.bus.emit(
+                "team.steered",
+                actor="user",
+                payload={"member": member_name, "message": message, "delivered_live": res.get("delivered_live", False)},
+            )
             return res
 
         # Persisted fallback: append steer entry to member mailbox if present
@@ -512,23 +1012,26 @@ class RillService:
         with mb_file.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps({"ts": round(time.time(), 3), "kind": "steer", "text": message}, ensure_ascii=False) + "\n")
         if entry.get("events_path"):
-            EventBus(Path(entry["events_path"]), task_id=task_id).emit(
-                "team.steered", actor="user", payload={"member": member_name, "message": message, "delivered_live": False}
+            self._get_event_bus(task_id, Path(entry["events_path"])).emit(
+                "team.steered",
+                actor="user",
+                payload={"member": member_name, "message": message, "delivered_live": False},
             )
         return {"ok": True, "name": member_name, "delivered_live": False}
 
     def subscribe(self, task_id: str, callback: EventSubscriber) -> int | None:
-        with self._lock:
-            h = self._active.get(task_id)
-        if h is None:
+        try:
+            bus = self._get_event_bus(task_id)
+        except KeyError:
             return None
-        return h.bus.subscribe(callback)
+        return bus.subscribe(callback)
 
     def unsubscribe(self, task_id: str, sub_id: int) -> None:
-        with self._lock:
-            h = self._active.get(task_id)
-        if h is not None:
-            h.bus.unsubscribe(sub_id)
+        try:
+            bus = self._get_event_bus(task_id)
+        except KeyError:
+            return
+        bus.unsubscribe(sub_id)
 
     def get_snapshot(self, task_id: str) -> dict[str, Any]:
         rec = self.store.get_record(task_id)

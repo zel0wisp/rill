@@ -42,7 +42,7 @@ ALLOWED_TRANSITIONS: dict[str, frozenset[str]] = {
     "settling": frozenset({"completed", "blocked", "failed", "stopped", "paused", "waiting_approval"}),
     "waiting_approval": frozenset({"running", "paused", "blocked", "stopped", "failed"}),
     "paused": frozenset({"running", "stopped", "failed"}),
-    "blocked": frozenset({"running", "stopped"}),
+    "blocked": frozenset({"running", "paused", "stopped"}),
     "failed": frozenset({"running", "stopped"}),
     "stopped": frozenset({"running"}),
     "completed": frozenset(),
@@ -182,3 +182,120 @@ class TaskLifecycleStore:
             data.setdefault("summary", {}).update(patch)
             self._write(data)
             return TaskRecord.from_dict(data)
+
+    def update_fields(
+        self,
+        *,
+        objective: str | None = None,
+        title: str | None = None,
+        status_reason: str | None = None,
+        summary_update: dict[str, Any] | None = None,
+    ) -> TaskRecord:
+        """Atomically update mutable task metadata (e.g., after Goal approval/revision)."""
+        with self._lock:
+            data = self._read()
+            if objective is not None:
+                data["objective"] = objective
+            if title is not None:
+                data["title"] = title
+            if status_reason is not None:
+                data["status_reason"] = status_reason
+            if summary_update:
+                data.setdefault("summary", {}).update(summary_update)
+            self._write(data)
+            return TaskRecord.from_dict(data)
+
+
+def cancel_request_path_for(state_path: Path) -> Path:
+    """Return the durable cross-process cancel control file beside `task_state.json`."""
+    return Path(state_path).parent / "cancel_request.json"
+
+
+def _atomic_write_cancel(path: Path, payload: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(f".{os.getpid()}.{threading.get_ident()}.tmp")
+    tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def read_cancel_request(path: Path) -> dict[str, Any] | None:
+    p = Path(path)
+    if not p.is_file():
+        return None
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
+def write_cancel_request(
+    path: Path,
+    *,
+    task_id: str,
+    reason: str = "user_requested",
+    requested_by: str = "user",
+) -> dict[str, Any]:
+    """Atomically write or update a durable cross-process cancellation request."""
+    p = Path(path)
+    lock = TaskLifecycleStore._get_lock(p)
+    now_ts = round(time.time(), 3)
+    with lock:
+        existing = read_cancel_request(p)
+        if existing and existing.get("task_id") == task_id and existing.get("acknowledged_at") is None:
+            existing["reason"] = reason or existing.get("reason") or "user_requested"
+            existing["updated_at"] = now_ts
+            _atomic_write_cancel(p, existing)
+            return existing
+        payload: dict[str, Any] = {
+            "task_id": task_id,
+            "requested_at": now_ts,
+            "updated_at": now_ts,
+            "requested_by": requested_by,
+            "reason": reason or "user_requested",
+            "acknowledged_at": None,
+            "acknowledged_by": None,
+        }
+        _atomic_write_cancel(p, payload)
+        return payload
+
+
+def ack_cancel_request(
+    path: Path,
+    *,
+    task_id: str,
+    acknowledged_by: str = "executor",
+    reason: str = "",
+) -> dict[str, Any]:
+    """Mark a cancellation request as acknowledged by the running executor (or offline service)."""
+    p = Path(path)
+    lock = TaskLifecycleStore._get_lock(p)
+    now_ts = round(time.time(), 3)
+    with lock:
+        existing = read_cancel_request(p) or {
+            "task_id": task_id,
+            "requested_at": now_ts,
+            "updated_at": now_ts,
+            "requested_by": "user",
+            "reason": reason or "user_requested",
+        }
+        if existing.get("acknowledged_at") is None:
+            existing["acknowledged_at"] = now_ts
+        existing["acknowledged_by"] = acknowledged_by
+        existing["updated_at"] = now_ts
+        if reason and not existing.get("reason"):
+            existing["reason"] = reason
+        _atomic_write_cancel(p, existing)
+        return existing
+
+
+def clear_cancel_request(path: Path) -> None:
+    """Remove any stale cancel request file when a task is explicitly resumed."""
+    p = Path(path)
+    lock = TaskLifecycleStore._get_lock(p)
+    with lock:
+        try:
+            if p.exists():
+                p.unlink()
+        except OSError:
+            pass

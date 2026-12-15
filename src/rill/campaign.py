@@ -61,6 +61,8 @@ class CampaignConfig:
     memory_path: Path | None = None
     task_id: str | None = None
     event_bus: Any = None
+    cancel_event: threading.Event | None = None
+    on_runtime_ready: Any = None
     goal_constraints: list[GoalConstraint] | None = None
     goal_scope: list[str] | None = None
     goal_criteria: list[GoalCriterion] | None = None
@@ -385,6 +387,10 @@ def run_campaign(cfg: CampaignConfig) -> dict[str, Any]:
             pass
 
     for wave_num in range(start_wave, cfg.max_waves + 1):
+        if cfg.cancel_event is not None and cfg.cancel_event.is_set():
+            final_status = "cancelled"
+            stop_reason = "user_requested"
+            break
         elapsed_total = elapsed_prior_s + (time.time() - t0)
         remaining_wall = cfg.max_total_wall_s - elapsed_total
         sub_spent = float(SharedBudgetPool(host_budget).stats().get("spent_usd") or 0.0)
@@ -508,6 +514,8 @@ def run_campaign(cfg: CampaignConfig) -> dict[str, Any]:
             features=wave_ab,
             task_id=cfg.task_id,
             event_bus=cfg.event_bus,
+            cancel_event=cfg.cancel_event,
+            on_runtime_ready=cfg.on_runtime_ready,
         )
 
         print(
@@ -599,6 +607,10 @@ def run_campaign(cfg: CampaignConfig) -> dict[str, Any]:
         )
 
         # Model-driven completion trigger (strict standalone line check)
+        if (cfg.cancel_event is not None and cfg.cancel_event.is_set()) or wave_status in ("cancelled", "stopped"):
+            final_status = "cancelled"
+            stop_reason = "user_requested"
+            break
         if _is_campaign_complete(reply):
             final_status = "completed_by_model"
             stop_reason = f"model emitted {CAMPAIGN_COMPLETE_MARKER} on wave {wave_num}"

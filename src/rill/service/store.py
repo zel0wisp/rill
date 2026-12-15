@@ -55,17 +55,20 @@ class TaskRegistryStore:
         goal_path: Path | None = None,
         memory_path: Path | None = None,
     ) -> dict[str, Any]:
+        resolved_state = str(Path(state_path).resolve())
         entry = {
             "task_id": record.task_id,
             "kind": record.kind,
             "title": record.title,
+            "objective": record.objective,
             "status": record.status,
+            "status_reason": record.status_reason,
             "profile": record.profile,
             "provider_alias": record.provider_alias,
             "model_id": record.model_id,
             "workdir": record.workdir,
             "session_dir": record.session_dir,
-            "state_path": str(Path(state_path).resolve()),
+            "state_path": resolved_state,
             "events_path": str(Path(events_path).resolve()),
             "goal_path": str(Path(goal_path).resolve()) if goal_path else None,
             "memory_path": str(Path(memory_path).resolve()) if memory_path else None,
@@ -74,9 +77,24 @@ class TaskRegistryStore:
         }
         with self._lock:
             idx = self._load_index_locked()
+            for existing_id, existing_entry in idx["tasks"].items():
+                if existing_id != record.task_id and isinstance(existing_entry, dict):
+                    if existing_entry.get("state_path") == resolved_state:
+                        raise ValueError(
+                            f"State path {resolved_state} is already registered to task {existing_id!r}; "
+                            "refusing to bind multiple task IDs to the same task_state.json."
+                        )
             idx["tasks"][record.task_id] = entry
             _atomic_write_json(self.index_path, idx)
         return entry
+
+    def unregister(self, task_id: str) -> bool:
+        with self._lock:
+            idx = self._load_index_locked()
+            existed = idx["tasks"].pop(task_id, None) is not None
+            if existed:
+                _atomic_write_json(self.index_path, idx)
+            return existed
 
     def sync_record(self, record: TaskRecord) -> None:
         with self._lock:
@@ -84,7 +102,10 @@ class TaskRegistryStore:
             cur = idx["tasks"].get(record.task_id)
             if not isinstance(cur, dict):
                 return
+            cur["title"] = record.title or cur.get("title", "")
+            cur["objective"] = record.objective
             cur["status"] = record.status
+            cur["status_reason"] = record.status_reason
             cur["updated_at"] = record.updated_at
             cur["model_id"] = record.model_id or cur.get("model_id", "")
             cur["provider_alias"] = record.provider_alias or cur.get("provider_alias", "")
@@ -107,6 +128,8 @@ class TaskRegistryStore:
                 try:
                     rec = TaskLifecycleStore(sp).load()
                     merged = dict(entry)
+                    merged["title"] = rec.title or merged.get("title", "")
+                    merged["objective"] = rec.objective
                     merged["status"] = rec.status
                     merged["status_reason"] = rec.status_reason
                     merged["updated_at"] = rec.updated_at

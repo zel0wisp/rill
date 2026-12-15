@@ -1845,7 +1845,12 @@ class Agent:
                          f"api={self.cfg['api_base']}")
             else:
                 self.log(f"resumed at turn {self.meta['turn']} ({len(self.items)} items)")
-            status, summary = self.run_turn(interactive=False)
+            try:
+                status, summary = self.run_turn(interactive=False)
+            except Cancelled:
+                self.last_stop_reason = "cancelled"
+                self.finish("cancelled", "Cancelled by user or control plane.")
+                return 130
             self.finish(status, summary)
             return 1 if status in ("error", "stopped_usage_limit") else 0
 

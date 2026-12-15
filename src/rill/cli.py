@@ -109,7 +109,7 @@ def _cmd_campaign(args: argparse.Namespace) -> int:
         task=args.task,
         workdir=Path(args.workdir),
         kind="campaign",
-        out_dir=Path(args.out_dir),
+        out_dir=Path(args.out_dir) if args.out_dir else None,
         profile=args.profile,
         mode=args.mode,
         provider=args.provider,
@@ -434,7 +434,11 @@ def main(argv: list[str] | None = None) -> int:
     p_camp = sub.add_parser("campaign", help="Run a long-horizon multi-wave campaign with Watchdog and --resume")
     p_camp.add_argument("--task", required=True, help="Mission prompt")
     p_camp.add_argument("--workdir", default=".")
-    p_camp.add_argument("--out-dir", default="runs/campaign_latest")
+    p_camp.add_argument(
+        "--out-dir",
+        default=None,
+        help="Output directory (default: isolated ~/.rill/tasks/<task_id>; required when using --resume)",
+    )
     p_camp.add_argument("--mode", choices=["ctf", "audit"], default=None)
     p_camp.add_argument("--provider", default=None)
     p_camp.add_argument("--model", default=None)

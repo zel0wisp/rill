@@ -726,6 +726,7 @@ def _run_local(spec: RunSpec) -> dict[str, Any]:
         "model": model,
         "exit_code": rc,
         "status": meta.get("status"),
+        "stop_reason": agent.last_stop_reason,
         "elapsed_s": elapsed,
         "turns": meta.get("turn"),
         "tool_calls": meta.get("tool_calls"),
@@ -885,8 +886,25 @@ def _run_docker(spec: RunSpec) -> dict[str, Any]:
             spec.docker_image,
             "python3", "-c", py_bootstrap,
         ])
-        rc, stdout_text, stderr_text, timed_out = run_with_tree_timeout(cmd, timeout_s=docker_timeout)
-        if timed_out:
+        if spec.on_runtime_ready is not None:
+            def _cancel_docker() -> None:
+                subprocess.run(
+                    ["docker", "rm", "-f", container_name],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    stdin=subprocess.DEVNULL,
+                    timeout=15,
+                    check=False,
+                )
+            try:
+                spec.on_runtime_ready({"cancel_cb": _cancel_docker, "team_manager": None, "agent": None})
+            except Exception:
+                pass
+        if spec.cancel_event is not None and spec.cancel_event.is_set():
+            rc, stdout_text, stderr_text, timed_out = 130, "", "cancelled before container start", False
+        else:
+            rc, stdout_text, stderr_text, timed_out = run_with_tree_timeout(cmd, timeout_s=docker_timeout)
+        if timed_out or (spec.cancel_event is not None and spec.cancel_event.is_set()):
             subprocess.run(
                 ["docker", "rm", "-f", container_name],
                 stdout=subprocess.DEVNULL,
@@ -924,11 +942,13 @@ def _run_docker(spec: RunSpec) -> dict[str, Any]:
         res["sandbox"] = f"docker:{spec.docker_image}"
         res["elapsed_s"] = elapsed
         return res
+    was_cancelled = spec.cancel_event is not None and spec.cancel_event.is_set()
     return {
         "harness": f"Rill({spec.features.tag()})",
         "sandbox": f"docker:{spec.docker_image}",
         "model": model,
-        "status": "timeout" if timed_out else "error",
+        "status": "cancelled" if was_cancelled else ("timeout" if timed_out else "error"),
+        "stop_reason": "cancelled" if was_cancelled else ("timeout" if timed_out else "error"),
         "exit_code": rc,
         "elapsed_s": elapsed,
         "error": (stderr_text or stdout_text)[-800:],
