@@ -204,6 +204,9 @@ class ModelRegistry:
         """Store an API key locally under `~/.rill/credentials.json` (never inside a workspace)."""
         creds = self._load_credentials()
         creds[ref] = secret_value
+        self._write_credentials(creds)
+
+    def _write_credentials(self, creds: dict[str, str]) -> None:
         _atomic_write_json(self.credentials_path, creds)
         try:
             os.chmod(self.credentials_path, stat.S_IRUSR | stat.S_IWUSR)
@@ -294,6 +297,8 @@ class ModelRegistry:
         default_effort: str = "medium",
         description: str = "",
         set_as_default: bool = False,
+        editing: str | None = None,
+        clear_key: bool = False,
     ) -> ModelProfile:
         alias = alias.strip()
         if not alias:
@@ -307,15 +312,47 @@ class ModelRegistry:
                 if v is not None and float(v) < 0.0:
                     raise ValueError(f"Pricing rate {k!r} cannot be negative")
 
+        store = self._load_user_store()
+        previous = None
+        if editing is not None:
+            profiles = self.list_models(include_untrusted_workspace=True)
+            previous = profiles.get(editing)
+            if not previous or previous.source not in {"builtin", "user"}:
+                raise ValueError("只能编辑内置和用户配置。")
+            if alias != editing:
+                if editing in BUILTIN_MODELS or alias in profiles:
+                    raise ValueError("别名已存在或内置别名不可修改。")
+                store["models"].pop(editing)
+                if _load_json_dict(self.home / "config.json").get("default_model") == editing:
+                    set_as_default = True
+
         cred_ref = ""
+        if previous and previous.credential_ref and not api_key_value and not clear_key:
+            from rill.config.model_probe import normalize_base
+
+            try:
+                prev_norm = normalize_base(previous.api_base, previous.protocol)
+                next_norm = normalize_base(api_base, protocol)
+            except ValueError:
+                prev_norm = previous.api_base.strip().rstrip("/")
+                next_norm = api_base.strip().rstrip("/")
+            if prev_norm != next_norm:
+                raise ValueError("修改接口地址后，请重新输入密钥或明确清除原密钥。")
+            cred_ref = previous.credential_ref
+            if alias != editing:
+                api_key_value = self._load_credentials().get(cred_ref)
+                cred_ref = ""
         if api_key_value:
             cred_ref = f"model:{alias}"
             self.save_credential(cred_ref, api_key_value.strip())
 
+        cleaned_base = api_base.strip().rstrip("/")
+        if protocol == "anthropic" and cleaned_base.endswith("/v1"):
+            cleaned_base = cleaned_base[:-3]
         prof = ModelProfile(
             alias=alias,
             model=model.strip(),
-            api_base=api_base.strip().rstrip("/"),
+            api_base=cleaned_base,
             protocol=protocol,
             api_key_env=api_key_env.strip(),
             credential_ref=cred_ref,
@@ -326,26 +363,38 @@ class ModelRegistry:
             source="user",
             description=description.strip(),
         )
-        store = self._load_user_store()
         store.pop("default", None)
         record = asdict(prof)
         record.pop("source", None)
         record.pop("alias", None)
         store["models"][alias] = record
         _atomic_write_json(self.models_path, store)
+        if previous and cred_ref != previous.credential_ref:
+            self._forget_unused_key(previous.alias, previous.credential_ref, store)
         if set_as_default:
             save_user_config_value("default_model", alias, home=self.home)
         return prof
+
+    def _forget_unused_key(self, alias: str, ref: str, store: dict[str, Any]) -> None:
+        if ref != f"model:{alias}" or any(
+            isinstance(row, dict) and row.get("credential_ref") == ref for row in store["models"].values()
+        ):
+            return
+        creds = self._load_credentials()
+        if ref in creds:
+            del creds[ref]
+            self._write_credentials(creds)
 
     def remove_model(self, alias: str) -> bool:
         store = self._load_user_store()
         if alias not in store["models"]:
             return False
-        del store["models"][alias]
+        removed = store["models"].pop(alias)
         store.pop("default", None)
         _atomic_write_json(self.models_path, store)
-        cfg = resolve_config(workspace=self.workspace, home=self.home)
-        if cfg["values"].get("default_model") == alias and cfg["sources"].get("default_model") == "user":
+        if isinstance(removed, dict):
+            self._forget_unused_key(alias, removed.get("credential_ref", ""), store)
+        if alias not in BUILTIN_MODELS and _load_json_dict(self.home / "config.json").get("default_model") == alias:
             save_user_config_value("default_model", "deepseek", home=self.home)
         return True
 

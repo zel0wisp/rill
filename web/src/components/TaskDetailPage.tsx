@@ -24,6 +24,7 @@ interface TaskDetailPageProps {
   teamMembers: TeamMember[];
   artifacts: TaskArtifact[];
   onSwitchTab: (tab: TaskTabId) => void;
+  onSendMessage: (message: string) => Promise<boolean>;
   onStopTask: () => Promise<boolean>;
   onApproveGoal: (approve: boolean, note: string) => Promise<boolean>;
   onReviseGoal: (objective: string, note: string) => Promise<boolean>;
@@ -53,6 +54,7 @@ export function TaskDetailPage({
   teamMembers,
   artifacts,
   onSwitchTab,
+  onSendMessage,
   onStopTask,
   onApproveGoal,
   onReviseGoal,
@@ -110,6 +112,7 @@ export function TaskDetailPage({
           artifacts={artifacts}
           teamMembers={teamMembers}
           onSwitchTab={onSwitchTab}
+          onSendMessage={onSendMessage}
           onApproveGoal={onApproveGoal}
           onReviseGoal={onReviseGoal}
           onSteerMember={onSteerMember}

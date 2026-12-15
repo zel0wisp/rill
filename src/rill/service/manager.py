@@ -174,6 +174,7 @@ class _ActiveHandle:
         self.cancel_reason: str = ""
         self.cancel_cb: Callable[[], None] | None = None
         self.team_manager: Any = None
+        self.agent: Any = None
         self.thread: threading.Thread | None = None
         self.result: dict[str, Any] | None = None
         self.error: str | None = None
@@ -564,6 +565,7 @@ class RillService:
         def _on_runtime_ready(rt: dict[str, Any]) -> None:
             handle.cancel_cb = rt.get("cancel_cb")
             handle.team_manager = rt.get("team_manager")
+            handle.agent = rt.get("agent")
             creq = read_cancel_request(handle.cancel_path)
             if handle.cancel_event.is_set() or (creq is not None and creq.get("acknowledged_at") is None):
                 reason = handle.cancel_reason or str((creq or {}).get("reason") or "user_requested")
@@ -582,30 +584,44 @@ class RillService:
         )
         if not plan.is_resume:
             bus.emit("task.created", actor="user", payload={"kind": plan.req.kind, "title": plan.title, **plan.meta})
+            if plan.req.task.strip():
+                bus.emit("chat.user_message", actor="user", payload={"text": plan.req.task, "initial": True})
         with self._lock:
             self._active[plan.task_id] = handle
         return plan.task_id, handle, plan.exec_cfg
 
-    def _execute_handle(self, handle: _ActiveHandle, exec_cfg: RunSpec | CampaignConfig) -> dict[str, Any]:
+    def _execute_handle(
+        self,
+        handle: _ActiveHandle,
+        exec_cfg: RunSpec | CampaignConfig,
+        *,
+        allow_reopen: bool = False,
+        start_reason: str = "execution started",
+    ) -> dict[str, Any]:
         rec, prev = handle.lifecycle.transition(
             "running",
-            reason="execution started",
+            reason=start_reason,
             summary_update={
                 "executor_pid": os.getpid(),
                 "cancel_requested": False,
                 "cancel_acknowledged": False,
             },
+            allow_reopen=allow_reopen,
         )
         self.store.sync_record(rec)
         handle.bus.emit(
             "task.status_changed",
             actor="system",
-            payload={"from": prev, "to": "running", "reason": "execution started"},
+            payload={"from": prev, "to": "running", "reason": start_reason},
         )
 
-        # Observe settlement.started events to keep lifecycle status in sync
-        def _watch_settlement(ev) -> None:
-            if ev.type == "settlement.started":
+        # Observe settlement.started & chat.assistant_message events
+        emitted_assistant = [False]
+
+        def _watch_runtime_events(ev) -> None:
+            if ev.type == "chat.assistant_message":
+                emitted_assistant[0] = True
+            elif ev.type == "settlement.started":
                 try:
                     r, p = handle.lifecycle.transition("settling", reason=str(ev.payload.get("reason") or "settlement"))
                     self.store.sync_record(r)
@@ -614,7 +630,7 @@ class RillService:
                 except Exception:
                     pass
 
-        sub_id = handle.bus.subscribe(_watch_settlement)
+        sub_id = handle.bus.subscribe(_watch_runtime_events)
         done_watch = threading.Event()
 
         def _watch_control_plane() -> None:
@@ -637,6 +653,30 @@ class RillService:
             else:
                 res = self._run_executor(exec_cfg)
             handle.result = res
+
+            raw_reply = str(res.get("reply") or "").strip()
+            if raw_reply and not emitted_assistant[0]:
+                # Strip optional `# status\n\n` heading written into result.md by headless runs
+                clean_reply = raw_reply
+                if clean_reply.startswith("# ") and "\n\n" in clean_reply:
+                    first_line, rest = clean_reply.split("\n\n", 1)
+                    if first_line[2:].strip().lower() in (
+                        "done",
+                        "replied",
+                        "idle",
+                        "stopped_max_turns",
+                        "stopped_max_cost",
+                        "stopped_max_wall",
+                        "cancelled",
+                        "error",
+                    ):
+                        clean_reply = rest.strip()
+                if clean_reply:
+                    handle.bus.emit(
+                        "chat.assistant_message",
+                        actor="assistant",
+                        payload={"turn": res.get("turns"), "text": clean_reply},
+                    )
 
             creq = read_cancel_request(handle.cancel_path)
             pending_cancel = creq is not None and creq.get("acknowledged_at") is None
@@ -787,6 +827,113 @@ class RillService:
         if h and h.thread is not None:
             h.thread.join(timeout=timeout_s)
         return self.store.get_record(task_id)
+
+    def send_message(self, task_id: str, message: str) -> dict[str, Any]:
+        """Send an interactive user message to a task (live-queued if running, or starts a follow-up turn)."""
+        text = str(message or "").strip()
+        if not text:
+            raise ValueError("消息内容不能为空。")
+
+        with self._lock:
+            active = self._active.get(task_id)
+        if active is not None:
+            active.bus.emit("chat.user_message", actor="user", payload={"text": text, "queued_live": True})
+            delivered = False
+            if active.agent is not None and hasattr(active.agent, "queue_message"):
+                active.agent.queue_message(text)
+                delivered = True
+            return {
+                "ok": True,
+                "task_id": task_id,
+                "mode": "queued_live",
+                "delivered_live": delivered,
+                "status": active.lifecycle.load().status,
+            }
+
+        entry = self.store.get_entry(task_id)
+        if not entry or not entry.get("state_path"):
+            raise KeyError(f"Unknown task_id: {task_id!r}")
+        state_path = Path(entry["state_path"])
+        lifecycle = TaskLifecycleStore(state_path)
+        rec = lifecycle.load()
+        if rec.status in ("running", "settling"):
+            raise ValueError("任务正在其他进程中运行，暂不支持跨进程追加对话。")
+        if rec.kind != "run":
+            raise ValueError("多波次 Campaign 任务请使用 --resume 或 /steer 指令，不支持直接追加单轮对话。")
+
+        sess_dir = Path(rec.session_dir).resolve()
+        events_path = Path(entry["events_path"])
+        cancel_path = cancel_request_path_for(state_path)
+        req = TaskRequest(
+            task=rec.objective,
+            workdir=Path(rec.workdir),
+            kind="run",
+            title=rec.title,
+            session_dir=sess_dir,
+            profile=rec.profile,
+            mode=rec.mode,
+            provider=rec.provider_alias or None,
+            model=rec.model_id or None,
+            sandbox=rec.sandbox,
+            airgap=rec.airgap,
+            max_total_cost=rec.max_cost_usd,
+            memory_path=Path(entry["memory_path"]) if entry.get("memory_path") else None,
+        )
+        exec_cfg, _meta = self.build_run_spec(req, task_id=task_id, session_dir=sess_dir)
+        exec_cfg.followup_message = text
+        # Pre-validate provider & zero-budget constraints before mutating state or spawning thread
+        self._validate_provider_config(exec_cfg)
+
+        bus = self._get_event_bus(task_id, events_path)
+        clear_cancel_request(cancel_path)
+        handle = _ActiveHandle(
+            task_id=task_id,
+            lifecycle=lifecycle,
+            bus=bus,
+            cancel_path=cancel_path,
+        )
+
+        def _on_runtime_ready(rt: dict[str, Any]) -> None:
+            handle.cancel_cb = rt.get("cancel_cb")
+            handle.team_manager = rt.get("team_manager")
+            handle.agent = rt.get("agent")
+            creq = read_cancel_request(handle.cancel_path)
+            if handle.cancel_event.is_set() or (creq is not None and creq.get("acknowledged_at") is None):
+                reason = handle.cancel_reason or str((creq or {}).get("reason") or "user_requested")
+                handle.trigger_live_cancel(reason=reason)
+
+        exec_cfg.event_bus = bus
+        exec_cfg.cancel_event = handle.cancel_event
+        exec_cfg.on_runtime_ready = _on_runtime_ready
+
+        with self._lock:
+            if task_id in self._active:
+                raise ValueError("任务已在运行中，请稍后重试。")
+            self._active[task_id] = handle
+
+        bus.emit("chat.user_message", actor="user", payload={"text": text, "followup": True})
+
+        def _bg() -> None:
+            try:
+                self._execute_handle(handle, exec_cfg, allow_reopen=True, start_reason="user follow-up message")
+            except Exception:
+                pass
+
+        th = threading.Thread(target=_bg, name=f"rill-chat-{task_id}", daemon=True)
+        handle.thread = th
+        try:
+            th.start()
+        except Exception:
+            with self._lock:
+                self._active.pop(task_id, None)
+            raise
+        return {
+            "ok": True,
+            "task_id": task_id,
+            "mode": "followup_started",
+            "delivered_live": True,
+            "status": "running",
+        }
 
     def stop_task(self, task_id: str, *, reason: str = "user_requested") -> dict[str, Any]:
         with self._lock:

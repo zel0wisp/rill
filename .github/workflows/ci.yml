@@ -71,7 +71,7 @@ jobs:
         shell: bash
         run: |
           python -m pip install -e ".[dev,ui]"
-          pytest -v tests/test_workbench_backend.py
+          pytest -v tests/test_workbench_backend.py tests/test_anthropic_and_interactive_chat.py
 
   workbench-frontend:
     name: Workbench React/TS Frontend Build

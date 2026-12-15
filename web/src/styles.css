@@ -1146,3 +1146,54 @@ body.compact .work-progress { gap: 6px; }
   .settings-content > h2 { font-size: 16px; margin-bottom: 12px; }
   .page-body { padding: 12px; }
 }
+
+/* Conversational Assistant Reply Bubbles */
+.chat-turn + .chat-turn {
+  margin-top: 22px;
+  padding-top: 18px;
+  border-top: 1px dashed var(--border);
+}
+
+.assistant-reply {
+  margin-top: 14px;
+  padding: 14px 16px;
+  border-radius: var(--panel-radius);
+  border: 1px solid var(--border);
+  background: var(--card-2);
+}
+
+.assistant-reply.streaming {
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--border));
+}
+
+.assistant-header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+  font-size: 13px;
+}
+
+.assistant-body {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  line-height: 1.75;
+  color: var(--ink);
+  font-size: max(14px, var(--fontsize));
+}
+
+.stream-cursor {
+  display: inline-block;
+  width: 7px;
+  height: 1em;
+  margin-left: 3px;
+  vertical-align: -2px;
+  background: var(--accent);
+  animation: rill-blink 0.9s steps(2, start) infinite;
+}
+
+@keyframes rill-blink {
+  to {
+    opacity: 0;
+  }
+}

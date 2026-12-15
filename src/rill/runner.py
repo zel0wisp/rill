@@ -164,6 +164,7 @@ class RunSpec:
     cancel_event: Any = None
     on_runtime_ready: Any = None
     config_home: Path | None = None
+    followup_message: str | None = None
 
 
 def load_dotenv(start_dir: Path | None = None) -> None:
@@ -477,7 +478,8 @@ def _run_local(spec: RunSpec) -> dict[str, Any]:
         "stream_idle_timeout_ms": 90000,
     }
     (sess_dir / "config.json").write_text(json.dumps(cfg, indent=2, ensure_ascii=False), encoding="utf-8")
-    (sess_dir / "task.md").write_text(spec.task, encoding="utf-8")
+    if spec.followup_message is None or not (sess_dir / "task.md").exists():
+        (sess_dir / "task.md").write_text(spec.task, encoding="utf-8")
 
     agent = Agent(root=sess_dir)
     agent.event_bus = spec.event_bus
@@ -618,8 +620,24 @@ def _run_local(spec: RunSpec) -> dict[str, Any]:
     t0 = time.time()
     if use_rate_guard:
         RateLimitGuard.acquire_slot(rp.slot_key, max_concurrency=rp.max_concurrency, min_interval_s=2.0)
+    followup_reply: str | None = None
     try:
-        rc = agent.run()
+        if spec.followup_message is not None:
+            from rill.runtime.agent import Cancelled
+
+            agent.start()
+            try:
+                f_status, f_summary = agent.submit(spec.followup_message)
+                followup_reply = f_summary
+                (sess_dir / "log" / "result.md").write_text(f"# {f_status}\n\n{f_summary}\n", encoding="utf-8")
+                rc = 1 if f_status in ("error", "stopped_usage_limit") else 0
+            except Cancelled:
+                agent.last_stop_reason = "cancelled"
+                agent.finish("cancelled", "Cancelled by user or control plane.")
+                followup_reply = ""
+                rc = 130
+        else:
+            rc = agent.run()
     finally:
         if team_manager is not None:
             team_manager.shutdown_all()
@@ -630,7 +648,11 @@ def _run_local(spec: RunSpec) -> dict[str, Any]:
     meta_path = sess_dir / ".state" / "meta.json"
     result_path = sess_dir / "log" / "result.md"
     meta = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.exists() else {}
-    reply = result_path.read_text(encoding="utf-8", errors="replace") if result_path.exists() else ""
+    reply = (
+        followup_reply
+        if followup_reply is not None
+        else (result_path.read_text(encoding="utf-8", errors="replace") if result_path.exists() else "")
+    )
 
     mod_stats: dict[str, Any] = {}
     if "coverage" in modules:

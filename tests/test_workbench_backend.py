@@ -593,3 +593,128 @@ def test_workbench_static_spa_mounting_and_api_priority(tmp_path: Path, monkeypa
     with _live_workbench_server(api_only_app) as base:
         assert requests.get(f"{base}/api/v1/health", timeout=5).json()["static_ui_ready"] is False
         assert requests.get(f"{base}/", timeout=5).json()["status"] == "api_ready"
+
+
+def test_workbench_model_editor_and_catalog(tmp_path: Path, monkeypatch) -> None:
+    pytest.importorskip("fastapi")
+    from rill.workbench import create_workbench_app
+    from rill.config import model_probe
+
+    home = tmp_path / "home"
+    monkeypatch.setenv("RILL_HOME", str(home))
+    monkeypatch.delenv("RILL_MODEL", raising=False)
+    monkeypatch.delenv("ZHIPU_API_KEY", raising=False)
+    requests_seen = []
+
+    class FakeSession:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def request(self, method, url, **kwargs):
+            requests_seen.append((method, url, kwargs))
+            assert kwargs["allow_redirects"] is False
+            response = requests.Response()
+            response.status_code = 200
+            result = {"data": [{"id": "beta"}, {"id": "alpha"}, {"id": "alpha"}]}
+            if method == "POST":
+                result = {"choices": [{"message": {"content": "OK"}}]}
+            response._content = json.dumps(result).encode()
+            response._content_consumed = True
+            return response
+
+    # Patch only the provider client. Exercise the real HTTP API on loopback.
+    from types import SimpleNamespace
+    monkeypatch.setattr(model_probe, "requests", SimpleNamespace(Session=FakeSession))
+    app = create_workbench_app(service=RillService(home=home))
+    with _live_workbench_server(app) as base:
+        url = base + "/api/v1/models"
+        conn = {"api_base": "https://example.invalid/v1", "protocol": "openai-chat"}
+        draft = dict(conn, alias="sample", model="alpha", set_as_default=True)
+        dummy = "test-value-for-local-fixture"
+        query = requests.post(url + "/discover", json=dict(conn, api_key=dummy), timeout=4)
+        assert query.json()["models"] == ["alpha", "beta"]
+        assert dummy not in query.text
+        assert not (home / "credentials.json").exists()
+        assert requests.post(url, json=dict(draft, api_key=dummy), timeout=4).status_code == 201
+        assert requests.post(url, json=draft, timeout=4).status_code == 409
+        draft.update(model="beta", set_as_default=False, alias="changed")
+        edited = requests.put(url + "/sample", json=draft, timeout=4)
+        assert edited.ok and dummy not in edited.text
+        assert requests.get(url, timeout=4).json()["default"] == "changed"
+        probe = dict(conn, saved_alias="changed", model="beta")
+        reply = requests.post(url + "/test", json=probe, timeout=4)
+        assert reply.ok and reply.json()["latency_ms"] >= 1 and dummy not in reply.text
+        assert requests_seen[-1][2]["headers"]["Authorization"] == "Bearer " + dummy
+        assert requests_seen[-1][1] == conn["api_base"] + "/chat/completions"
+        other = "https://other.invalid/v1"
+        assert requests.post(url + "/test", json=dict(probe, api_base=other), timeout=4).status_code == 400
+        assert len(requests_seen) == 2
+        assert requests.put(url + "/changed", json=dict(draft, api_base=other), timeout=4).status_code == 400
+        assert requests.delete(url + "/changed", timeout=4).ok
+        assert dummy not in (home / "credentials.json").read_text()
+        assert requests.get(url, timeout=4).json()["default"] == "deepseek"
+        override = dict(conn, alias="glm", model="new-model")
+        assert requests.put(url + "/glm", json=override, timeout=4).ok
+        assert requests.delete(url + "/glm", timeout=4).ok
+        assert ModelRegistry(home=home).get("glm").source == "builtin"
+
+
+@pytest.mark.parametrize("protocol, path, body", [
+    ("anthropic", "/v1/messages", {"content": [{"type": "text", "text": "OK"}]}),
+    ("openai-responses", "/v1/responses", {"output": [{"content": [{"type": "output_text", "text": "OK"}]}]}),
+    ("openai-chat", "/v1/chat/completions", {"choices": [{"message": {"content": "OK"}}]}),
+])
+def test_provider_reply_protocols(monkeypatch, protocol, path, body) -> None:
+    from rill.config.model_probe import check_provider
+
+    def send(session, method, url, **kwargs):
+        assert url == "https://example.invalid" + path
+        assert method == "POST" and kwargs["json"]["model"] == "sample"
+        assert ("x-api-key" in kwargs["headers"]) == (protocol == "anthropic")
+        response = requests.Response()
+        response.status_code = 200
+        response._content_consumed = True
+        response._content = json.dumps(body).encode()
+        return response
+
+    monkeypatch.setattr(requests.Session, "request", send)
+    options = dict(base="https://example.invalid/v1", model="sample", key="fixture", protocol=protocol)
+    assert check_provider(**options)["latency_ms"] > 0
+    body.clear()
+    with pytest.raises(ValueError):
+        check_provider(**options)
+
+
+@pytest.mark.parametrize("suffix", ["", "/", "/v1"])
+def test_deepseek_messages_catalog_and_reply(monkeypatch, suffix) -> None:
+    from rill.config.model_probe import check_provider
+
+    calls = []
+
+    def send(session, method, url, **kwargs):
+        calls.append((method, url, kwargs))
+        body = ({"data": [{"id": "deepseek-flash"}]} if method == "GET"
+                else {"content": [{"type": "text", "text": "OK"}]})
+        response = requests.Response()
+        response.status_code = 200
+        response._content_consumed = True
+        response._content = json.dumps(body).encode()
+        return response
+
+    monkeypatch.setattr(requests.Session, "request", send)
+    opts = dict(base="https://api.deepseek.com/anthropic" + suffix, protocol="anthropic", key="fixture")
+    assert check_provider(model=None, **opts)["models"] == ["deepseek-flash"]
+    assert calls[0][:2] == ("GET", "https://api.deepseek.com/models")
+    assert calls[0][2]["headers"]["Authorization"] == "Bearer fixture"
+    assert "x-api-key" not in calls[0][2]["headers"]
+    assert check_provider(model="deepseek-flash", **opts)["latency_ms"] >= 1
+    assert calls[1][:2] == ("POST", "https://api.deepseek.com/anthropic/v1/messages")
+    assert calls[1][2]["headers"]["x-api-key"] == "fixture"
+    assert "Authorization" not in calls[1][2]["headers"]
+    assert calls[1][2]["json"]["thinking"] == {"type": "disabled"}
+    opts["base"] = "https://example.invalid/anthropic"
+    check_provider(model=None, **opts)
+    assert calls[2][1] == "https://example.invalid/anthropic/v1/models"

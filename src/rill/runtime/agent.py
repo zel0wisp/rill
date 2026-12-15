@@ -798,6 +798,8 @@ class Agent:
         self._stuck_abort_reason: str | None = None
         self._stuck_synthesis_sent = False
         self.last_stop_reason: str = "completed"
+        self._delta_buf: str = ""
+        self._delta_flushed_at: float = 0.0
         self.extra_env: dict[str, str] = {}
         self.log_to_stderr = True
         self.login_hint = "`freehand login`"          # how the person signs in again where they are (ui: /login)
@@ -923,6 +925,24 @@ class Agent:
         """The terminal interface's text-only inbox."""
         return [text for text, _ in self.take_pending()]
 
+    def _flush_assistant_delta(self, *, force: bool = False) -> None:
+        if self.event_bus is None or not self._delta_buf:
+            return
+        now_ts = now()
+        if not force and len(self._delta_buf) < 120 and (now_ts - self._delta_flushed_at) < 0.25:
+            return
+        chunk = self._delta_buf
+        self._delta_buf = ""
+        self._delta_flushed_at = now_ts
+        try:
+            self.event_bus.emit(
+                "chat.assistant_delta",
+                actor="assistant",
+                payload={"turn": self.meta["turn"], "delta": chunk},
+            )
+        except Exception:
+            pass
+
     def _on_stream(self, kind: str, data: dict[str, Any]) -> None:
         self._check_cancel()
         if self._compacting:
@@ -934,6 +954,13 @@ class Agent:
             # A failed attempt's thoughts must not reappear after reloading the conversation.
             self._pending_summaries.append(self._summary[:20000])
             self._summary = ""
+        elif kind == "response.output_text.delta" and self.event_bus is not None:
+            piece = str(data.get("delta") or "")
+            if piece:
+                self._delta_buf += piece
+                self._flush_assistant_delta(force=False)
+        elif kind in ("response.output_item.done", "response.completed") and self.event_bus is not None:
+            self._flush_assistant_delta(force=True)
         if self.stream_listener:
             self.stream_listener(kind, data)
         self.observe("stream", event=kind, data=data)
@@ -943,6 +970,19 @@ class Agent:
         with open(self.log_dir / "journal.jsonl", "a", encoding="utf-8") as f:
             f.write(json.dumps(rec, ensure_ascii=False) + "\n")
         if self.event_bus is not None:
+            if kind == "assistant":
+                self._flush_assistant_delta(force=True)
+                txt = str(fields.get("text") or "").strip()
+                if txt:
+                    try:
+                        self.event_bus.emit(
+                            "chat.assistant_message",
+                            actor="assistant",
+                            payload={"turn": self.meta["turn"], "text": txt},
+                        )
+                    except Exception:
+                        pass
+                return
             _map = {
                 "settlement_start": "settlement.started",
                 "settlement_exit": "settlement.finished",

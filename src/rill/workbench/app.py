@@ -20,7 +20,8 @@ from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 from rill._version import __version__
-from rill.config.models import ModelRegistry
+from rill.config.models import BUILTIN_MODELS, ModelRegistry
+from rill.config.model_probe import check_provider, normalize_base
 from rill.config.settings import (
     CONFIG_DEFAULTS,
     TRUST_SCOPES,
@@ -35,9 +36,13 @@ from rill.service.manager import RillService, TaskRequest
 from rill.workbench import DEFAULT_CORS_ORIGINS
 from rill.workbench.schemas import (
     AddModelPayload,
+    ModelTestPayload,
+    ProviderCheckPayload,
+    UpdateModelPayload,
     CreateTaskPayload,
     GoalDecisionPayload,
     GoalRevisePayload,
+    SendMessagePayload,
     StopTaskPayload,
     TeamSteerPayload,
     TrustWorkspacePayload,
@@ -236,6 +241,9 @@ def create_workbench_app(
             has_key = bool(reg.resolve_api_key(prof)) or (not prof.api_key_env and not prof.credential_ref)
             row = prof.to_public_dict(key_configured=has_key)
             row["default"] = alias == default_alias
+            row["builtin_alias"] = alias in BUILTIN_MODELS
+            row["has_saved_key"] = bool(prof.credential_ref)
+            row.pop("credential_ref", None)
             rows.append(row)
         return {"default": default_alias, "models": rows}
 
@@ -243,6 +251,18 @@ def create_workbench_app(
     def add_model(payload: AddModelPayload, workspace: str | None = Query(default=None)) -> dict[str, Any]:
         ws = Path(workspace) if workspace else Path.cwd()
         reg = ModelRegistry(home=rill_home, workspace=ws)
+        if payload.alias.strip() in reg.list_models(include_untrusted_workspace=True):
+            raise HTTPException(status_code=409, detail="该别名已存在，请换一个别名或编辑原配置。")
+        return _save_model(reg, payload)
+
+    @app.put("/api/v1/models/{alias}", dependencies=auth_dep)
+    def edit_model(alias: str, payload: UpdateModelPayload, workspace: str | None = Query(default=None)) -> dict[str, Any]:
+        reg = ModelRegistry(home=rill_home, workspace=Path(workspace) if workspace else Path.cwd())
+        return _save_model(reg, payload, editing=alias)
+
+    def _save_model(reg: ModelRegistry, payload: AddModelPayload, editing: str | None = None) -> dict[str, Any]:
+        if not payload.model.strip() or payload.alias.strip() in {".", "..", "bigmodel"} or any(c in payload.alias for c in "/\\"):
+            raise HTTPException(status_code=400, detail="请填写有效的模型 ID 和别名，别名不能包含路径分隔符。")
         has_in = payload.input_price_per_1m is not None
         has_out = payload.output_price_per_1m is not None
         if payload.free and (has_in or has_out or payload.cached_price_per_1m is not None):
@@ -262,10 +282,12 @@ def create_workbench_app(
             prof = reg.add_model(
                 alias=payload.alias,
                 model=payload.model,
-                api_base=payload.api_base,
+                api_base=normalize_base(payload.api_base, payload.protocol),
                 protocol=payload.protocol,
                 api_key_env=payload.api_key_env,
-                api_key_value=payload.api_key,
+                api_key_value=(payload.api_key or "").strip() or None,
+                editing=editing,
+                clear_key=isinstance(payload, UpdateModelPayload) and payload.clear_key,
                 pricing_per_1m=pricing,
                 free=payload.free,
                 max_concurrency=payload.max_concurrency,
@@ -276,7 +298,34 @@ def create_workbench_app(
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
         has_key = bool(reg.resolve_api_key(prof)) or (not prof.api_key_env and not prof.credential_ref)
-        return {"ok": True, "model": prof.to_public_dict(key_configured=has_key)}
+        result = prof.to_public_dict(key_configured=has_key)
+        result.pop("credential_ref", None)
+        return {"ok": True, "model": result}
+
+    def _probe(payload: ProviderCheckPayload, model: str | None) -> dict[str, Any]:
+        try:
+            base = normalize_base(payload.api_base, payload.protocol)
+            key = (payload.api_key or "").strip()
+            if payload.saved_alias and not key:
+                reg = ModelRegistry(home=rill_home, workspace=Path.cwd())
+                saved = reg.list_models().get(payload.saved_alias)
+                saved_base = normalize_base(saved.api_base, saved.protocol) if saved else ""
+                if not saved or saved.source not in {"builtin", "user"} or saved_base != base:
+                    raise ValueError("地址已更改或配置不可用，请重新填写密钥。")
+                key = reg.resolve_api_key(saved) or ""
+                if not key and (saved.api_key_env or saved.credential_ref):
+                    raise ValueError("未找到已配置的密钥，请先填写 API Key。")
+            return check_provider(base=base, protocol=payload.protocol, key=key, model=model)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from None
+
+    @app.post("/api/v1/models/discover", dependencies=auth_dep)
+    def discover_models(payload: ProviderCheckPayload) -> dict[str, Any]:
+        return _probe(payload, None)
+
+    @app.post("/api/v1/models/test", dependencies=auth_dep)
+    def test_model_reply(payload: ModelTestPayload) -> dict[str, Any]:
+        return _probe(payload, payload.model)
 
     @app.delete("/api/v1/models/{alias}", dependencies=auth_dep)
     def remove_model(alias: str, workspace: str | None = Query(default=None)) -> dict[str, Any]:
@@ -476,6 +525,15 @@ def create_workbench_app(
     def steer_task_member(task_id: str, payload: TeamSteerPayload) -> dict[str, Any]:
         try:
             return svc.steer_team_member(task_id, payload.member, payload.message)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.post("/api/v1/tasks/{task_id}/messages", dependencies=auth_dep)
+    def send_task_message(task_id: str, payload: SendMessagePayload) -> dict[str, Any]:
+        try:
+            return svc.send_message(task_id, payload.message)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc))
         except ValueError as exc:

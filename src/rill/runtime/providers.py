@@ -1248,6 +1248,11 @@ def anthropic_client(api_key: str, base_url: str, max_retries: int = 0, timeout:
     if vertex:
         return anthropic.AnthropicVertex(access_token=api_key, project_id=vertex["project"],
                                          region=vertex["location"], **{**kwargs, "base_url": vertex["root"]})
+    # The official Anthropic SDK always appends `/v1/messages` itself; strip a redundant trailing `/v1`.
+    norm_base = base_url.strip().rstrip("/")
+    if norm_base.endswith("/v1"):
+        norm_base = norm_base[:-3]
+    kwargs["base_url"] = norm_base
     return anthropic.Anthropic(api_key=api_key, **kwargs)
 
 

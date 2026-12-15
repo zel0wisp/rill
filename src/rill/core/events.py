@@ -73,6 +73,10 @@ KNOWN_EVENT_TYPES: frozenset[str] = frozenset({
     "memory.superseded",
     "evidence.recorded",
     "graph.updated",
+    # Interactive conversation
+    "chat.user_message",
+    "chat.assistant_delta",
+    "chat.assistant_message",
 })
 
 EventSubscriber = Callable[["RillEvent"], None]

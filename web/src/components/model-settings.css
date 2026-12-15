@@ -1,0 +1,81 @@
+dialog.settings-window[data-section="models"] { width: min(1040px, 96vw); height: min(805px, 94dvh); }
+.settings-window[data-section="models"] .settings-body { display: flex; flex-direction: column; }
+.settings-window[data-section="models"] nav {
+  display: flex; flex: none; gap: 5px; padding: 0 22px 10px; flex-wrap: wrap;
+}
+.settings-window[data-section="models"] nav button { width: auto; font-size: 13px; }
+.settings-window[data-section="models"] .settings-content {
+  flex: 1; padding: 0 24px 22px;
+}
+.settings-window[data-section="models"] .settings-content > h2 { display: none; }
+.settings-content section:has(.model-manager) { height: 100%; }
+.model-manager {
+  border: 1px solid var(--border); border-radius: 11px; overflow: hidden;
+  display: grid; grid-template-columns: minmax(170px, 24%) minmax(0,1fr); height: 100%;
+}
+.model-manager button { white-space: nowrap; font-size: 13px; padding: 7px 10px; gap: 6px; }
+.model-list, .model-panel { overflow: auto; scrollbar-width: thin; }
+.model-list { background: var(--aside); border-right: 1px solid var(--border); padding: 14px 10px; }
+.model-list button { width: 100%; text-align: left; padding: 10px 12px; border-radius: 7px; font-size: 14px; }
+.model-list > button { justify-content: center; }
+.model-list small { display: block; padding: 17px 12px 6px; }
+.model-list button span, .provider-catalog button span {
+  flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis;
+}
+.model-list button[aria-current=true] { background: var(--tint); color: var(--accent); font-weight: 550; }
+.model-list button i { width: 7px; height: 7px; border-radius: 50%; background: var(--amber); margin-right: 4px; }
+.model-list button i.ready { background: var(--green); }
+.model-panel { padding: 18px 24px 0; overflow-wrap: anywhere; }
+.model-heading { margin-bottom: 18px; }
+.model-heading strong { font-size: 19px; }
+.model-form { display: flex; flex-direction: column; gap: 12px; padding-bottom: 16px; }
+.model-form label:not(.row), .model-form label[for] { color: var(--muted); font-size: 13px; }
+.model-form label .field-input, .model-form label .field-select { margin-top: 5px; }
+.model-form .field-input, .model-form .field-select {
+  background: var(--card); color: var(--ink); font-size: 14px; padding: 8px 11px;
+  border-radius: 7px; min-width: 0; border-color: var(--border);
+}
+.model-form .field-input:focus, .model-form .field-select:focus { border-color: var(--accent); }
+.model-form .field-input:read-only, .model-form .field-select:disabled { background: var(--aside); opacity: 1; }
+.model-form .field-select:disabled { appearance: none; }
+.model-check { display: flex; align-items: center; gap: 7px; cursor: pointer; }
+.model-form details summary { color: var(--muted); cursor: pointer; font-size: 13px; }
+.model-form details label { display: block; margin-top: 8px; }
+.model-prices { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: 10px; }
+.model-actions {
+  position: sticky; bottom: 0; background: var(--bg); border-top: 1px solid var(--border);
+  padding: 12px 0; display: flex; gap: 10px; justify-content: flex-end;
+}
+.model-actions button { padding-inline: 18px; }
+.model-error, .probe-feedback > span { font-size: 13px; display: flex; align-items: center; gap: 6px; }
+.model-error { color: var(--red); padding: 4px 0 10px; }
+.model-panel > .model-error { position: sticky; top: 0; background: var(--bg); z-index: 1; }
+.probe-feedback:empty { display: none; }
+.probe-feedback > span { color: var(--green); }
+.probe-feedback button { padding: 4px 0; color: var(--muted); }
+.probe-feedback button[aria-expanded=false] svg { transform: rotate(-90deg); }
+.model-confirm { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; justify-content: space-between;
+  padding: 10px 12px; font-size: 13px; background: var(--aside); border-radius: 6px; margin-bottom: 6px; }
+.model-confirm span { flex: 1 1 220px; }
+.provider-catalog { border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }
+.provider-catalog > label { padding: 4px 10px; border-bottom: 1px solid var(--border); color: var(--muted); }
+.provider-catalog input { min-width: 0; flex: 1; color: var(--ink); }
+.provider-catalog > div { max-height: 172px; overflow: auto; padding: 5px; }
+.provider-catalog .row > button:first-child { flex: 1; text-align: left; min-width: 0; }
+@media (max-width: 740px) {
+  .settings-window[data-section="models"] nav { gap: 2px; padding: 0 10px 6px; }
+  .settings-window[data-section="models"] nav button { padding: 5px 7px; }
+  .settings-window[data-section="models"] .settings-content { padding: 0 10px 10px; }
+  .model-manager { display: flex; flex-direction: column; }
+  .model-list { border: 0; border-bottom: 1px solid var(--border); padding: 6px; display: flex; flex: none; gap: 6px; }
+  .model-list small { display: none; }
+  .model-list > div { display: flex; }
+  .model-list button { flex: none; width: auto; max-width: 155px; font-size: 13px; padding: 6px 9px; }
+  .model-panel { padding: 12px 12px 0; }
+  .model-heading { margin-bottom: 10px; }
+  .model-heading .row { gap: 5px; }
+  .model-form { gap: 10px; }
+  .model-confirm { padding: 8px; }
+}
+
+.model-form .provider-catalog, .model-form .model-confirm, .probe-feedback { scroll-margin-block: 12px 78px; }
