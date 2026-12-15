@@ -46,17 +46,29 @@ jobs:
           "$VENV_RILL" models add ci-local --model demo --api-base https://example.invalid/v1 --free --set-default
           "$VENV_RILL" doctor --json > .clean-venv/doctor.json
           "$VENV_PY" - <<'PY'
-          import json
+          import json, subprocess
           from pathlib import Path
           report = json.loads(Path(".clean-venv/doctor.json").read_text(encoding="utf-8"))
           assert report["ok"] is True
           assert {c["name"] for c in report["checks"] if c["ok"]} >= {"python", "shell", "models"}
           PY
+          set +e
+          "$VENV_RILL" ui > .clean-venv/ui_out.txt 2>&1
+          UI_RC=$?
+          set -e
+          test "$UI_RC" -eq 2
+          grep -q "rill-agent\[ui\]" .clean-venv/ui_out.txt
           rm -rf .clean-venv
 
-      - name: Install dev dependencies and run offline regression & boundary suite
+      - name: Install dev dependencies and run offline core regression & boundary suite (no [ui])
         shell: bash
         run: |
           python -m pip install --upgrade pip
           python -m pip install -e ".[dev]"
           pytest -v
+
+      - name: Install optional [ui] extra and run Workbench HTTP/SSE backend suite
+        shell: bash
+        run: |
+          python -m pip install -e ".[dev,ui]"
+          pytest -v tests/test_workbench_backend.py

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 from typing import Any
@@ -375,7 +376,7 @@ def _cmd_report(args: argparse.Namespace) -> int:
 def _cmd_ui(args: argparse.Namespace) -> int:
     try:
         import fastapi  # noqa: F401
-        import uvicorn  # noqa: F401
+        import uvicorn
     except ImportError:
         print(
             "Rill Workbench UI dependencies are optional and not installed.\n"
@@ -383,10 +384,20 @@ def _cmd_ui(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         return 2
-    print(
-        f"Rill Workbench UI endpoint reserved at http://{args.host}:{args.port} "
-        "(application service & Workbench frontend land in PR #3/#4)."
-    )
+    from rill.workbench import create_workbench_app, is_loopback_host
+
+    token = (getattr(args, "token", None) or os.environ.get("RILL_UI_TOKEN") or "").strip() or None
+    if not is_loopback_host(args.host) and token is None:
+        print(
+            f"Refusing to bind non-loopback host {args.host!r} without authentication. "
+            "Pass --token <secret> or set RILL_UI_TOKEN, or bind to 127.0.0.1.",
+            file=sys.stderr,
+        )
+        return 2
+    static_dir = Path(args.static_dir) if getattr(args, "static_dir", None) else None
+    app = create_workbench_app(auth_token=token, static_dir=static_dir)
+    print(f"Starting Rill Workbench API at http://{args.host}:{args.port} (docs: /docs, health: /api/v1/health)")
+    uvicorn.run(app, host=args.host, port=int(args.port), log_level=str(getattr(args, "log_level", "info")))
     return 0
 
 
@@ -582,10 +593,13 @@ def main(argv: list[str] | None = None) -> int:
     pt_sp.add_argument("--reason", default="user_requested")
     p_tsk.set_defaults(func=_cmd_tasks)
 
-    # ---- rill ui (reserved entry point) ----
-    p_ui = sub.add_parser("ui", help="Launch local Rill Workbench web console (optional [ui] extra)")
-    p_ui.add_argument("--host", default="127.0.0.1")
+    # ---- rill ui ----
+    p_ui = sub.add_parser("ui", help="Launch local Rill Workbench HTTP/SSE server (optional [ui] extra)")
+    p_ui.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1; non-loopback requires --token)")
     p_ui.add_argument("--port", type=int, default=8787)
+    p_ui.add_argument("--token", default=None, help="Optional auth token (also reads RILL_UI_TOKEN)")
+    p_ui.add_argument("--static-dir", default=None, help="Optional built frontend dist directory to mount at /")
+    p_ui.add_argument("--log-level", default="info", choices=["critical", "error", "warning", "info", "debug"])
     p_ui.set_defaults(func=_cmd_ui)
 
     args = parser.parse_args(argv)

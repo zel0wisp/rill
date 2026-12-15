@@ -288,6 +288,7 @@ class RillService:
                 workdir=exec_cfg.workdir,
                 mode=exec_cfg.mode,
                 provider_preset=exec_cfg.provider_preset,
+                config_home=exec_cfg.config_home,
                 model=exec_cfg.model,
                 max_cost_usd=exec_cfg.max_total_cost_usd,
                 features=probe_feat,
@@ -336,6 +337,7 @@ class RillService:
             session_dir=session_dir,
             mode=mode,
             provider_preset=provider_preset,
+            config_home=self.store.home,
             model=req.model,
             reasoning_effort=req.effort or str(cfg.get("effort") or "medium"),
             max_turns=max_turns,
@@ -397,6 +399,7 @@ class RillService:
             campaign_dir=campaign_dir,
             mode=mode,
             provider_preset=provider_preset,
+            config_home=self.store.home,
             model=req.model,
             reasoning_effort=req.effort or str(cfg.get("effort") or "medium"),
             sandbox=sandbox,
@@ -773,6 +776,10 @@ class RillService:
                 self.store.unregister(task_id)
             raise
         return {"task_id": task_id, "status": "running", "session_dir": str(handle.lifecycle.load().session_dir)}
+
+    def is_active(self, task_id: str) -> bool:
+        with self._lock:
+            return task_id in self._active
 
     def wait_task(self, task_id: str, *, timeout_s: float = 10.0) -> TaskRecord | None:
         with self._lock:

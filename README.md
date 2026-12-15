@@ -133,6 +133,12 @@ rill memory --file memory.json export-graph --workspace ./my-project
 # Read-only offline 3-state verification of saved results
 rill report runs/audit_campaign/campaign_summary.json \
   --workspace ./large-workspace --require-json AUDIT_REPORT.json
+
+# Launch local Workbench HTTP/SSE backend (requires optional [ui] extra)
+pip install "rill-agent[ui]"
+rill ui --host 127.0.0.1 --port 8787
+# Non-loopback bindings require authentication:
+rill ui --host 0.0.0.0 --port 8787 --token "$RILL_UI_TOKEN"
 ```
 
 ---

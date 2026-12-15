@@ -1,0 +1,588 @@
+"""FastAPI HTTP/SSE Workbench backend built directly on top of `RillService`.
+
+All business logic lives in `rill.service`, `rill.core`, and `rill.config`; this module
+only handles HTTP validation, local auth/CORS security, SSE streaming, safe read-only
+file previews, and optional static SPA asset serving for PR #4.
+"""
+from __future__ import annotations
+
+import codecs
+import hmac
+import json
+import math
+import os
+from pathlib import Path
+from typing import Any
+
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, status
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+
+from rill._version import __version__
+from rill.config.models import ModelRegistry
+from rill.config.settings import (
+    CONFIG_DEFAULTS,
+    TRUST_SCOPES,
+    TrustStore,
+    resolve_config,
+    save_user_config_value,
+)
+from rill.core.goal import GoalStore
+from rill.core.lifecycle import InvalidTransitionError
+from rill.doctor import run_doctor
+from rill.service.manager import RillService, TaskRequest
+from rill.workbench import DEFAULT_CORS_ORIGINS
+from rill.workbench.schemas import (
+    AddModelPayload,
+    CreateTaskPayload,
+    GoalDecisionPayload,
+    GoalRevisePayload,
+    StopTaskPayload,
+    TeamSteerPayload,
+    TrustWorkspacePayload,
+    UpdateConfigPayload,
+)
+from rill.workbench.sse import parse_last_event_id, stream_task_events
+
+_MAX_PREVIEW_BYTES = 256 * 1024
+
+
+def _read_json_safe(path: Path) -> dict[str, Any]:
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def _resolve_confined_file(root_dir: Path, rel_path: str) -> Path:
+    """Resolve `rel_path` strictly inside `root_dir`, rejecting traversal and symlinks outside root."""
+    if not rel_path or rel_path.strip() == "":
+        raise HTTPException(status_code=400, detail="File path must not be empty.")
+    root_resolved = root_dir.resolve()
+    cand = (root_resolved / rel_path).resolve()
+    try:
+        cand.relative_to(root_resolved)
+    except ValueError:
+        raise HTTPException(status_code=403, detail="Access denied: path escapes allowed root directory.")
+    if not cand.is_file():
+        raise HTTPException(status_code=404, detail=f"File not found: {rel_path}")
+    return cand
+
+
+def _coerce_config_value(key: str, raw: Any) -> Any:
+    default = CONFIG_DEFAULTS[key]
+    if isinstance(default, bool):
+        if isinstance(raw, bool):
+            return raw
+        if isinstance(raw, str):
+            token = raw.strip().lower()
+            if token in ("1", "true", "yes", "on"):
+                return True
+            if token in ("0", "false", "no", "off"):
+                return False
+        raise ValueError(f"Expected boolean for {key!r}")
+    if isinstance(default, int):
+        if isinstance(raw, bool) or not isinstance(raw, (int, str)):
+            raise ValueError(f"Expected integer for {key!r}")
+        return int(raw)
+    if isinstance(default, float):
+        if isinstance(raw, bool) or not math.isfinite(value := float(raw)):
+            raise ValueError(f"Expected finite number for {key!r}")
+        return value
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError(f"Expected non-empty string for {key!r}")
+    choices = {
+        "profile": ("neutral", "objective", "security"),
+        "mode": ("ctf", "audit"),
+        "sandbox": ("local", "docker"),
+        "effort": ("low", "medium", "high"),
+    }
+    if key in choices and raw.strip() not in choices[key]:
+        raise ValueError(f"Expected one of {choices[key]} for {key!r}")
+    return raw.strip()
+
+
+def create_workbench_app(
+    *,
+    service: RillService | None = None,
+    home: Path | None = None,
+    auth_token: str | None = None,
+    static_dir: Path | None = None,
+    cors_origins: list[str] | tuple[str, ...] | None = None,
+    sse_heartbeat_s: float = 15.0,
+    sse_poll_s: float = 0.15,
+) -> FastAPI:
+    """Construct the FastAPI ASGI application for the local Rill Workbench."""
+    svc = service or RillService(home=home)
+    rill_home = svc.store.home
+    expected_token = (auth_token or "").strip() or None
+    origins = list(cors_origins) if cors_origins is not None else list(DEFAULT_CORS_ORIGINS)
+
+    default_static = Path(__file__).resolve().parent / "static"
+    resolved_static = Path(static_dir).resolve() if static_dir is not None else default_static
+    has_static_ui = (resolved_static / "index.html").is_file()
+
+    app = FastAPI(
+        title="Rill Workbench API",
+        version=__version__,
+        description="Local HTTP/SSE application facade for Rill tasks, Dual-Graph inspection, Goal governance, and Team control.",
+    )
+    app.state.rill_service = svc
+
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=origins,
+        allow_credentials=False,
+        allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+        allow_headers=["Authorization", "Content-Type", "Last-Event-ID"],
+    )
+
+    def _require_auth(
+        authorization: str | None = Header(default=None),
+        token: str | None = Query(default=None),
+    ) -> None:
+        if expected_token is None:
+            return
+        supplied: str | None = None
+        if authorization and authorization.lower().startswith("bearer "):
+            supplied = authorization[7:].strip()
+        elif token:
+            supplied = token.strip()
+        if not supplied or not hmac.compare_digest(supplied, expected_token):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Unauthorized: provide valid Bearer token or ?token= parameter.",
+            )
+
+    auth_dep = [Depends(_require_auth)]
+
+    # ------------------------------------------------------------------
+    # System / Health / Doctor / Config / Trust
+    # ------------------------------------------------------------------
+
+    @app.get("/api/v1/health")
+    def health() -> dict[str, Any]:
+        return {
+            "ok": True,
+            "service": "rill-workbench",
+            "version": __version__,
+            "auth_required": expected_token is not None,
+            "static_ui_ready": has_static_ui,
+        }
+
+    @app.get("/api/v1/doctor", dependencies=auth_dep)
+    def get_doctor(workspace: str | None = Query(default=None)) -> dict[str, Any]:
+        ws = Path(workspace) if workspace else Path.cwd()
+        return run_doctor(workspace=ws, home=rill_home)
+
+    @app.get("/api/v1/config", dependencies=auth_dep)
+    def get_config(workspace: str | None = Query(default=None)) -> dict[str, Any]:
+        ws = Path(workspace) if workspace else Path.cwd()
+        return resolve_config(workspace=ws, home=rill_home)
+
+    @app.put("/api/v1/config/{key}", dependencies=auth_dep)
+    def put_config(
+        key: str,
+        payload: UpdateConfigPayload,
+        workspace: str | None = Query(default=None),
+    ) -> dict[str, Any]:
+        if key not in CONFIG_DEFAULTS:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Unknown config key {key!r}. Supported: {', '.join(sorted(CONFIG_DEFAULTS))}",
+            )
+        try:
+            val = _coerce_config_value(key, payload.value)
+            if key == "default_model":
+                ws = Path(workspace) if workspace else Path.cwd()
+                reg = ModelRegistry(home=rill_home, workspace=ws)
+                if reg.get(val) is None:
+                    raise ValueError(f"Unknown model alias {val!r}.")
+            updated = save_user_config_value(key, val, home=rill_home)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"ok": True, "key": key, "value": val, "user_config": updated}
+
+    @app.post("/api/v1/trust", dependencies=auth_dep)
+    def grant_trust(payload: TrustWorkspacePayload) -> dict[str, Any]:
+        scopes = payload.scopes if payload.scopes is not None else list(TRUST_SCOPES)
+        bad = [s for s in scopes if s not in TRUST_SCOPES]
+        if bad:
+            raise HTTPException(status_code=400, detail=f"Unknown trust scope(s): {bad}")
+        rec = TrustStore(rill_home / "trust.json").grant(Path(payload.workspace), scopes=scopes, note=payload.note)
+        return {"ok": True, "trusted": rec}
+
+    @app.delete("/api/v1/trust", dependencies=auth_dep)
+    def revoke_trust(workspace: str = Query(..., min_length=1)) -> dict[str, Any]:
+        existed = TrustStore(rill_home / "trust.json").revoke(Path(workspace))
+        return {"ok": True, "revoked": existed, "workspace": str(Path(workspace).resolve())}
+
+    # ------------------------------------------------------------------
+    # Model Registry (never leaks raw API keys)
+    # ------------------------------------------------------------------
+
+    @app.get("/api/v1/models", dependencies=auth_dep)
+    def list_models(workspace: str | None = Query(default=None)) -> dict[str, Any]:
+        ws = Path(workspace) if workspace else Path.cwd()
+        reg = ModelRegistry(home=rill_home, workspace=ws)
+        default_alias = reg.get_default_alias()
+        models = reg.list_models(include_untrusted_workspace=True)
+        rows = []
+        for alias, prof in sorted(models.items()):
+            has_key = bool(reg.resolve_api_key(prof)) or (not prof.api_key_env and not prof.credential_ref)
+            row = prof.to_public_dict(key_configured=has_key)
+            row["default"] = alias == default_alias
+            rows.append(row)
+        return {"default": default_alias, "models": rows}
+
+    @app.post("/api/v1/models", status_code=status.HTTP_201_CREATED, dependencies=auth_dep)
+    def add_model(payload: AddModelPayload, workspace: str | None = Query(default=None)) -> dict[str, Any]:
+        ws = Path(workspace) if workspace else Path.cwd()
+        reg = ModelRegistry(home=rill_home, workspace=ws)
+        has_in = payload.input_price_per_1m is not None
+        has_out = payload.output_price_per_1m is not None
+        if payload.free and (has_in or has_out or payload.cached_price_per_1m is not None):
+            raise HTTPException(status_code=400, detail="Cannot combine free=true with explicit token prices.")
+        if has_in != has_out:
+            raise HTTPException(
+                status_code=400,
+                detail="Partial pricing is not allowed; provide both input_price_per_1m and output_price_per_1m, set free=true, or omit both.",
+            )
+        pricing = None
+        if has_in and has_out:
+            inp = float(payload.input_price_per_1m)
+            out = float(payload.output_price_per_1m)
+            cached = float(payload.cached_price_per_1m) if payload.cached_price_per_1m is not None else inp
+            pricing = {"input": inp, "cached_input": cached, "output": out}
+        try:
+            prof = reg.add_model(
+                alias=payload.alias,
+                model=payload.model,
+                api_base=payload.api_base,
+                protocol=payload.protocol,
+                api_key_env=payload.api_key_env,
+                api_key_value=payload.api_key,
+                pricing_per_1m=pricing,
+                free=payload.free,
+                max_concurrency=payload.max_concurrency,
+                default_effort=payload.default_effort,
+                description=payload.description,
+                set_as_default=payload.set_as_default,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        has_key = bool(reg.resolve_api_key(prof)) or (not prof.api_key_env and not prof.credential_ref)
+        return {"ok": True, "model": prof.to_public_dict(key_configured=has_key)}
+
+    @app.delete("/api/v1/models/{alias}", dependencies=auth_dep)
+    def remove_model(alias: str, workspace: str | None = Query(default=None)) -> dict[str, Any]:
+        ws = Path(workspace) if workspace else Path.cwd()
+        reg = ModelRegistry(home=rill_home, workspace=ws)
+        if not reg.remove_model(alias):
+            raise HTTPException(status_code=404, detail=f"Custom model {alias!r} not found.")
+        return {"ok": True, "removed": alias}
+
+    @app.post("/api/v1/models/{alias}/default", dependencies=auth_dep)
+    def set_default_model(alias: str, workspace: str | None = Query(default=None)) -> dict[str, Any]:
+        ws = Path(workspace) if workspace else Path.cwd()
+        reg = ModelRegistry(home=rill_home, workspace=ws)
+        try:
+            chosen = reg.set_default(alias)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+        return {"ok": True, "default": chosen}
+
+    # ------------------------------------------------------------------
+    # Tasks, Lifecycle, Events, SSE Stream, Dual-Graph, Goal, Team, Files
+    # ------------------------------------------------------------------
+
+    @app.get("/api/v1/tasks", dependencies=auth_dep)
+    def list_tasks(
+        task_status: str | None = Query(default=None, alias="status"),
+        limit: int = Query(default=50, ge=1, le=500),
+    ) -> dict[str, Any]:
+        rows = svc.store.list_tasks(status=task_status, limit=limit)
+        return {"count": len(rows), "tasks": rows}
+
+    @app.post("/api/v1/tasks", status_code=status.HTTP_201_CREATED, dependencies=auth_dep)
+    def create_task(payload: CreateTaskPayload) -> dict[str, Any]:
+        req = TaskRequest(
+            task=payload.task,
+            workdir=Path(payload.workdir),
+            kind=payload.kind,
+            title=payload.title,
+            session_dir=Path(payload.session_dir) if payload.session_dir else None,
+            out_dir=Path(payload.out_dir) if payload.out_dir else None,
+            profile=payload.profile,
+            mode=payload.mode,
+            provider=payload.provider,
+            model=payload.model,
+            effort=payload.effort,
+            sandbox=payload.sandbox,
+            docker_image=payload.docker_image,
+            airgap=payload.airgap,
+            egress_allow=list(payload.egress_allow),
+            extra_mounts=list(payload.extra_mounts),
+            shell=payload.shell,
+            max_turns=payload.max_turns,
+            max_wall_s=payload.max_wall_s,
+            max_total_cost=payload.max_total_cost,
+            max_subagents=payload.max_subagents,
+            enable_subagent=payload.enable_subagent,
+            enable_goal_tool=payload.enable_goal_tool,
+            enable_team_tool=payload.enable_team_tool,
+            settlement_enabled=payload.settlement_enabled,
+            settlement_max_turns=payload.settlement_max_turns,
+            memory_path=Path(payload.memory_path) if payload.memory_path else None,
+            feature_overrides=dict(payload.feature_overrides),
+            wave_max_wall_s=payload.wave_max_wall_s,
+            wave_max_turns=payload.wave_max_turns,
+            max_waves=payload.max_waves,
+            stall_timeout_s=payload.stall_timeout_s,
+            stuck_hard_stop=payload.stuck_hard_stop,
+            resume=payload.resume,
+        )
+        try:
+            return svc.start_task(req)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.get("/api/v1/tasks/{task_id}", dependencies=auth_dep)
+    def get_task(task_id: str) -> dict[str, Any]:
+        try:
+            return svc.get_snapshot(task_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+
+    @app.get("/api/v1/tasks/{task_id}/events", dependencies=auth_dep)
+    def get_task_events(
+        task_id: str,
+        after_seq: int = Query(default=0, ge=0),
+        event_type: list[str] | None = Query(default=None, alias="type"),
+        limit: int | None = Query(default=None, ge=1, le=5000),
+    ) -> dict[str, Any]:
+        if svc.store.get_entry(task_id) is None:
+            raise HTTPException(status_code=404, detail=f"Unknown task_id: {task_id!r}")
+        evs = svc.store.get_events(
+            task_id,
+            after_seq=after_seq,
+            event_types=(event_type or None),
+            limit=limit,
+        )
+        return {
+            "task_id": task_id,
+            "count": len(evs),
+            "last_seq": evs[-1].seq if evs else after_seq,
+            "events": [e.to_dict() for e in evs],
+        }
+
+    @app.get("/api/v1/tasks/{task_id}/stream", dependencies=auth_dep)
+    async def stream_events(
+        task_id: str,
+        after_seq: int = Query(default=0, ge=0),
+        event_type: list[str] | None = Query(default=None, alias="type"),
+        follow: bool = Query(default=True),
+        close_on_terminal: bool = Query(default=False),
+        last_event_id: str | None = Header(default=None, alias="Last-Event-ID"),
+    ) -> StreamingResponse:
+        if svc.store.get_entry(task_id) is None:
+            raise HTTPException(status_code=404, detail=f"Unknown task_id: {task_id!r}")
+        cursor = parse_last_event_id(last_event_id, after_seq)
+        type_filter = set(event_type) if event_type else None
+        gen = stream_task_events(
+            svc,
+            task_id,
+            after_seq=cursor,
+            event_types=type_filter,
+            follow=follow,
+            close_on_terminal=close_on_terminal,
+            heartbeat_s=sse_heartbeat_s,
+            poll_s=sse_poll_s,
+        )
+        return StreamingResponse(
+            gen,
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
+        )
+
+    @app.get("/api/v1/tasks/{task_id}/graph", dependencies=auth_dep)
+    def get_task_graph(task_id: str) -> dict[str, Any]:
+        try:
+            return svc.store.build_dual_graph(task_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+
+    @app.get("/api/v1/tasks/{task_id}/goal", dependencies=auth_dep)
+    def get_task_goal(task_id: str) -> dict[str, Any]:
+        if svc.store.get_entry(task_id) is None:
+            raise HTTPException(status_code=404, detail=f"Unknown task_id: {task_id!r}")
+        gpath = svc.store.resolve_goal_path(task_id)
+        if gpath is None or not gpath.is_file():
+            raise HTTPException(status_code=404, detail=f"No goal.json found for task {task_id!r}")
+        store = GoalStore(gpath)
+        return {"task_id": task_id, "goal": store.load(), "summary": store.summary()}
+
+    @app.post("/api/v1/tasks/{task_id}/goal/decision", dependencies=auth_dep)
+    def decide_goal_proposal(task_id: str, payload: GoalDecisionPayload) -> dict[str, Any]:
+        if svc.store.get_entry(task_id) is None:
+            raise HTTPException(status_code=404, detail=f"Unknown task_id: {task_id!r}")
+        try:
+            return svc.approve_goal_proposal(task_id, approve=payload.approve, note=payload.note)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.post("/api/v1/tasks/{task_id}/goal/revise", dependencies=auth_dep)
+    def revise_task_goal(task_id: str, payload: GoalRevisePayload) -> dict[str, Any]:
+        if svc.store.get_entry(task_id) is None:
+            raise HTTPException(status_code=404, detail=f"Unknown task_id: {task_id!r}")
+        try:
+            return svc.revise_goal(
+                task_id,
+                objective=payload.objective,
+                scope=payload.scope,
+                note=payload.note,
+            )
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.get("/api/v1/tasks/{task_id}/team", dependencies=auth_dep)
+    def get_task_team(task_id: str) -> dict[str, Any]:
+        entry = svc.store.get_entry(task_id)
+        if entry is None:
+            raise HTTPException(status_code=404, detail=f"Unknown task_id: {task_id!r}")
+        sess = Path(entry["session_dir"])
+        team_root = sess / "rill_meta" / "team"
+        tdata = _read_json_safe(team_root / "team_state.json")
+        members = list(tdata.get("members") or [])
+        return {
+            "task_id": task_id,
+            "members": members,
+            "team_state": tdata if tdata else None,
+        }
+
+    @app.post("/api/v1/tasks/{task_id}/steer", dependencies=auth_dep)
+    def steer_task_member(task_id: str, payload: TeamSteerPayload) -> dict[str, Any]:
+        try:
+            return svc.steer_team_member(task_id, payload.member, payload.message)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.post("/api/v1/tasks/{task_id}/stop", dependencies=auth_dep)
+    def stop_task(task_id: str, payload: StopTaskPayload | None = None) -> dict[str, Any]:
+        reason = payload.reason if payload is not None else "user_requested"
+        try:
+            return svc.stop_task(task_id, reason=reason)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+        except InvalidTransitionError as exc:
+            raise HTTPException(status_code=409, detail=str(exc))
+
+    @app.get("/api/v1/tasks/{task_id}/artifacts", dependencies=auth_dep)
+    def list_task_artifacts(task_id: str) -> dict[str, Any]:
+        entry = svc.store.get_entry(task_id)
+        if entry is None:
+            raise HTTPException(status_code=404, detail=f"Unknown task_id: {task_id!r}")
+        sess = Path(entry["session_dir"])
+        candidates = [
+            "log/result.md",
+            "campaign_summary.json",
+            "handoff_latest.md",
+            "rill_meta/task_state.json",
+            "rill_meta/goal.json",
+            "rill_meta/budget_ledger.json",
+            "rill_meta/surface_map.json",
+            "rill_meta/memory.json",
+            "campaign_meta/task_state.json",
+            "campaign_meta/goal.json",
+            "campaign_meta/ledger.json",
+            "campaign_meta/budget.json",
+        ]
+        items: list[dict[str, Any]] = []
+        for rel in candidates:
+            fp = sess / rel
+            if fp.is_file():
+                st = fp.stat()
+                items.append({
+                    "path": rel,
+                    "root": "session",
+                    "size_bytes": st.st_size,
+                    "mtime": round(st.st_mtime, 3),
+                })
+        return {"task_id": task_id, "session_dir": str(sess), "artifacts": items}
+
+    @app.get("/api/v1/tasks/{task_id}/file", dependencies=auth_dep)
+    def preview_task_file(
+        task_id: str,
+        path: str = Query(..., min_length=1),
+        root: str = Query(default="workdir", pattern="^(workdir|session)$"),
+        max_bytes: int = Query(default=_MAX_PREVIEW_BYTES, ge=1, le=_MAX_PREVIEW_BYTES),
+    ) -> dict[str, Any]:
+        entry = svc.store.get_entry(task_id)
+        if entry is None:
+            raise HTTPException(status_code=404, detail=f"Unknown task_id: {task_id!r}")
+        base = Path(entry["workdir"]) if root == "workdir" else Path(entry["session_dir"])
+        target = _resolve_confined_file(base, path)
+        with target.open("rb") as fh:
+            size = os.fstat(fh.fileno()).st_size
+            raw = fh.read(max_bytes)
+        truncated = size > len(raw)
+        # A preview may end part-way through a multibyte character.
+        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        content = decoder.decode(raw, final=not truncated)
+        return {
+            "task_id": task_id,
+            "root": root,
+            "path": path,
+            "size_bytes": size,
+            "truncated": truncated,
+            "content": content,
+        }
+
+    # ------------------------------------------------------------------
+    # Optional Static Frontend Mount (populated in PR #4)
+    # ------------------------------------------------------------------
+
+    if has_static_ui:
+        assets_dir = resolved_static / "assets"
+        if assets_dir.is_dir():
+            app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="workbench-assets")
+
+        @app.get("/{full_path:path}", include_in_schema=False)
+        def serve_spa(full_path: str):
+            if full_path.startswith("api/"):
+                raise HTTPException(status_code=404, detail="API route not found.")
+            cand = (resolved_static / full_path).resolve()
+            try:
+                cand.relative_to(resolved_static)
+            except ValueError:
+                raise HTTPException(status_code=403, detail="Forbidden")
+            if full_path and cand.is_file():
+                return FileResponse(cand)
+            return FileResponse(resolved_static / "index.html")
+    else:
+        @app.get("/", include_in_schema=False)
+        def landing() -> JSONResponse:
+            return JSONResponse({
+                "service": "rill-workbench",
+                "version": __version__,
+                "status": "api_ready",
+                "static_ui_ready": False,
+                "docs": "/docs",
+                "health": "/api/v1/health",
+            })
+
+    return app

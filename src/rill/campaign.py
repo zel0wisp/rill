@@ -83,6 +83,7 @@ class CampaignConfig:
     stuck_hard_stop_nudges: int = 4     # Inner StuckGuard circuit breaker after N consecutive unrecovered nudges
     enable_verifier: bool = True
     enable_context_pruner: bool = True
+    config_home: Path | None = None
 
 
 def _latest_activity_mtime(paths: list[Path]) -> float:
@@ -482,6 +483,7 @@ def run_campaign(cfg: CampaignConfig) -> dict[str, Any]:
             session_dir=wave_sess,
             mode=cfg.mode,
             provider_preset=cfg.provider_preset,
+            config_home=cfg.config_home,
             model=cfg.model,
             reasoning_effort=cfg.reasoning_effort,
             max_turns=cfg.wave_max_turns,

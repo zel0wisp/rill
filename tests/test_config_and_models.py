@@ -136,5 +136,20 @@ def test_doctor_and_cli_models_config_ui_entry(tmp_path: Path, monkeypatch, caps
     assert any(c["name"] == "python" and c["ok"] for c in rep["checks"])
     assert any(c["name"] == "models" and c["ok"] for c in rep["checks"])
 
-    rc_ui = cli_main(["ui"])
-    assert rc_ui in (0, 2)
+    # Verify `rill ui` handles both optional-extra-absent (rc=2) and installed (mocked uvicorn.run -> rc=0)
+    try:
+        import fastapi  # noqa: F401
+        import uvicorn
+    except ImportError:
+        rc_ui = cli_main(["ui"])
+        assert rc_ui == 2
+    else:
+        launched: list[tuple[object, str, int]] = []
+        monkeypatch.setattr(
+            uvicorn,
+            "run",
+            lambda app, host, port, **kwargs: launched.append((app, host, int(port))),
+        )
+        rc_ui = cli_main(["ui", "--host", "127.0.0.1", "--port", "8799"])
+        assert rc_ui == 0
+        assert len(launched) == 1 and launched[0][1:] == ("127.0.0.1", 8799)
