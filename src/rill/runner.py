@@ -159,6 +159,10 @@ class RunSpec:
     enable_goal_tool: bool = False
     enable_team_tool: bool = False
     profile: str | None = None
+    task_id: str | None = None
+    event_bus: Any = None
+    cancel_event: Any = None
+    on_runtime_ready: Any = None
 
 
 def load_dotenv(start_dir: Path | None = None) -> None:
@@ -475,6 +479,9 @@ def _run_local(spec: RunSpec) -> dict[str, Any]:
     (sess_dir / "task.md").write_text(spec.task, encoding="utf-8")
 
     agent = Agent(root=sess_dir)
+    agent.event_bus = spec.event_bus
+    if spec.cancel_event is not None and spec.cancel_event.is_set():
+        agent.cancel()
     unified_cap = spec.max_cost_usd if spec.max_cost_usd is not None else (
         spec.features.max_total_cost_usd if spec.features.enable_subagent else None
     )
@@ -488,6 +495,8 @@ def _run_local(spec: RunSpec) -> dict[str, Any]:
     if spec.enable_goal_tool or spec.goal_path is not None:
         gpath = Path(spec.goal_path) if spec.goal_path else (sess_dir / "rill_meta" / "goal.json")
         goal_store = GoalStore(gpath, objective=spec.task)
+        if spec.event_bus is not None:
+            spec.event_bus.emit("goal.initialized", actor="system", payload=goal_store.summary())
         if spec.enable_goal_tool:
             agent.register_tool(goal_tool_spec(), build_goal_tool_handler(goal_store, workdir), goal_tool_meta())
 
@@ -598,6 +607,11 @@ def _run_local(spec: RunSpec) -> dict[str, Any]:
     modules = _attach_modules(agent, spec)
     prompt_text = _compose_prompt(spec, modules)
     (sess_dir / "prompt.md").write_text(prompt_text, encoding="utf-8")
+    if spec.on_runtime_ready is not None:
+        try:
+            spec.on_runtime_ready({"cancel_cb": agent.cancel, "team_manager": team_manager, "agent": agent})
+        except Exception:
+            pass
 
     t0 = time.time()
     if use_rate_guard:

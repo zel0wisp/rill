@@ -59,6 +59,8 @@ class CampaignConfig:
     settlement_max_turns: int = 4
     profile: str = "security"
     memory_path: Path | None = None
+    task_id: str | None = None
+    event_bus: Any = None
     goal_constraints: list[GoalConstraint] | None = None
     goal_scope: list[str] | None = None
     goal_criteria: list[GoalCriterion] | None = None
@@ -403,6 +405,8 @@ def run_campaign(cfg: CampaignConfig) -> dict[str, Any]:
             break
 
         before_snap = _ledger_snapshot(host_ledger)
+        if cfg.event_bus is not None:
+            cfg.event_bus.emit("wave.started", actor="system", payload={"wave": wave_num, "remaining_cost_usd": round(remaining_cost, 6)})
         wave_wall_s = int(min(cfg.wave_max_wall_s, remaining_wall))
         wave_sess = sessions_root / f"wave_{wave_num:02d}"
         wave_sess.mkdir(parents=True, exist_ok=True)
@@ -502,6 +506,8 @@ def run_campaign(cfg: CampaignConfig) -> dict[str, Any]:
             extra_mounts=extra_mounts,
             extra_env=wave_extra_env,
             features=wave_ab,
+            task_id=cfg.task_id,
+            event_bus=cfg.event_bus,
         )
 
         print(
@@ -549,6 +555,12 @@ def run_campaign(cfg: CampaignConfig) -> dict[str, Any]:
             "reply_len": len(reply),
         }
         wave_records.append(rec)
+        if cfg.event_bus is not None:
+            cfg.event_bus.emit(
+                "wave.finished",
+                actor="system",
+                payload={"wave": wave_num, "status": wave_status, "turns": res.get("turns"), "cost_usd": res.get("cost_usd")},
+            )
         (campaign_dir / f"wave_{wave_num:02d}_reply.md").write_text(reply, encoding="utf-8")
         if reply.strip():
             handoff_text = reply
