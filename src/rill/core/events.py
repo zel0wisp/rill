@@ -17,6 +17,7 @@ import json
 import os
 import threading
 import time
+from collections import deque
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Iterator
@@ -163,6 +164,8 @@ class _PathChannel:
         self.lock_path = self.path.with_suffix(self.path.suffix + ".lock")
         self.lock = threading.Lock()
         self.subscribers: dict[int, EventSubscriber] = {}
+        self.pending: deque[tuple[list[EventSubscriber], list[RillEvent]]] = deque()
+        self.dispatching = False
         self.next_sub_id = 1
         self.last_seq = 0
         self.last_file_size = 0
@@ -174,7 +177,34 @@ class _PathChannel:
             with _cross_process_file_lock(self.lock_path):
                 self._sync_from_disk_locked(collect_external=False)
 
-    def _sync_from_disk_locked(self, *, collect_external: bool = True) -> list[RillEvent]:
+    def queue_locked(self, events: list[RillEvent]) -> None:
+        if events and self.subscribers:
+            self.pending.append((list(self.subscribers.values()), events))
+
+    def drain(self) -> None:
+        """One dispatcher per path. Nested emits queue behind the current batch."""
+        with self.lock:
+            if self.dispatching or not self.pending:
+                return
+            self.dispatching = True
+        while True:
+            with self.lock:
+                if not self.pending:
+                    self.dispatching = False
+                    return
+                subscribers, events = self.pending.popleft()
+            # Callbacks may emit more events. Never hold either lock here.
+            for event in events:
+                for callback in subscribers:
+                    try:
+                        callback(event)
+                    except Exception:
+                        # A faulty subscriber must not prevent delivery to others.
+                        continue
+
+    def _sync_from_disk_locked(
+        self, *, collect_external: bool = True, for_append: bool = False
+    ) -> list[RillEvent]:
         """Synchronize in-memory `last_seq` & byte offset with on-disk `events.jsonl`.
 
         Must be called while holding `self.lock` and `_cross_process_file_lock(self.lock_path)`.
@@ -186,6 +216,8 @@ class _PathChannel:
         try:
             cur_size = self.path.stat().st_size
         except OSError:
+            if for_append:
+                raise
             return []
         if cur_size == self.last_file_size:
             return []
@@ -206,7 +238,16 @@ class _PathChannel:
                 raw_chunk = fh.read()
                 end_pos = fh.tell()
         except OSError:
+            if for_append:
+                raise
             return []
+
+        # Under the exclusive writer lock, isolate a torn tail from the next record.
+        # A complete JSON object missing just its newline still owns its sequence.
+        if for_append and raw_chunk and not raw_chunk.endswith(b"\n"):
+            with self.path.open("ab") as fh:
+                fh.write(b"\n")
+            raw_chunk += b"\n"
 
         # Only advance past complete newline-terminated records to avoid splitting a concurrent write
         if raw_chunk:
@@ -262,15 +303,8 @@ class EventBus:
 
     @property
     def last_seq(self) -> int:
+        self.sync_external()
         with self._channel.lock:
-            if self.path.is_file():
-                try:
-                    cur_size = self.path.stat().st_size
-                except OSError:
-                    cur_size = self._channel.last_file_size
-                if cur_size != self._channel.last_file_size:
-                    with _cross_process_file_lock(self._channel.lock_path):
-                        self._channel._sync_from_disk_locked(collect_external=False)
             return self._channel.last_seq
 
     def subscribe(self, callback: EventSubscriber) -> int:
@@ -284,15 +318,6 @@ class EventBus:
         with self._channel.lock:
             self._channel.subscribers.pop(sub_id, None)
 
-    def _dispatch_to_subscribers(self, subs: list[EventSubscriber], events: list[RillEvent]) -> None:
-        for ev in events:
-            for cb in subs:
-                try:
-                    cb(ev)
-                except Exception:
-                    # Never allow a faulty UI/telemetry subscriber to crash task execution
-                    pass
-
     def sync_external(self) -> list[RillEvent]:
         """Pull events appended by other processes and deliver them to live subscribers."""
         with self._channel.lock:
@@ -305,9 +330,8 @@ class EventBus:
                     return []
             with _cross_process_file_lock(self._channel.lock_path):
                 external = self._channel._sync_from_disk_locked(collect_external=True)
-            subs = list(self._channel.subscribers.values()) if external else []
-        if external and subs:
-            self._dispatch_to_subscribers(subs, external)
+            self._channel.queue_locked(external)
+        self._channel.drain()
         return external
 
     def emit(
@@ -317,13 +341,13 @@ class EventBus:
         actor: str = "system",
         payload: dict[str, Any] | None = None,
     ) -> RillEvent:
-        with self._channel.lock:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            with _cross_process_file_lock(self._channel.lock_path):
-                external = self._channel._sync_from_disk_locked(collect_external=True)
-                self._channel.last_seq += 1
+        channel = self._channel
+        try:
+            with channel.lock, _cross_process_file_lock(channel.lock_path):
+                external = channel._sync_from_disk_locked(for_append=True)
+                channel.queue_locked(external)
                 ev = RillEvent(
-                    seq=self._channel.last_seq,
+                    seq=channel.last_seq + 1,
                     ts=round(time.time(), 3),
                     task_id=self.task_id,
                     type=event_type,
@@ -334,11 +358,13 @@ class EventBus:
                 with self.path.open("ab") as fh:
                     fh.write(line_bytes)
                     fh.flush()
-                    self._channel.last_file_size = fh.tell()
-            subs = list(self._channel.subscribers.values())
-        if subs:
-            to_deliver = [*external, ev] if external else [ev]
-            self._dispatch_to_subscribers(subs, to_deliver)
+                    size = fh.tell()
+                channel.last_file_size = size
+                channel.last_seq = ev.seq
+                channel.queue_locked([ev])
+        finally:
+            # Deliver external records even if serializing the local event failed.
+            channel.drain()
         return ev
 
     def read_since(

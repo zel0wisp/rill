@@ -450,6 +450,8 @@ class RillService:
             sess_dir = Path(explicit_dir).resolve()
             meta_dir = sess_dir / meta_subdir
             state_path = meta_dir / "task_state.json"
+            checkpoint = meta_dir / "campaign_state.json"
+            has_checkpoint = req.kind == "campaign" and checkpoint.is_file()
             if state_path.is_file():
                 existing = TaskLifecycleStore(state_path).load()
                 if existing.status == "completed":
@@ -462,8 +464,21 @@ class RillService:
                     )
                 task_id = existing.task_id
                 is_resume = True
+            elif has_checkpoint:
+                # Older campaigns predate lifecycle records. Import an existing checkpoint only.
+                task_id = new_task_id("camp")
             else:
-                task_id = new_task_id("camp" if req.kind == "campaign" else "run")
+                raise ValueError(f"--resume found no task state or campaign checkpoint in {sess_dir}.")
+
+            if has_checkpoint:
+                # Reject torn checkpoints before creating or updating lifecycle records.
+                try:
+                    data = json.loads(checkpoint.read_text(encoding="utf-8"))
+                except (OSError, ValueError) as exc:
+                    raise ValueError(f"--resume cannot read campaign checkpoint {checkpoint}.") from exc
+                waves = data.get("waves") if isinstance(data, dict) else None
+                if not isinstance(waves, list) or not all(isinstance(w, dict) for w in waves):
+                    raise ValueError(f"--resume found invalid wave history in {checkpoint}.")
         else:
             task_id = new_task_id("camp" if req.kind == "campaign" else "run")
             sess_dir = Path(explicit_dir).resolve() if explicit_dir is not None else (self.store.tasks_root / task_id)

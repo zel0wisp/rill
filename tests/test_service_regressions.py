@@ -227,8 +227,8 @@ def test_multiple_event_bus_instances_unique_seq_live_pubsub_and_replay(tmp_path
     assert len(persisted) == 20
     seqs = [e.seq for e in persisted]
     assert seqs == list(range(1, 21)), f"duplicate or missing seqs: {seqs}"
-    assert sorted(live_a) == list(range(1, 21))
-    assert sorted(live_b) == list(range(1, 21))
+    assert live_a == seqs
+    assert live_b == seqs
 
     # Simulate disconnect after seq=7 and reconnect replay
     replayed = read_events_jsonl(ev_path, after_seq=7)
@@ -268,6 +268,102 @@ def test_cross_process_event_bus_monotonic_seq_and_external_sync(tmp_path: Path)
     assert [seq for seq, _ in seen_live] == [1, 2, 3, 4, 5, 6]
     replayed = read_events_jsonl(ev_path, after_seq=2)
     assert [e.seq for e in replayed] == [3, 4, 5, 6]
+
+
+def test_nested_emit_preserves_order_for_every_subscriber(tmp_path: Path) -> None:
+    bus = EventBus(tmp_path / "events.jsonl", task_id="report")
+    seen = []
+
+    def on_settlement(event):
+        if event.type == "settlement.started":
+            bus.emit("task.status_changed", payload={"to": "settling"})
+
+    bus.subscribe(on_settlement)
+    bus.subscribe(lambda event: seen.append(event.seq))
+    bus.emit("settlement.started")
+    assert seen == [e.seq for e in bus.read_since()] == [1, 2]
+
+
+def test_last_seq_does_not_swallow_external_notifications(tmp_path: Path) -> None:
+    path = tmp_path / "events.jsonl"
+    bus = EventBus(path, task_id="report")
+    seen = []
+    bus.subscribe(lambda event: seen.append(event.seq))
+    # Append a complete record as an independent writer would.
+    event = {"seq": 1, "ts": 1, "type": "goal.revised", "task_id": "report"}
+    path.write_text(json.dumps(event) + "\n", encoding="utf-8")
+    assert bus.last_seq == 1
+    bus.sync_external()
+    bus.emit("task.completed")
+    assert seen == [1, 2]
+
+
+@pytest.mark.parametrize("complete", [False, True])
+def test_append_recovers_unterminated_tail(tmp_path: Path, complete: bool) -> None:
+    path = tmp_path / "events.jsonl"
+    event = {"seq": 1, "ts": 1, "type": "task.created", "task_id": "report"}
+    line = json.dumps(event)
+    path.write_bytes((line if complete else line[:12]).encode())
+    bus = EventBus(path, task_id="report")
+    appended = bus.emit("task.completed")
+    replay = bus.read_since()
+    assert appended.seq == (2 if complete else 1)
+    assert [e.seq for e in replay] == list(range(1, appended.seq + 1))
+    assert replay[-1] == appended
+
+
+def test_failed_emit_does_not_consume_a_sequence_number(tmp_path: Path) -> None:
+    bus = EventBus(tmp_path / "events.jsonl", task_id="report")
+    bus.emit("task.created")
+    with pytest.raises(TypeError):
+        bus.emit("turn.started", payload={"invalid": object()})
+    assert bus.emit("task.completed").seq == 2
+
+
+def test_resume_missing_directory_never_starts_a_new_task(tmp_path: Path) -> None:
+    out = tmp_path / "missing"
+    svc = RillService(home=tmp_path / "home", campaign_executor=lambda cfg: {"status": "done"})
+    req = TaskRequest(task="Report", workdir=tmp_path, profile="neutral",
+                      kind="campaign", out_dir=out, resume=True)
+    with pytest.raises(ValueError, match="--resume"):
+        svc.run_task(req)
+    assert not out.exists()
+    assert not svc.store.list_tasks()
+
+
+@pytest.mark.parametrize("contents", ['{"waves":', '{}', '{"waves": "bad"}'])
+def test_resume_invalid_checkpoint_leaves_no_task(tmp_path: Path, contents: str) -> None:
+    out = tmp_path / "old"
+    meta = out / "campaign_meta"
+    meta.mkdir(parents=True)
+    checkpoint = meta / "campaign_state.json"
+    checkpoint.write_text(contents, encoding="utf-8")
+    svc = RillService(home=tmp_path / "home", campaign_executor=lambda cfg: pytest.fail("unexpected run"))
+    req = TaskRequest(task="Report", workdir=tmp_path, profile="neutral",
+                      kind="campaign", out_dir=out, resume=True)
+    with pytest.raises(ValueError, match="--resume"):
+        svc.run_task(req)
+    assert list(meta.iterdir()) == [checkpoint]
+    assert not svc.store.list_tasks()
+
+
+def test_resume_legacy_campaign_without_lifecycle_record(tmp_path: Path) -> None:
+    out = tmp_path / "old"
+    meta = out / "campaign_meta"
+    meta.mkdir(parents=True)
+    checkpoint = meta / "campaign_state.json"
+    checkpoint.write_text('{"waves": [{"wave": 1}], "next_wave": 2}', encoding="utf-8")
+    resumed = []
+
+    def fake_campaign(cfg):
+        resumed.append((cfg.resume, Path(cfg.campaign_dir)))
+        return {"status": "completed_by_model"}
+
+    svc = RillService(home=tmp_path / "home", campaign_executor=fake_campaign)
+    svc.run_task(TaskRequest(task="Report", workdir=tmp_path, profile="neutral",
+                             kind="campaign", out_dir=out, resume=True))
+    assert resumed == [(True, out.resolve())]
+    assert len(svc.store.list_tasks()) == 1
 
 
 # ---------------------------------------------------------------------------
