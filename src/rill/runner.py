@@ -163,6 +163,7 @@ class RunSpec:
     event_bus: Any = None
     cancel_event: Any = None
     on_runtime_ready: Any = None
+    config_home: Path | None = None
 
 
 def load_dotenv(start_dir: Path | None = None) -> None:
@@ -214,7 +215,7 @@ def _resolve_provider_bundle(spec: RunSpec) -> ResolvedProvider:
 
 def _select_provider(spec: RunSpec) -> ResolvedProvider:
     """An explicit provider owns the endpoint, even when other providers offer the same ID."""
-    registry = ModelRegistry(workspace=spec.workdir)
+    registry = ModelRegistry(home=spec.config_home, workspace=spec.workdir)
     if spec.provider_preset:
         prof = registry.get(spec.provider_preset, alias_only=True)
     elif spec.api_base:
@@ -557,6 +558,7 @@ def _run_local(spec: RunSpec) -> dict[str, Any]:
                 session_dir=child_dir,
                 mode=spec.mode,
                 provider_preset=rp.alias,
+                config_home=spec.config_home,
                 model=model,
                 api_base=api_base,
                 api_key_env=api_key_env,

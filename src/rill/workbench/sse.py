@@ -60,8 +60,8 @@ async def stream_task_events(
 
     try:
         # 2. Sync any external appends and replay persisted events > cursor
-        bus.sync_external()
-        historical = service.store.get_events(task_id, after_seq=cursor)
+        await asyncio.to_thread(bus.sync_external)
+        historical = await asyncio.to_thread(bus.read_since, after_seq=cursor)
         for ev in historical:
             if ev.seq <= cursor:
                 continue
@@ -73,27 +73,45 @@ async def stream_task_events(
         if not follow:
             return
 
-        def _is_terminal_ready() -> bool:
-            if not close_on_terminal:
-                return False
-            if service.is_active(task_id):
-                return False
-            rec = service.store.get_record(task_id)
-            return rec is not None and rec.status in TERMINAL_STATUSES
+        # An external CLI persists the lifecycle state before appending the final
+        # events. Its handle is invisible to this service's in-process registry.
+        pending: tuple[str, int] | None = None
+        pending_since = 0.0
 
-        if _is_terminal_ready():
-            bus.sync_external()
-            for ev in service.store.get_events(task_id, after_seq=cursor):
-                if ev.seq <= cursor:
-                    continue
-                cursor = ev.seq
-                if event_types is None or ev.type in event_types:
-                    yield ev.to_sse()
-            return
+        async def _is_terminal_ready() -> bool:
+            nonlocal pending, pending_since
+            if not close_on_terminal or service.is_active(task_id):
+                return False
+            rec = await asyncio.to_thread(service.store.get_record, task_id)
+            if rec is None or rec.status not in TERMINAL_STATUSES:
+                pending = None
+                return False
+            marker = (rec.status, await asyncio.to_thread(lambda: bus.last_seq))
+            if marker == pending:
+                # Don't hang forever on legacy or interrupted logs with no final event.
+                return time.monotonic() - pending_since >= 5.0
+            pending, pending_since = marker, time.monotonic()
+            final_type = f"task.{rec.status}"
+            # Look behind the reconnect cursor, independent of the client's type
+            # filter. Discard terminal markers from previous attempts on resume.
+            events = await asyncio.to_thread(
+                bus.read_since, event_types={"task.status_changed", final_type}
+            )
+            changed = finished = False
+            for event in events:
+                if event.type == "task.status_changed":
+                    changed = event.payload.get("to") == rec.status
+                    if not changed:
+                        finished = False
+                elif event.type == final_type:
+                    finished = True
+            # Blocked tasks only emit a status change. Exceptions may publish
+            # task.failed before the status change, so both orders are valid.
+            return changed and (rec.status == "blocked" or finished)
 
         # 3. Live stream loop with cross-process sync and keepalive heartbeats
         wait_step = max(0.02, min(float(poll_s), float(heartbeat_s)))
-        while True:
+        while not await _is_terminal_ready():
             try:
                 ev = await asyncio.wait_for(queue.get(), timeout=wait_step)
                 if ev.seq > cursor:
@@ -103,7 +121,7 @@ async def stream_task_events(
                         last_emit_ts = time.monotonic()
             except asyncio.TimeoutError:
                 # Pull events emitted by other OS processes (e.g. CLI `rill tasks stop`)
-                bus.sync_external()
+                await asyncio.to_thread(bus.sync_external)
                 while not queue.empty():
                     ev = queue.get_nowait()
                     if ev.seq <= cursor:
@@ -113,26 +131,15 @@ async def stream_task_events(
                         yield ev.to_sse()
                         last_emit_ts = time.monotonic()
 
-                now_m = time.monotonic()
-                if now_m - last_emit_ts >= float(heartbeat_s):
-                    yield ": ping\n\n"
-                    last_emit_ts = now_m
+            if time.monotonic() - last_emit_ts >= heartbeat_s:
+                yield ": ping\n\n"
+                last_emit_ts = time.monotonic()
 
-            if _is_terminal_ready():
-                bus.sync_external()
-                while not queue.empty():
-                    ev = queue.get_nowait()
-                    if ev.seq <= cursor:
-                        continue
-                    cursor = ev.seq
-                    if event_types is None or ev.type in event_types:
-                        yield ev.to_sse()
-                for ev in service.store.get_events(task_id, after_seq=cursor):
-                    if ev.seq <= cursor:
-                        continue
-                    cursor = ev.seq
-                    if event_types is None or ev.type in event_types:
-                        yield ev.to_sse()
-                return
+        # Final disk replay also covers callbacks still scheduled on the loop.
+        for ev in await asyncio.to_thread(bus.read_since, after_seq=cursor):
+            if ev.seq > cursor:
+                cursor = ev.seq
+                if event_types is None or ev.type in event_types:
+                    yield ev.to_sse()
     finally:
         bus.unsubscribe(sub_id)

@@ -6,8 +6,11 @@ file previews, and optional static SPA asset serving for PR #4.
 """
 from __future__ import annotations
 
+import codecs
 import hmac
 import json
+import math
+import os
 from pathlib import Path
 from typing import Any
 
@@ -76,13 +79,31 @@ def _coerce_config_value(key: str, raw: Any) -> Any:
         if isinstance(raw, bool):
             return raw
         if isinstance(raw, str):
-            return raw.strip().lower() in ("1", "true", "yes", "on")
+            token = raw.strip().lower()
+            if token in ("1", "true", "yes", "on"):
+                return True
+            if token in ("0", "false", "no", "off"):
+                return False
         raise ValueError(f"Expected boolean for {key!r}")
     if isinstance(default, int):
+        if isinstance(raw, bool) or not isinstance(raw, (int, str)):
+            raise ValueError(f"Expected integer for {key!r}")
         return int(raw)
     if isinstance(default, float):
-        return float(raw)
-    return str(raw)
+        if isinstance(raw, bool) or not math.isfinite(value := float(raw)):
+            raise ValueError(f"Expected finite number for {key!r}")
+        return value
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError(f"Expected non-empty string for {key!r}")
+    choices = {
+        "profile": ("neutral", "objective", "security"),
+        "mode": ("ctf", "audit"),
+        "sandbox": ("local", "docker"),
+        "effort": ("low", "medium", "high"),
+    }
+    if key in choices and raw.strip() not in choices[key]:
+        raise ValueError(f"Expected one of {choices[key]} for {key!r}")
+    return raw.strip()
 
 
 def create_workbench_app(
@@ -176,14 +197,14 @@ def create_workbench_app(
             )
         try:
             val = _coerce_config_value(key, payload.value)
-        except (TypeError, ValueError) as exc:
-            raise HTTPException(status_code=400, detail=str(exc))
-        if key == "default_model":
-            ws = Path(workspace) if workspace else Path.cwd()
-            reg = ModelRegistry(home=rill_home, workspace=ws)
-            if reg.get(str(val)) is None:
-                raise HTTPException(status_code=400, detail=f"Unknown model alias {val!r}.")
-        updated = save_user_config_value(key, val, home=rill_home)
+            if key == "default_model":
+                ws = Path(workspace) if workspace else Path.cwd()
+                reg = ModelRegistry(home=rill_home, workspace=ws)
+                if reg.get(val) is None:
+                    raise ValueError(f"Unknown model alias {val!r}.")
+            updated = save_user_config_value(key, val, home=rill_home)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         return {"ok": True, "key": key, "value": val, "user_config": updated}
 
     @app.post("/api/v1/trust", dependencies=auth_dep)
@@ -515,14 +536,18 @@ def create_workbench_app(
             raise HTTPException(status_code=404, detail=f"Unknown task_id: {task_id!r}")
         base = Path(entry["workdir"]) if root == "workdir" else Path(entry["session_dir"])
         target = _resolve_confined_file(base, path)
-        raw = target.read_bytes()
-        truncated = len(raw) > max_bytes
-        content = raw[:max_bytes].decode("utf-8", errors="replace")
+        with target.open("rb") as fh:
+            size = os.fstat(fh.fileno()).st_size
+            raw = fh.read(max_bytes)
+        truncated = size > len(raw)
+        # A preview may end part-way through a multibyte character.
+        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        content = decoder.decode(raw, final=not truncated)
         return {
             "task_id": task_id,
             "root": root,
             "path": path,
-            "size_bytes": len(raw),
+            "size_bytes": size,
             "truncated": truncated,
             "content": content,
         }

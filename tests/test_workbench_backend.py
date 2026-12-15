@@ -5,6 +5,7 @@ automatically whenever `fastapi` and `uvicorn` are available (verified in CI `[d
 """
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import json
 import socket
@@ -20,7 +21,7 @@ from rill.cli import main as cli_main
 from rill.config.models import ModelRegistry
 from rill.core.goal import GoalCriterion, GoalStore
 from rill.core.graph_memory import ExplorationGraphStore
-from rill.service import RillService
+from rill.service import RillService, TaskRequest
 from rill.workbench import is_loopback_host
 
 
@@ -461,6 +462,104 @@ def test_workbench_sse_live_stream_stop_and_last_event_id_replay(tmp_path: Path,
         )
         conflict = requests.post(f"{base}/api/v1/tasks/{done_res['task_id']}/stop", timeout=5)
         assert conflict.status_code == 409
+
+
+def test_config_rejects_invalid_values_without_writing(tmp_path: Path) -> None:
+    pytest.importorskip("fastapi")
+    from rill.workbench import create_workbench_app
+
+    home = tmp_path / "home"
+    with _live_workbench_server(create_workbench_app(home=home)) as base:
+        config = f"{base}/api/v1/config"
+        ok = requests.put(f"{config}/goal_tool", json={"value": "on"}, timeout=5)
+        assert ok.status_code == 200 and ok.json()["value"] is True
+        before = (home / "config.json").read_bytes()
+        bad = [
+            ("max_total_cost_usd", -1), ("max_total_cost_usd", "NaN"),
+            ("max_turns", 1.9), ("max_turns", True), ("goal_tool", "maybe"),
+            ("effort", "unknown"), ("profile", None),
+        ]
+        codes = [requests.put(f"{config}/{key}", json={"value": value}, timeout=5).status_code
+                 for key, value in bad]
+        assert codes == [400] * len(bad)
+        assert (home / "config.json").read_bytes() == before
+
+
+def test_file_preview_handles_partial_utf8_and_reports_full_size(tmp_path: Path) -> None:
+    pytest.importorskip("fastapi")
+    from rill.workbench import create_workbench_app
+
+    svc = RillService(home=tmp_path / "home", run_executor=lambda spec: {"status": "done"})
+    tid = svc.run_task(TaskRequest(task="Report", workdir=tmp_path, profile="neutral"))["task_id"]
+    data = "中文报告".encode("utf-8")
+    (tmp_path / "report.txt").write_bytes(data)
+    with _live_workbench_server(create_workbench_app(service=svc)) as base:
+        url = f"{base}/api/v1/tasks/{tid}/file"
+        preview = requests.get(url, params={"path": "report.txt", "max_bytes": 7}, timeout=5).json()
+        assert preview["size_bytes"] == len(data) and preview["truncated"]
+        assert preview["content"] == "中文"
+        full = requests.get(url, params={"path": "report.txt", "max_bytes": len(data)}, timeout=5).json()
+        assert not full["truncated"] and full["content"] == "中文报告"
+
+
+@pytest.mark.parametrize("kind", ["run", "campaign"])
+def test_task_uses_service_model_directory(tmp_path: Path, monkeypatch, kind: str) -> None:
+    monkeypatch.setenv("RILL_HOME", str(tmp_path / "other"))
+    home = tmp_path / "home"
+    _register_offline_free(home, tmp_path)
+    seen = []
+
+    def fake_run(spec):
+        seen.append(spec.config_home)
+        return {"status": "done"}
+
+    svc = RillService(home=home, run_executor=fake_run, campaign_executor=fake_run)
+    task = svc.start_task(TaskRequest(task="Report", workdir=tmp_path, profile="neutral", kind=kind,
+                                      provider="offline-free", max_total_cost=0.0))
+    svc.wait_task(task["task_id"], timeout_s=5)
+    assert seen == [home]
+
+
+def test_stream_waits_for_final_event_from_another_service(tmp_path: Path, monkeypatch) -> None:
+    from rill.core.events import EventBus
+    from rill.workbench.sse import stream_task_events
+
+    home = tmp_path / "home"
+    monkeypatch.setenv("RILL_HOME", str(home))
+    _register_offline_free(home, tmp_path)
+    producer = RillService(home=home, run_executor=lambda spec: {"status": "done"})
+    consumer = RillService(home=home)
+    paused, release = threading.Event(), threading.Event()
+    emit = EventBus.emit
+
+    def delayed_emit(self, event_type, **kwargs):
+        if event_type == "task.completed":
+            paused.set()
+            release.wait(5)
+        return emit(self, event_type, **kwargs)
+
+    monkeypatch.setattr(EventBus, "emit", delayed_emit)
+    task = producer.start_task(TaskRequest(task="Report", workdir=tmp_path, profile="neutral",
+                                           provider="offline-free", max_total_cost=0.0))
+    tid = task["task_id"]
+
+    async def check_stream():
+        # Reconnect after the status change, but before the final event is appended.
+        cursor = consumer.store.get_events(tid)[-1].seq
+        stream = stream_task_events(consumer, tid, after_seq=cursor, event_types={"task.completed"},
+                                    close_on_terminal=True, poll_s=0.02, heartbeat_s=0.04)
+        assert (await anext(stream)).startswith(": ping")
+        release.set()
+        frames = [frame async for frame in stream if not frame.startswith(":")]
+        assert len(frames) == 1 and frames[0].startswith(f"id: {cursor + 1}\nevent: task.completed\n")
+
+    try:
+        assert paused.wait(3)
+        assert consumer.store.get_record(tid).status == "completed"
+        asyncio.run(asyncio.wait_for(check_stream(), timeout=3))
+    finally:
+        release.set()
+        producer.wait_task(tid, timeout_s=5)
 
 
 def test_workbench_static_spa_mounting_and_api_priority(tmp_path: Path, monkeypatch) -> None:
