@@ -49,9 +49,10 @@ class AutomationQueue:
 
         return worker_is_online(self.service.store.home)
 
-    def _dispatch(self, task_id: str) -> dict:
-        """Hand a pending job to the resident worker when one is online, else launch it now."""
-        if self.worker_online():
+    def _dispatch(self, task_id: str, *, defer: bool = False) -> dict:
+        """Hand a pending job to a resident worker when one is online (or ``defer`` is set),
+        else launch it now."""
+        if defer or self.worker_online():
             return {"task_id": task_id, "status": "pending", "queued": True, "worker": True}
         return self._launch(task_id)
 
@@ -83,10 +84,70 @@ class AutomationQueue:
                     status = self._state(task_id).load().status
                     if status in ("pending", "running", "settling"):
                         self._transition(task_id, status, "paused", "后台进程意外退出，请检查工作区后再恢复。")
+        # Publish a live claim while the child starts so resident workers never double-claim
+        # the same job in the window before the child transitions the task to `running`.
+        import time as _time
+
+        from rill.service.daemon import _claim_lock_path, _claim_path
+
+        claim = {
+            "task_id": task_id,
+            "worker_id": f"direct-{os.getpid()}",
+            "worker_pid": child.pid,
+            "child_pid": child.pid,
+            "claimed_at": round(_time.time(), 3),
+            "heartbeat_at": round(_time.time(), 3),
+            "stale_after_s": 120.0,
+            "attempts": 1,
+            "workspace": str(self._state(task_id).load().workdir),
+            "state": "running",
+        }
+        try:
+            with _cross_process_file_lock(_claim_lock_path(self.home, task_id), timeout_s=2.0):
+                self._write_json(_claim_path(self.home, task_id), claim)
+        except Exception:
+            pass
+
+        def reap() -> None:
+            code = child.wait()
+            try:
+                with _cross_process_file_lock(_claim_lock_path(self.home, task_id), timeout_s=2.0):
+                    existing = self._read_json(_claim_path(self.home, task_id)) or {}
+                    if existing.get("child_pid") == child.pid:
+                        existing.update({"state": "exited", "exit_code": code, "child_pid": None,
+                                         "exited_at": round(_time.time(), 3)})
+                        self._write_json(_claim_path(self.home, task_id), existing)
+            except Exception:
+                pass
+            if code == 0:
+                return
+            # A crash or import error must not leave a live-looking task until restart.
+            with contextlib.suppress(OSError, ValueError):
+                with _cross_process_file_lock(self._path(task_id).with_suffix(".lock"), timeout_s=0):
+                    status = self._state(task_id).load().status
+                    if status in ("pending", "running", "settling"):
+                        self._transition(task_id, status, "paused", "后台进程意外退出，请检查工作区后再恢复。")
         threading.Thread(target=reap, daemon=True).start()
         return {"task_id": task_id, "status": "pending", "session_dir": self._state(task_id).load().session_dir}
 
-    def enqueue(self, req: TaskRequest) -> dict:
+    @property
+    def home(self) -> Path:
+        return self.service.store.home
+
+    @staticmethod
+    def _read_json(path: Path):
+        import json as _json
+
+        try:
+            return _json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, _json.JSONDecodeError):
+            return None
+
+    @staticmethod
+    def _write_json(path: Path, data) -> None:
+        _atomic_write_json(path, data)
+
+    def enqueue(self, req: TaskRequest, *, defer: bool = False) -> dict:
         if req.kind != "campaign" or req.interaction_mode != "autonomous" or req.resume:
             raise ValueError("请通过原任务的恢复入口继续执行。")
         plan = self.service._prepare_task_plan(req, prevalidate_provider=True)
@@ -105,7 +166,7 @@ class AutomationQueue:
         except OSError:
             self._transition(plan.task_id, "pending", "failed", "Could not persist job")
             raise
-        return self._dispatch(plan.task_id)
+        return self._dispatch(plan.task_id, defer=defer)
 
     def _plan(self, task_id: str):
         data = json.loads(self._path(task_id).read_text(encoding="utf-8"))

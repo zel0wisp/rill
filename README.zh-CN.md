@@ -242,6 +242,39 @@ rill budget entries --limit 20  # 按任务/类别/模型查看最近记账
 
 费用按配置的 IANA 时区的自然日/自然月统计（本地午夜与每月 1 日重置）。每次发起付费模型请求前，运行时会在跨进程文件锁下原子地预留预计费用（单任务上限 + 全局日/月上限），请求失败时释放；预算耗尽后拒绝新的付费请求。零预算仅允许免费模型。配置了全局上限时，价格未知的模型默认被拒绝（`budget.unknown_pricing_policy=block`），设为 `allow` 则放行并如实记录服务端回报或未知费用。Docker 沙箱费用在每波结束后回到宿主机结算并标记为延迟记账。重启 Worker 或任务不会重置已消费预算。
 
+### 定时任务（`rill schedules`）
+
+定时任务由常驻 Worker 评估触发（先执行 `rill worker start`），每次触发都会创建一个全新的独立自动化任务实例：
+
+```bash
+rill schedules create --task "生成每日报告" --workdir ./repo \
+  --daily --time 09:00 --timezone Asia/Shanghai \
+  --provider qwen --per-run-cost 0.80 --total-budget 20 \
+  --acceptance json_valid --deliverable report.json
+
+# 其他触发方式：--at 2026-12-20T09:00:00+08:00 | --every 30m | --weekly --weekdays mon,wed,fri --time 08:30 | --cron "*/15 9-18 * * 1-5"
+rill schedules list
+rill schedules show <id>            # 下次执行、单次与累计预算、近期执行历史
+rill schedules update <id> --title "..." --per-run-cost 1.00
+rill schedules enable|disable <id>
+rill schedules run <id>             # 立即执行（受预算约束，--force 可强制）
+rill schedules remove <id>
+```
+
+语义：同一定时任务禁止重叠（上一次实例未完成时，到达的槽位记为 `skipped_overlap`）；关机期间错过的执行默认跳过并记为 `missed`（`--misfire-policy skip`），`run_once` 只补跑最近一次；槽位在 OS 文件锁下原子领取，两个 Worker 不会为同一槽位创建重复实例；每个实例通过 `summary.schedule_id / schedule_run_id / scheduled_for` 关联回定时任务；修改计划只影响之后的触发，已创建的实例保持其固定请求不变。`per_run_cost_usd` 是传给每个实例的运行预算，`total_budget_usd` 是独立的累计上限。夏令时跳过的本地时间顺延到下一个有效时间，重复的本地时间取第一次出现；日/月预算边界遵循配置的 IANA 时区。
+
+### 可选开机自启（`rill worker autostart`）
+
+默认关闭；用户级注册，无需管理员权限：
+
+```bash
+rill worker autostart status [--json]
+rill worker autostart enable [--dry-run]     # Windows 任务计划程序（ONLOGON，LIMITED）| macOS LaunchAgent | Linux systemd 用户单元
+rill worker autostart disable
+```
+
+启动脚本只包含解释器路径、`RILL_HOME`、`PYTHONPATH` 与模块名，不写入任何 API Key。`--dry-run` 仅打印将要写入的文件与执行的命令，不改动系统。**状态说明：** 三个平台的命令生成逻辑均有单元测试；真实注册目前只在 Windows 上做过受控验证，macOS 与 Linux 的真实注册仅由 CI 单元测试覆盖，实际依赖前请先在对应系统验证。
+
 HTTP 客户端可使用 `interaction_mode=chat` 搭配 `kind=run`，或使用 `interaction_mode=autonomous` 搭配 `kind=campaign`。省略交互模式时保留原执行方式。任务控制接口为 `/api/v1/tasks/{task_id}/` 下的 `pause`、`resume`、`accept` 和 `stop`，均使用 POST。
 
 - **目标修订内联审批**：当 Agent 提议修改目标时，主会话会弹出审批横幅，支持附带备注一键批准或拒绝。

@@ -242,6 +242,39 @@ rill budget entries --limit 20  # recent entries per task/category/model
 
 Spend is grouped by calendar day and month in the configured IANA timezone (resets at local midnight and on the 1st). Before each paid model request the runtime atomically reserves the estimated cost across processes (per-task cap + global limits) and releases it on failure; exhausted budgets block new paid requests. Free models stay allowed at a zero limit. When a limit is active, models with unknown pricing are refused by default (`budget.unknown_pricing_policy=block`) or, with `allow`, run and record their reported/unknown cost honestly. Docker sandbox costs are settled on the host after each wave and marked as delayed entries. Restarting the worker or a task never resets consumed budget.
 
+### Scheduled tasks (`rill schedules`)
+
+Schedules are evaluated by the resident worker (start it with `rill worker start`) and create a fresh independent autonomous task instance for every firing:
+
+```bash
+rill schedules create --task "Write the daily report" --workdir ./repo \
+  --daily --time 09:00 --timezone Asia/Shanghai \
+  --provider qwen --per-run-cost 0.80 --total-budget 20 \
+  --acceptance json_valid --deliverable report.json
+
+# other triggers: --at 2026-12-20T09:00:00+08:00 | --every 30m | --weekly --weekdays mon,wed,fri --time 08:30 | --cron "*/15 9-18 * * 1-5"
+rill schedules list
+rill schedules show <id>            # next run, per-run vs cumulative budget, recent runs
+rill schedules update <id> --title "..." --per-run-cost 1.00
+rill schedules enable|disable <id>
+rill schedules run <id>             # run now (respects budget; --force overrides)
+rill schedules remove <id>
+```
+
+Semantics: one schedule never overlaps itself (a due slot while an instance is unfinished is recorded as `skipped_overlap`); occurrences missed while the machine was off are skipped and recorded as `missed` (`--misfire-policy skip`, default), or only the latest missed slot runs with `run_once`; slots are claimed atomically under an OS lock, so two workers can never create duplicate instances; each instance links back via `summary.schedule_id / schedule_run_id / scheduled_for`; edits only affect future firings — existing instances keep their pinned request. `per_run_cost_usd` is the budget passed to each instance; `total_budget_usd` is a separate cumulative ceiling. DST gaps shift forward to the next valid local time, ambiguous local times use the first occurrence; day/month budget boundaries follow the configured IANA timezone.
+
+### Optional autostart (`rill worker autostart`)
+
+Off by default. User-level registration, no administrator rights required:
+
+```bash
+rill worker autostart status [--json]
+rill worker autostart enable [--dry-run]     # Windows Task Scheduler (ONLOGON, LIMITED) | macOS LaunchAgent | Linux systemd user unit
+rill worker autostart disable
+```
+
+Launchers contain only the interpreter path, `RILL_HOME`, `PYTHONPATH` and the daemon module name — never API keys. `--dry-run` prints the exact files and commands without touching the system. **Status:** the command builders are unit-tested for all three platforms; real registration has only been exercised on Windows in a controlled check, while macOS and Linux registration is covered by CI unit tests only and should be verified on those systems before relying on it.
+
 HTTP clients can opt into `interaction_mode=chat` with `kind=run` or `interaction_mode=autonomous` with `kind=campaign`. Omit the mode to retain legacy execution behavior. Automation controls are POST actions under `/api/v1/tasks/{task_id}/` named `pause`, `resume`, `accept` and `stop`.
 
 - **Inline Goal Governance**: When the agent proposes a goal revision, approve or reject it directly in the chat banner with an optional note.

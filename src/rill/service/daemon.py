@@ -537,9 +537,19 @@ class WorkerDaemon:
         if self.stopping:
             self._write_status(state="stopping")
             return
-        if self.scheduler is not None:
-            with contextlib.suppress(Exception):
+        if self.scheduler is None:
+            try:
+                from rill.service.scheduler import Scheduler
+
+                self.scheduler = Scheduler(self.home, service=self.service, queue=self.queue, defer_launch=True)
+            except Exception as exc:  # pragma: no cover - defensive
+                self._log(f"scheduler unavailable: {exc}")
+                self.scheduler = False
+        if self.scheduler:
+            try:
                 self.scheduler.tick(now)
+            except Exception as exc:  # noqa: BLE001 - one bad tick must not stop the worker
+                self._log(f"scheduler tick error: {type(exc).__name__}: {exc}")
         self._run_due_retries(now)
         self._claim_and_launch(now)
         if now - self._last_heartbeat >= float(self.config["worker"]["heartbeat_interval_s"]) or self._tick_count <= 2:
