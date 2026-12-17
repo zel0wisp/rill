@@ -691,12 +691,14 @@ def create_workbench_app(
         plug_reg = PluginRegistry(home=rill_home, workspace=ws)
         skill_reg = SkillRegistry(home=rill_home, workspace=ws)
         trust = TrustStore(rill_home / "trust.json")
-        effective_plugins = plug_reg.list_plugins(include_untrusted=True)
+        plugin_entries = plug_reg.list_plugin_entries()
+        effective_plugins = [p for p in plugin_entries if p.effective]
+        skill_entries = skill_reg.list_skill_entries(plugins=effective_plugins)
         mcp_declared = sum(len(p.mcp_server_names) for p in effective_plugins)
         mcp_enabled = sum(len(p.mcp_server_names) for p in effective_plugins if p.active)
         return {
             "workspace": str(ws),
-            "trusted_scopes": trust.scopes_for(ws),
+            "trusted_scopes": [s for s in ("skills", "plugins") if trust.is_trusted(ws, s)],
             "trusted_skills": trust.is_trusted(ws, "skills"),
             "trusted_plugins": trust.is_trusted(ws, "plugins"),
             "trusted_mcp": trust.is_trusted(ws, "mcp"),
@@ -706,15 +708,11 @@ def create_workbench_app(
                 "callable_count": 0,
                 "runtime_available": False,
             },
-            "skills": [s.to_public_dict() for s in skill_reg.list_skills(include_untrusted=True)],
-            "skill_entries": [
-                s.to_public_dict() for s in skill_reg.list_skill_entries(include_untrusted=True)
-            ],
-            "plugins": [p.to_public_dict() for p in plug_reg.list_plugins(include_untrusted=True)],
-            "plugin_entries": [
-                p.to_public_dict() for p in plug_reg.list_plugin_entries(include_untrusted=True)
-            ],
-            "rule_report": plug_reg.rules_report(),
+            "skills": [s.to_public_dict() for s in skill_entries if s.effective],
+            "skill_entries": [s.to_public_dict() for s in skill_entries],
+            "plugins": [p.to_public_dict() for p in effective_plugins],
+            "plugin_entries": [p.to_public_dict() for p in plugin_entries],
+            "rule_report": plug_reg.rules_report(effective_plugins),
         }
 
     @app.post("/api/v1/extensions/trust", dependencies=auth_dep)
@@ -729,7 +727,7 @@ def create_workbench_app(
                 detail=f"Extension trust only accepts skills/plugins scopes, got: {bad}",
             )
         rec = TrustStore(rill_home / "trust.json").grant(
-            Path(payload.workspace), scopes=scopes, note=payload.note
+            _ext_ws_path(payload.workspace), scopes=scopes, note=payload.note
         )
         return {"ok": True, "trusted": rec}
 
@@ -740,7 +738,7 @@ def create_workbench_app(
     ) -> dict[str, Any]:
         if scope not in ("skills", "plugins"):
             raise HTTPException(status_code=400, detail="Extension trust only accepts skills/plugins scopes.")
-        ws = Path(workspace).expanduser().resolve()
+        ws = _ext_ws_path(workspace)
         trust = TrustStore(rill_home / "trust.json")
         revoked = trust.revoke(ws, scopes=[scope])
         return {"ok": True, "revoked": revoked, "workspace": str(ws), "scopes": trust.scopes_for(ws)}

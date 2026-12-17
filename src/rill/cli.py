@@ -666,9 +666,11 @@ def main(argv: list[str] | None = None) -> int:
     pc_set.add_argument("key")
     pc_set.add_argument("value")
     pc_tr = cfg_sub.add_parser("trust", help="Grant explicit trust for a workspace's .rill/ extensions & config")
+    pc_tr.add_argument("--workspace", default=argparse.SUPPRESS)
     pc_tr.add_argument("--scope", action="append", choices=list(TRUST_SCOPES), default=None)
     pc_tr.add_argument("--note", default="")
     pc_untr = cfg_sub.add_parser("untrust", help="Revoke all trust or selected scopes for a workspace")
+    pc_untr.add_argument("--workspace", default=argparse.SUPPRESS)
     pc_untr.add_argument("--scope", action="append", choices=list(TRUST_SCOPES), default=None)
     p_cfg.set_defaults(func=_cmd_config)
 

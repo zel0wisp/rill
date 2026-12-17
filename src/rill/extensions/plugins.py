@@ -192,7 +192,7 @@ def _load_extensions_state(home: Path) -> dict[str, Any]:
             if isinstance(entries, list):
                 out[str(scope)] = {str(x): True for x in entries if isinstance(x, str)}
             elif isinstance(entries, dict):
-                bucket = {str(k): bool(v) for k, v in entries.items() if isinstance(v, bool) and v}
+                bucket = {str(k): bool(v) for k, v in entries.items() if isinstance(v, bool)}
                 if bucket:
                     out[str(scope)] = bucket
         return out
@@ -222,13 +222,14 @@ def _is_disabled_in_state(
     source: str,
     plugin: str | None = None,
 ) -> bool:
-    legacy_key = f"disabled_{kind}s"
-    if name in (state.get(legacy_key) or []):
-        return True
     entry_key = _entry_key(name, source, plugin)
     scoped = state.get(f"disabled_scoped_{kind}s") or {}
     keys = ([_workspace_key(workspace)] if workspace is not None else []) + ["*"]
-    return any(bool((scoped.get(key) or {}).get(entry_key)) for key in keys)
+    for key in keys:
+        bucket = scoped.get(key) or {}
+        if entry_key in bucket:
+            return bucket[entry_key]
+    return name in state.get(f"disabled_{kind}s", [])
 
 
 def _set_disabled_in_state(
@@ -243,8 +244,12 @@ def _set_disabled_in_state(
     scoped = state.setdefault(f"disabled_scoped_{kind}s", {})
     bucket = scoped.setdefault(workspace_key, {})
     entry_key = _entry_key(name, source, plugin)
-    if disabled:
-        bucket[entry_key] = True
+    # Preserve an explicit enable only to override an inherited disable.
+    inherited = name in state.get(f"disabled_{kind}s", [])
+    if workspace_key != "*":
+        inherited = scoped.get("*", {}).get(entry_key, inherited)
+    if disabled or inherited:
+        bucket[entry_key] = disabled
     else:
         bucket.pop(entry_key, None)
         if not bucket:
@@ -336,19 +341,23 @@ class PluginInfo:
 
     def to_public_dict(self) -> dict[str, Any]:
         d = asdict(self)
+        # Commands, headers and environment values belong only to the local manifest.
+        d.pop("mcp_servers")
         d["mcp_server_names"] = self.mcp_server_names
         d["mcp_server_states"] = self.mcp_server_states
         return d
 
 
-def parse_plugin_manifest(plugin_dir: Path, *, source: str, trusted: bool, enabled: bool) -> PluginInfo:
+def parse_plugin_manifest(
+    plugin_dir: Path, *, source: str, trusted: bool, enabled: bool, fallback_name: str | None = None,
+) -> PluginInfo:
     """Parse and validate a declarative `plugin.json` inside `plugin_dir`."""
     manifest_path = plugin_dir / "plugin.json"
     raw = json.loads(manifest_path.read_text(encoding="utf-8"))
     if not isinstance(raw, dict):
         raise ValueError("plugin.json must be a JSON object")
 
-    name = validate_extension_name(str(raw.get("name") or plugin_dir.name), kind="plugin")
+    name = validate_extension_name(str(raw.get("name") or fallback_name or plugin_dir.name), kind="plugin")
     version = str(raw.get("version") or "0.1.0").strip() or "0.1.0"
     description = str(raw.get("description") or "").strip()
     author = str(raw.get("author") or "").strip()
@@ -630,9 +639,7 @@ class PluginRegistry:
             state, "plugin", scope_key, plug.name, plug.source, None, not enabled
         )
         _save_extensions_state(self.home, state)
-        updated = self.get(plug.name, include_untrusted=True)
-        assert updated is not None
-        return updated
+        return next(p for p in self.list_plugin_entries() if p.root_dir == plug.root_dir and p.source == plug.source)
 
     def install_from_dir(self, source_dir: Path, *, overwrite: bool = False) -> PluginInfo:
         src = Path(source_dir).expanduser().resolve()
@@ -659,7 +666,7 @@ class PluginRegistry:
             return parsed
 
         def _validate(tmp: Path) -> None:
-            checked = parse_plugin_manifest(tmp, source="user", trusted=True, enabled=True)
+            checked = parse_plugin_manifest(tmp, source="user", trusted=True, enabled=True, fallback_name=parsed.name)
             if checked.errors:
                 raise ValueError("Invalid plugin manifest: " + "; ".join(checked.errors))
 
@@ -691,7 +698,7 @@ class PluginRegistry:
             _prune_disabled_entries(self.home, "plugin", valid, source="user")
         return removed
 
-    def _evaluate_rules(self) -> list[dict[str, Any]]:
+    def _evaluate_rules(self, plugins: list[PluginInfo] | None = None) -> list[dict[str, Any]]:
         """Return a complete, observable rule-injection report.
 
         Only `constraint` rules are eligible for the always-on system prompt.
@@ -700,8 +707,10 @@ class PluginRegistry:
         """
         rules: list[dict[str, Any]] = []
         total_chars = 0
+        if plugins is None:
+            plugins = self.list_plugins(include_untrusted=False)
         plugins = sorted(
-            [p for p in self.list_plugins(include_untrusted=False) if p.active],
+            [p for p in plugins if p.active],
             key=lambda p: (-p.source_priority, p.name),
         )
         for plug in plugins:
@@ -739,27 +748,21 @@ class PluginRegistry:
                     record["reason"] = "guidance_not_injected"
                     rules.append(record)
                     continue
-                suffix = "\n... [truncated]"
-                if len(content) > self.max_rule_file_chars:
-                    budget = self.max_rule_file_chars
-                    if budget <= len(suffix):
-                        content = content[: max(0, budget)]
-                    else:
-                        content = content[: budget - len(suffix)] + suffix
-                    record["truncated"] = True
-                remaining = self.max_total_rules_chars - total_chars
-                if remaining <= 0:
+                prefix = "" if total_chars else "\n\n[Active Plugin Rules]"
+                prefix += f"\n\n### Plugin `{plug.name}` ({rpath.name})\n"
+                remaining = self.max_total_rules_chars - total_chars - len(prefix)
+                budget = min(remaining, self.max_rule_file_chars)
+                if budget <= 0:
                     record["reason"] = "total_budget_exhausted"
-                    record["content"] = ""
                     rules.append(record)
                     continue
-                if len(content) > remaining:
-                    if remaining <= len(suffix):
-                        content = content[: max(0, remaining)]
-                    else:
-                        content = content[: remaining - len(suffix)] + suffix
+                if len(content) > budget:
+                    suffix = "\n... [truncated]"
+                    content = content[:budget - len(suffix)] + suffix if budget > len(suffix) else content[:budget]
                     record["truncated"] = True
-                total_chars += len(content)
+                    record["reason"] = "file_limit" if budget < remaining else "total_limit"
+                total_chars += len(prefix) + len(content)
+                record["prefix"] = prefix
                 record["injected_chars"] = len(content)
                 record["included"] = True
                 record["content"] = content
@@ -770,16 +773,17 @@ class PluginRegistry:
         """Read injectable constraint rules from active plugins within safe size budgets."""
         return [r for r in self._evaluate_rules() if r.get("included")]
 
-    def rules_report(self) -> dict[str, Any]:
-        all_rules = self._evaluate_rules()
+    def prepare_rules(self, plugins: list[PluginInfo] | None = None) -> tuple[str, dict[str, Any]]:
+        all_rules = self._evaluate_rules(plugins)
+        prompt = "".join(r["prefix"] + r["content"] for r in all_rules if r["included"])
         public = [
-            {k: v for k, v in rule.items() if k != "content"}
+            {k: v for k, v in rule.items() if k not in ("prefix", "content")}
             for rule in all_rules
         ]
-        return {
+        return prompt, {
             "budget_chars": self.max_total_rules_chars,
             "per_file_budget_chars": self.max_rule_file_chars,
-            "total_injected_chars": sum(int(r.get("injected_chars") or 0) for r in all_rules),
+            "total_injected_chars": len(prompt),
             "included_count": sum(1 for r in all_rules if r.get("included")),
             "truncated_count": sum(1 for r in all_rules if r.get("truncated")),
             "guidance_skipped_count": sum(
@@ -788,11 +792,8 @@ class PluginRegistry:
             "rules": public,
         }
 
+    def rules_report(self, plugins: list[PluginInfo] | None = None) -> dict[str, Any]:
+        return self.prepare_rules(plugins)[1]
+
     def render_rules_prompt(self) -> str:
-        rules = self.collect_active_rules()
-        if not rules:
-            return ""
-        parts = ["\n\n[Active Plugin Rules]"]
-        for item in rules:
-            parts.append(f"\n### Plugin `{item['plugin']}` ({item['file']})\n{item['content']}")
-        return "\n".join(parts)
+        return self.prepare_rules()[0]

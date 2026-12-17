@@ -345,34 +345,21 @@ def _compose_extensions_prompt(
     runs copy the complete skill tree (SKILL.md + references/scripts/templates)
     into the mounted session so relative links keep the same semantics.
     """
-    from rill.extensions.plugins import PluginRegistry
     from rill.extensions.skills import SkillRegistry
 
     skill_reg = SkillRegistry(home=spec.config_home, workspace=spec.workdir)
-    plug_reg = PluginRegistry(home=spec.config_home, workspace=spec.workdir)
+    plugins = skill_reg.plugins.list_plugins(include_untrusted=False)
     ext_dir = sess_dir / "rill_meta" / "extensions"
-    ext_dir.mkdir(parents=True, exist_ok=True)
     catalog_host_path = ext_dir / "SKILLS.md"
     skill_stats: dict[str, Any] = {}
-    if docker_side:
-        staged = skill_reg.stage_active_skills(ext_dir / "skills")
-        path_prefix = "/session/rill_meta/extensions"
-        catalog_prompt_path = f"{path_prefix}/SKILLS.md"
-        catalog_prompt = skill_reg.render_catalog_prompt(
-            path_prefix=path_prefix,
-            staged=staged,
-            full_catalog_path=catalog_prompt_path,
-            stats=skill_stats,
-        )
-        skill_reg.write_catalog(catalog_host_path, staged=staged, path_prefix=path_prefix)
-    else:
-        catalog_prompt = skill_reg.render_catalog_prompt(
-            full_catalog_path=str(catalog_host_path),
-            stats=skill_stats,
-        )
-        skill_reg.write_catalog(catalog_host_path)
-    rules_prompt = plug_reg.render_rules_prompt()
-    rules_report = plug_reg.rules_report()
+    staged = skill_reg.stage_active_skills(ext_dir / "skills" if docker_side else None, plugins=plugins)
+    prefix = "/session/rill_meta/extensions" if docker_side else None
+    catalog_path = f"{prefix}/SKILLS.md" if prefix else str(catalog_host_path.resolve())
+    skill_reg.write_catalog(catalog_host_path, staged=staged, path_prefix=prefix)
+    catalog_prompt = skill_reg.render_catalog_prompt(
+        staged=staged, path_prefix=prefix, full_catalog_path=catalog_path, stats=skill_stats,
+    )
+    rules_prompt, rules_report = skill_reg.plugins.prepare_rules(plugins)
     report = {
         "skills": skill_stats,
         "rules": rules_report,

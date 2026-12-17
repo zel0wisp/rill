@@ -23,7 +23,9 @@ the same way.
 ## Trust is explicit and additive
 
 `TrustStore.grant()` merges scopes: granting `skills` never removes an existing `plugins`
-grant. Revoking is available either for all scopes or one scope:
+grant. Revoking a single scope from a legacy wildcard grant preserves the other
+currently supported scopes. Both positions of `--workspace` (before or after
+`trust` / `untrust`) are supported:
 
 ```bash
 rill config trust --workspace ./repo --scope skills
@@ -49,7 +51,9 @@ intact.
 
 `extensions.json` is versioned (`version: 2`). Legacy `disabled_skills` /
 `disabled_plugins` name lists are still read as **global** disables and are preserved on
-write, so old files migrate smoothly.
+write. For each source the most specific setting wins: workspace, then global,
+then legacy name. An explicit enable can override a legacy disable without changing the
+same name in other workspaces or sources.
 
 New toggles are stored under `disabled_scoped_skills` / `disabled_scoped_plugins` keyed by
 workspace and by `(source, plugin, name)`. Toggling a Skill/Plugin in workspace A does not
@@ -72,7 +76,10 @@ If descriptions exceed the catalog budget, a compact name/source/path index is u
 even that exceeds the budget, the prompt lists as many entries as fit and points to the
 complete catalog at `rill_meta/extensions/SKILLS.md` (mounted as
 `/session/rill_meta/extensions/SKILLS.md` in Docker). The complete catalog always contains
-every active Skill, so no Skill becomes undiscoverable because of a prompt-size cut.
+every active Skill. The runner builds the prompt and catalog from the same discovery
+pass. When only the path fits, Rill supplies just that pointer. If even the path cannot
+fit, the catalog stays on disk and the report records `budget_too_small`. Increase
+`RILL_SKILL_CATALOG_MAX_CHARS` to restore the pointer.
 
 Docker staging copies the **whole** Skill directory (`SKILL.md` plus `references/`,
 `templates/`, `scripts/`, etc.), preserving relative-path semantics between local and
@@ -93,14 +100,16 @@ Only `constraint` rules are injected. `guidance` entries are intentionally skipp
 the permanent prompt: non-essential operational advice belongs in a Skill loaded on demand.
 The rule injection report records plugin/source, file, kind, original and injected lengths,
 and truncation reasons; it is written to `rill_meta/extensions/prompt_report.json` and is
-available from `GET /api/v1/extensions` as `rule_report`.
+available from `GET /api/v1/extensions` as `rule_report`. The total includes headings
+and separators. Individual file counts describe only the rule text.
 
 ## MCP product boundary
 
 This round supports **declarative MCP metadata only**. Each server has three independent
 states: `declared` (present in `plugin.json`), `enabled` (owning plugin active), and
 `callable` (always `false` until a runtime is implemented). UI and API return all three;
-"declared" or "enabled" must not be read as "connected".
+"declared" or "enabled" must not be read as "connected". Public plugin records expose
+server names and states only. Command arguments, environment values and headers stay local.
 
 ## Worker diagnostics
 

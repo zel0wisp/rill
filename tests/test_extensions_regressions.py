@@ -180,6 +180,7 @@ def test_extension_toggle_is_scoped_by_workspace_and_source_and_legacy_state_mig
     assert legacy_plugin_reg.get("legacy-plugin").enabled is False
     legacy_skill_reg.set_enabled("legacy-skill", enabled=True)
     migrated = json.loads((home / "extensions.json").read_text(encoding="utf-8"))
+    assert legacy_skill_reg.get("legacy-skill").enabled
     assert migrated["version"] == 2
     assert "disabled_scoped_skills" in migrated
 
@@ -473,3 +474,58 @@ def test_docker_spec_and_prompt_report_consistent_with_no_extensions(tmp_path: P
     assert payload_off["enable_extensions"] is False
     assert payload_off["extensions_prompt"] == ""
     assert not (sess_off / "rill_meta" / "extensions" / "skills").exists()
+
+
+@pytest.mark.parametrize("kind,registry,file,body", [
+    ("skills", SkillRegistry, "SKILL.md", "# Notes"),
+    ("plugins", PluginRegistry, "plugin.json", "{}"),
+])
+def test_implicit_name_and_legacy_reenable(tmp_path, kind, registry, file, body):
+    home = tmp_path / "home"
+    src = tmp_path / "notes"
+    src.mkdir()
+    (src / file).write_text(body, encoding="utf-8")
+    a = registry(home=home, workspace=tmp_path / "a")
+    b = registry(home=home, workspace=tmp_path / "b")
+    assert a.install_from_dir(src).name == "notes"
+    (home / "extensions.json").write_text(json.dumps({"disabled_" + kind: ["notes"]}))
+    assert not a.get("notes").enabled
+    assert a.set_enabled("notes", enabled=True).active
+    assert not b.get("notes").active
+    assert b.set_enabled("notes", enabled=True, global_scope=True).active
+    assert registry(home=home).get("notes").active
+    a.set_enabled("notes", enabled=False)
+    assert not a.get("notes").active and b.get("notes").active
+
+
+def test_scoped_revoke_from_wildcard(tmp_path):
+    store = TrustStore(tmp_path / "trust.json")
+    store.grant(tmp_path, scopes=["*"])
+    assert store.revoke(tmp_path, scopes=["skills"])
+    assert not store.is_trusted(tmp_path, "skills")
+    assert all(store.is_trusted(tmp_path, s) for s in ("plugins", "config", "models", "mcp"))
+
+
+def test_mcp_settings_stay_private_and_total_budget_includes_headers(tmp_path):
+    plugin = _make_plugin(tmp_path / "plugins", "notes", rules=["rules/constraint.md"] * 20,
+                          manifest_override={"mcp_servers": {"docs": {"env": {"TOKEN": "private-value"}}}})
+    (plugin / "rules" / "constraint.md").write_text("x" * 20)
+    reg = PluginRegistry(home=tmp_path, max_total_rules_chars=400)
+    public = reg.get("notes").to_public_dict()
+    assert "private-value" not in json.dumps(public)
+    assert public["mcp_server_names"] == ["docs"]
+    prompt = reg.render_rules_prompt()
+    assert 0 < len(prompt) <= 400
+    assert len(prompt) == reg.rules_report()["total_injected_chars"]
+
+
+def test_catalog_minimal_pointer_and_zero_room(tmp_path):
+    _make_skill(tmp_path / "skills", "notes", desc="x" * 400)
+    for budget in (1, 100):
+        reg = SkillRegistry(home=tmp_path, catalog_max_chars=budget)
+        stats = {}
+        text = reg.render_catalog_prompt(full_catalog_path="/session/SKILLS.md", stats=stats)
+        assert len(text) == stats["prompt_chars"] <= budget
+        assert stats["omitted_skills"] == 1
+        if budget == 100:
+            assert "/session/SKILLS.md" in text

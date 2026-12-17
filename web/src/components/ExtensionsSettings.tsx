@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { BookOpen, FolderPlus, Package, RefreshCw, ShieldAlert, Trash2 } from "lucide-react";
 import { api, ApiError } from "../api";
 import type { ExtensionTrustScope, ExtensionsListResponse } from "../types";
@@ -32,6 +32,7 @@ function trustScopeLabel(scope: string) {
 
 export function ExtensionsSettings({ initialWorkspace, mcpSdkInstalled, onChanged }: ExtensionsSettingsProps) {
   const [workspace, setWorkspace] = useState(initialWorkspace);
+  const requestId = useRef(0);
   const [data, setData] = useState<ExtensionsListResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -45,6 +46,7 @@ export function ExtensionsSettings({ initialWorkspace, mcpSdkInstalled, onChange
   }, [initialWorkspace]);
 
   const load = useCallback(async () => {
+    const id = ++requestId.current;
     const target = workspace.trim();
     if (!target) {
       setData(null);
@@ -55,23 +57,35 @@ export function ExtensionsSettings({ initialWorkspace, mcpSdkInstalled, onChange
     setError("");
     try {
       const res = await api.listExtensions(target);
-      setData(res);
+      if (id === requestId.current) setData(res);
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : String(err));
+      if (id === requestId.current) {
+        setData(null);
+        setError(err instanceof ApiError ? err.message : String(err));
+      }
     } finally {
-      setLoading(false);
+      if (id === requestId.current) setLoading(false);
     }
   }, [workspace]);
 
   useEffect(() => {
-    void load();
+    setData(null);
+    setSelectedTrust([]);
+    setError("");
+    const timer = setTimeout(() => void load(), 200);
+    return () => {
+      clearTimeout(timer);
+      requestId.current++;
+    };
   }, [load]);
 
   const runAction = async (fn: () => Promise<boolean | void>, okMessage: string) => {
+    const id = requestId.current;
     setBusy(true);
     setError("");
     try {
       const result = await fn();
+      if (id !== requestId.current) return;
       await load();
       if (result !== false) await onChanged(okMessage);
     } catch (err) {
@@ -82,10 +96,11 @@ export function ExtensionsSettings({ initialWorkspace, mcpSdkInstalled, onChange
   };
 
   const installWithConfirm = async (kind: "skill" | "plugin", sourcePath: string) => {
+    if (!data) return false;
     const install = (overwrite: boolean) =>
       kind === "skill"
-        ? api.installSkill(sourcePath, overwrite, workspace)
-        : api.installPlugin(sourcePath, overwrite, workspace);
+        ? api.installSkill(sourcePath, overwrite, data.workspace)
+        : api.installPlugin(sourcePath, overwrite, data.workspace);
     try {
       await install(false);
     } catch (err) {
@@ -126,7 +141,12 @@ export function ExtensionsSettings({ initialWorkspace, mcpSdkInstalled, onChange
         <input
           className="field-input mono"
           value={workspace}
-          onChange={(e) => setWorkspace(e.target.value)}
+          disabled={busy}
+          onChange={(e) => {
+            requestId.current++;
+            setData(null);
+            setWorkspace(e.target.value);
+          }}
           placeholder="输入目标工作区路径（不会默认使用服务启动目录）"
         />
         <small>列表、安装、启停与信任操作都使用上面这个工作区。</small>
@@ -159,7 +179,7 @@ export function ExtensionsSettings({ initialWorkspace, mcpSdkInstalled, onChange
                   disabled={busy}
                   onClick={() =>
                     void runAction(async () => {
-                      await api.revokeTrust(workspace.trim(), scope);
+                      await api.revokeExtensionTrust(data.workspace, scope);
                     }, `已撤销 ${trustScopeLabel(scope)} 信任`)
                   }
                 >
@@ -185,7 +205,7 @@ export function ExtensionsSettings({ initialWorkspace, mcpSdkInstalled, onChange
               onClick={() =>
                 void runAction(async () => {
                   await api.grantExtensionTrust(
-                    workspace.trim(),
+                    data.workspace,
                     selectedTrust,
                     "Authorized selected extension scopes from Workbench",
                   );
@@ -257,7 +277,7 @@ export function ExtensionsSettings({ initialWorkspace, mcpSdkInstalled, onChange
                       disabled={busy}
                       onClick={() =>
                         void runAction(async () => {
-                          await api.toggleSkill(sk.name, !sk.enabled, workspace.trim());
+                          await api.toggleSkill(sk.name, !sk.enabled, data.workspace);
                         }, sk.enabled ? `已停用 Skill ${sk.name}` : `已启用 Skill ${sk.name}`)
                       }
                     >
@@ -270,7 +290,7 @@ export function ExtensionsSettings({ initialWorkspace, mcpSdkInstalled, onChange
                         disabled={busy}
                         onClick={() =>
                           void runAction(async () => {
-                            await api.removeSkill(sk.name, workspace.trim());
+                            await api.removeSkill(sk.name, data.workspace);
                           }, `已移除 Skill ${sk.name}`)
                         }
                       >
@@ -289,7 +309,7 @@ export function ExtensionsSettings({ initialWorkspace, mcpSdkInstalled, onChange
           style={{ gap: 8, marginTop: 4 }}
           onSubmit={(e) => {
             e.preventDefault();
-            if (!skillPath.trim() || !workspace.trim()) return;
+            if (!skillPath.trim() || !data) return;
             void runAction(async () => {
               const installed = await installWithConfirm("skill", skillPath.trim());
               if (installed) setSkillPath("");
@@ -304,7 +324,7 @@ export function ExtensionsSettings({ initialWorkspace, mcpSdkInstalled, onChange
             value={skillPath}
             onChange={(e) => setSkillPath(e.target.value)}
           />
-          <button className="btn-edge" type="submit" disabled={busy || !skillPath.trim() || !workspace.trim()}>
+          <button className="btn-edge" type="submit" disabled={busy || !skillPath.trim() || !data}>
             <FolderPlus size={14} /> 安装 Skill
           </button>
         </form>
@@ -374,7 +394,7 @@ export function ExtensionsSettings({ initialWorkspace, mcpSdkInstalled, onChange
                       disabled={busy}
                       onClick={() =>
                         void runAction(async () => {
-                          await api.togglePlugin(pl.name, !pl.enabled, workspace.trim());
+                          await api.togglePlugin(pl.name, !pl.enabled, data.workspace);
                         }, pl.enabled ? `已停用插件 ${pl.name}` : `已启用插件 ${pl.name}`)
                       }
                     >
@@ -387,7 +407,7 @@ export function ExtensionsSettings({ initialWorkspace, mcpSdkInstalled, onChange
                         disabled={busy}
                         onClick={() =>
                           void runAction(async () => {
-                            await api.removePlugin(pl.name, workspace.trim());
+                            await api.removePlugin(pl.name, data.workspace);
                           }, `已移除插件 ${pl.name}`)
                         }
                       >
@@ -406,7 +426,7 @@ export function ExtensionsSettings({ initialWorkspace, mcpSdkInstalled, onChange
           style={{ gap: 8, marginTop: 4 }}
           onSubmit={(e) => {
             e.preventDefault();
-            if (!pluginPath.trim() || !workspace.trim()) return;
+            if (!pluginPath.trim() || !data) return;
             void runAction(async () => {
               const installed = await installWithConfirm("plugin", pluginPath.trim());
               if (installed) setPluginPath("");
@@ -421,7 +441,7 @@ export function ExtensionsSettings({ initialWorkspace, mcpSdkInstalled, onChange
             value={pluginPath}
             onChange={(e) => setPluginPath(e.target.value)}
           />
-          <button className="btn-edge" type="submit" disabled={busy || !pluginPath.trim() || !workspace.trim()}>
+          <button className="btn-edge" type="submit" disabled={busy || !pluginPath.trim() || !data}>
             <FolderPlus size={14} /> 安装插件
           </button>
         </form>

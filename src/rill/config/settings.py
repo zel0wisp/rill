@@ -142,6 +142,8 @@ class TrustStore:
             return True
         requested = {s for s in scopes if isinstance(s, str)}
         current = {s for s in (entry.get("scopes") or []) if isinstance(s, str)}
+        if "*" in current and requested.intersection(TRUST_SCOPES):
+            current = (current - {"*"}) | set(TRUST_SCOPES)
         remaining = current - requested
         if remaining == current:
             return False
