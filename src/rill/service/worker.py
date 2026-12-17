@@ -139,6 +139,14 @@ class AutomationQueue:
         path = self._path(task_id)
         if not path.is_file():
             raise ValueError("找不到可恢复的自动化任务。")
+        from rill.core.budget import GlobalBudgetLedger
+
+        budget_summary = GlobalBudgetLedger.from_home(self.service.store.home).summary()
+        if budget_summary.get("exhausted"):
+            raise ValueError(
+                f"全局预算已耗尽（{budget_summary.get('exhausted_reason')}），"
+                "等待额度重置或提高预算后再恢复；重启不会重置已消费预算。"
+            )
         try:
             with _cross_process_file_lock(path.with_suffix(".lock"), timeout_s=0):
                 state = self._state(task_id)

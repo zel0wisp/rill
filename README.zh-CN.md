@@ -230,6 +230,18 @@ rill worker restart
 - 检查点损坏会明确报错（`检查点损坏`），不会静默重置进度。
 - 恢复沿用原目标、最新目标版本、已消费预算、剩余时间与验收条件。`rill tasks show <id>`（以及 Workbench 任务详情）新增 `recovery` 恢复视图与检查点健康信息。
 
+### 全局预算（`rill budget`）
+
+每次运行的费用（父 Agent、Team、子 Agent、Campaign 波次、压缩与重试）都会统一记入 `$RILL_HOME/budget/global_ledger.json`。上限默认关闭（`null`，不限制），需用户显式设置：
+
+```bash
+rill budget set --daily 10 --monthly 100 --timezone Asia/Shanghai
+rill budget status [--json]     # 今日/本月消费、预留、剩余、重置时间
+rill budget entries --limit 20  # 按任务/类别/模型查看最近记账
+```
+
+费用按配置的 IANA 时区的自然日/自然月统计（本地午夜与每月 1 日重置）。每次发起付费模型请求前，运行时会在跨进程文件锁下原子地预留预计费用（单任务上限 + 全局日/月上限），请求失败时释放；预算耗尽后拒绝新的付费请求。零预算仅允许免费模型。配置了全局上限时，价格未知的模型默认被拒绝（`budget.unknown_pricing_policy=block`），设为 `allow` 则放行并如实记录服务端回报或未知费用。Docker 沙箱费用在每波结束后回到宿主机结算并标记为延迟记账。重启 Worker 或任务不会重置已消费预算。
+
 HTTP 客户端可使用 `interaction_mode=chat` 搭配 `kind=run`，或使用 `interaction_mode=autonomous` 搭配 `kind=campaign`。省略交互模式时保留原执行方式。任务控制接口为 `/api/v1/tasks/{task_id}/` 下的 `pause`、`resume`、`accept` 和 `stop`，均使用 POST。
 
 - **目标修订内联审批**：当 Agent 提议修改目标时，主会话会弹出审批横幅，支持附带备注一键批准或拒绝。

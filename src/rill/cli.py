@@ -522,6 +522,63 @@ def _cmd_worker(args: argparse.Namespace) -> int:
     return 1
 
 
+def _cmd_budget(args: argparse.Namespace) -> int:
+    from rill.config.settings import get_rill_home
+    from rill.core.budget import GlobalBudgetLedger
+    from rill.service.worker_config import load_worker_config, update_worker_config
+
+    home = get_rill_home()
+    action = args.budget_cmd
+    try:
+        if action == "status":
+            summary = GlobalBudgetLedger.from_home(home).summary()
+            if getattr(args, "json", False):
+                print(json.dumps(summary, indent=2, ensure_ascii=False))
+            else:
+                day, month = summary["day"], summary["month"]
+                print(f"时区: {summary['timezone']}  今日: {summary['day_key']}  本月: {summary['month_key']}")
+                print(f"今日已消费: ${day['settled_usd']:.6f}  预留: ${day['reserved_usd']:.6f}  "
+                      f"上限: {('$%.4f' % day['limit_usd']) if day['limit_usd'] is not None else '不限制'}  "
+                      f"剩余: {('$%.4f' % day['remaining_usd']) if day['remaining_usd'] is not None else '-'}")
+                print(f"本月已消费: ${month['settled_usd']:.6f}  上限: "
+                      f"{('$%.4f' % month['limit_usd']) if month['limit_usd'] is not None else '不限制'}  "
+                      f"剩余: {('$%.4f' % month['remaining_usd']) if month['remaining_usd'] is not None else '-'}")
+                print(f"未知价格调用（今日）: {day['unknown_pricing_calls']}  策略: {summary['unknown_pricing_policy']}")
+                if summary.get("exhausted"):
+                    print(f"预算状态: 已耗尽 ({summary.get('exhausted_reason')})")
+            return 0
+        if action == "set":
+            patch: dict[str, Any] = {}
+            cfg = load_worker_config(home)
+            if getattr(args, "daily", None) is not None:
+                patch["daily_limit_usd"] = None if str(args.daily).lower() in ("none", "null", "off") else float(args.daily)
+            if getattr(args, "monthly", None) is not None:
+                patch["monthly_limit_usd"] = None if str(args.monthly).lower() in ("none", "null", "off") else float(args.monthly)
+            if getattr(args, "timezone", None) is not None:
+                patch["timezone"] = args.timezone
+            if getattr(args, "unknown_pricing", None) is not None:
+                patch["unknown_pricing_policy"] = args.unknown_pricing
+            if not patch:
+                raise ValueError("请提供 --daily、--monthly、--timezone 或 --unknown-pricing。")
+            updated = update_worker_config(home, {"budget": patch}, base=cfg)
+            print(json.dumps(updated["budget"], indent=2, ensure_ascii=False))
+            return 0
+        if action == "entries":
+            rows = GlobalBudgetLedger.from_home(home).entries(limit=int(args.limit), day=args.day)
+            if getattr(args, "json", False):
+                print(json.dumps({"count": len(rows), "entries": rows}, indent=2, ensure_ascii=False))
+            else:
+                for e in rows:
+                    amount = f"${e['actual_usd']:.6f}" if e.get("cost_known") else "未知价格"
+                    print(f"{e.get('day')} {e.get('task_id') or '-':18s} {e.get('category') or '-':10s} "
+                          f"{amount:12s} {e.get('model') or '-'} {e.get('note') or ''}")
+            return 0
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    return 1
+
+
 def _cmd_ui(args: argparse.Namespace) -> int:
     try:
         import fastapi  # noqa: F401
@@ -749,6 +806,22 @@ def main(argv: list[str] | None = None) -> int:
     pt_sp.add_argument("task_id")
     pt_sp.add_argument("--reason", default="user_requested")
     p_tsk.set_defaults(func=_cmd_tasks)
+
+    # ---- rill budget ----
+    p_bud = sub.add_parser("budget", help="Inspect and configure the global daily/monthly budget ledger")
+    bud_sub = p_bud.add_subparsers(dest="budget_cmd", required=True)
+    pb_status = bud_sub.add_parser("status", help="Show today's and this month's spend, limits and remaining budget")
+    pb_status.add_argument("--json", action="store_true")
+    pb_set = bud_sub.add_parser("set", help="Set global limits (null/none disables a limit)")
+    pb_set.add_argument("--daily", default=None, help="Daily limit in USD, or none")
+    pb_set.add_argument("--monthly", default=None, help="Monthly limit in USD, or none")
+    pb_set.add_argument("--timezone", default=None, help="IANA timezone for period boundaries (e.g. Asia/Shanghai)")
+    pb_set.add_argument("--unknown-pricing", choices=["block", "allow"], default=None)
+    pb_ent = bud_sub.add_parser("entries", help="List recent global budget entries")
+    pb_ent.add_argument("--limit", type=int, default=50)
+    pb_ent.add_argument("--day", default=None, help="Filter by local day key YYYY-MM-DD")
+    pb_ent.add_argument("--json", action="store_true")
+    p_bud.set_defaults(func=_cmd_budget)
 
     # ---- rill worker ----
     p_wrk = sub.add_parser("worker", help="Manage the resident background worker daemon and its queue")

@@ -230,6 +230,18 @@ Settings live in `~/.rill/worker.json` (`rill worker config --set worker.max_con
 - Corrupt checkpoints raise an explicit error (`检查点损坏`) instead of silently resetting progress.
 - Recovery keeps the original goal, the latest goal revision, consumed budget, remaining time and acceptance criteria. `rill tasks show <id>` (and the Workbench task detail) now include a `recovery` view and checkpoint health.
 
+### Global budget (`rill budget`)
+
+Every run also books its cost (parent, team, sub-agents, campaign waves, compaction and retries) into a shared ledger at `$RILL_HOME/budget/global_ledger.json`. Limits are opt-in and default to `null` (unlimited):
+
+```bash
+rill budget set --daily 10 --monthly 100 --timezone Asia/Shanghai
+rill budget status [--json]     # today/month spend, reservations, remaining, resets
+rill budget entries --limit 20  # recent entries per task/category/model
+```
+
+Spend is grouped by calendar day and month in the configured IANA timezone (resets at local midnight and on the 1st). Before each paid model request the runtime atomically reserves the estimated cost across processes (per-task cap + global limits) and releases it on failure; exhausted budgets block new paid requests. Free models stay allowed at a zero limit. When a limit is active, models with unknown pricing are refused by default (`budget.unknown_pricing_policy=block`) or, with `allow`, run and record their reported/unknown cost honestly. Docker sandbox costs are settled on the host after each wave and marked as delayed entries. Restarting the worker or a task never resets consumed budget.
+
 HTTP clients can opt into `interaction_mode=chat` with `kind=run` or `interaction_mode=autonomous` with `kind=campaign`. Omit the mode to retain legacy execution behavior. Automation controls are POST actions under `/api/v1/tasks/{task_id}/` named `pause`, `resume`, `accept` and `stop`.
 
 - **Inline Goal Governance**: When the agent proposes a goal revision, approve or reject it directly in the chat banner with an optional note.
