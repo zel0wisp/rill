@@ -336,23 +336,15 @@ export function App() {
     if (!prompt || quickStarting) return;
     setQuickStarting(true);
     try {
-      const cfgProfile = config?.values?.profile;
-      const profile =
-        cfgProfile === "neutral" || cfgProfile === "objective" || cfgProfile === "security"
-          ? cfgProfile
-          : "security";
+      // Resolve execution settings against the selected workspace on the server.
+      // Only the advanced form should send explicit sandbox and tool overrides.
       const provider = draft.provider || defaultModel || undefined;
       await handleCreateTask({
         task: prompt,
         workdir: draft.workdir.trim() || ".",
         kind: "run",
         title: prompt.slice(0, 36),
-        profile,
-        mode: "audit",
         provider,
-        sandbox: "local",
-        enable_goal_tool: true,
-        settlement_enabled: true,
       });
     } catch (err) {
       handleApiError(err);
