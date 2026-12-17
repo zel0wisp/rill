@@ -1,4 +1,4 @@
-import { BarChart3, ChevronRight, History, MessageSquare, Puzzle, Search, Settings, SquarePen, X } from "lucide-react";
+import { Zap, ListChecks, BarChart3, ChevronRight, History, MessageSquare, Puzzle, Search, Settings, SquarePen, X } from "lucide-react";
 import type { HealthResponse, PageId, TaskListItem } from "../types";
 import { statusLabel } from "../utils";
 
@@ -10,6 +10,7 @@ interface SidebarProps {
   mobileOpen: boolean;
   onCloseMobile: () => void;
   onNavigate: (page: PageId, taskId?: string) => void;
+  onAutomation: () => void;
   onSearch: () => void;
   onSettings: (section: "general" | "extensions") => void;
 }
@@ -25,7 +26,7 @@ export function RillMark() {
 }
 
 export function Sidebar({ page, selectedTaskId, tasks, health, mobileOpen,
-  onCloseMobile, onNavigate, onSearch, onSettings }: SidebarProps) {
+  onCloseMobile, onNavigate, onAutomation, onSearch, onSettings }: SidebarProps) {
   const nav = (active: boolean) => active ? "nav-btn active" : "nav-btn";
   return (
     <>
@@ -43,6 +44,13 @@ export function Sidebar({ page, selectedTaskId, tasks, health, mobileOpen,
         <button className={nav(page === "new")} onClick={() => onNavigate("new")}>
           <SquarePen size={17} />创建新聊天
         </button>
+        <button className="nav-btn" onClick={onAutomation}>
+          <Zap size={17} />新建自动化任务
+        </button>
+        <button className={nav(page === "automation")} onClick={() => onNavigate("automation")}>
+          <ListChecks size={17} />任务中心
+          <small>{tasks.filter(t => t.kind === "campaign" && ["pending","running","settling"].includes(t.status)).length} 运行中</small>
+        </button>
         <button className={nav(page === "tasks" && !selectedTaskId)} onClick={() => onNavigate("tasks")}>
           <History size={17} />历史会话
         </button>
@@ -58,7 +66,7 @@ export function Sidebar({ page, selectedTaskId, tasks, health, mobileOpen,
           {tasks.slice(0, 12).map(t => (
             <button key={t.task_id} className={nav(selectedTaskId === t.task_id)}
               onClick={() => onNavigate("tasks", t.task_id)} title={t.objective || t.title}>
-              <MessageSquare size={14} />
+              {t.kind === "campaign" ? <Zap size={14} /> : <MessageSquare size={14} />}
               <span className="grow">{t.title || t.objective || t.task_id}</span>
               <span className={"dot status-" + t.status} title={statusLabel(t.status)} />
             </button>

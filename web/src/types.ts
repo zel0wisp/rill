@@ -1,4 +1,5 @@
 export type TaskStatus =
+  | "idle"
   | "pending"
   | "running"
   | "settling"
@@ -70,6 +71,8 @@ export interface GoalSummary {
 }
 
 export interface TaskSummary {
+  outcome?: { acceptance?: {status: string; summary?: string} };
+  accepted_by_user?: boolean;
   raw_status?: string;
   stop_reason?: string;
   cost_usd?: number | null;
@@ -84,6 +87,8 @@ export interface TaskSummary {
 }
 
 export interface TaskListItem {
+  interaction_mode?: "chat" | "autonomous" | null;
+  source_chat_id?: string | null;
   task_id: string;
   kind: "run" | "campaign";
   title: string;
@@ -270,6 +275,13 @@ export interface DoctorResponse {
 }
 
 export interface CreateTaskInput {
+  interaction_mode?: "chat" | "autonomous";
+  source_chat_id?: string;
+  deliverable?: string;
+  acceptance?: "file_nonempty" | "json_valid" | "human_review";
+  max_waves?: number;
+  wave_max_turns?: number;
+  max_wall_s?: number;
   task: string;
   workdir: string;
   kind: "run" | "campaign";
@@ -305,7 +317,7 @@ export interface AddModelInput {
   set_as_default?: boolean;
 }
 
-export type PageId = "new" | "tasks" | "usage";
+export type PageId = "automation" | "new" | "tasks" | "usage";
 export type TaskTabId = "chat" | "activity" | "graph" | "team" | "files" | "raw";
 
 export interface UiPrefs {
