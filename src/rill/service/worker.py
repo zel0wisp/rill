@@ -4,9 +4,11 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import re
 import subprocess
 import sys
 import threading
+import time
 from dataclasses import asdict, replace
 from pathlib import Path
 
@@ -43,6 +45,33 @@ class AutomationQueue:
         if target == "failed":
             bus.emit("task.failed", payload={"reason": reason})
 
+    @staticmethod
+    def _next_stderr_log(sess_dir: Path) -> tuple[int, Path]:
+        """Each launch/recovery gets its own stderr file so rounds do not mix."""
+        meta_dir = sess_dir / "campaign_meta"
+        meta_dir.mkdir(parents=True, exist_ok=True)
+        rounds: list[int] = []
+        for candidate in meta_dir.glob("worker.stderr.*.log"):
+            match = re.fullmatch(r"worker\.stderr\.(\d+)\.log", candidate.name)
+            if match:
+                rounds.append(int(match.group(1)))
+        launch_round = max(rounds, default=0) + 1
+        return launch_round, meta_dir / f"worker.stderr.{launch_round}.log"
+
+    @staticmethod
+    def _tail_last_line(path: Path, *, max_bytes: int = 8192, max_chars: int = 200) -> str:
+        """Read only a bounded tail of the current launch's stderr log."""
+        try:
+            with path.open("rb") as fh:
+                fh.seek(0, os.SEEK_END)
+                size = fh.tell()
+                fh.seek(max(0, size - max_bytes))
+                chunk = fh.read().decode("utf-8", errors="replace")
+        except OSError:
+            return ""
+        lines = [line.strip() for line in chunk.splitlines() if line.strip()]
+        return lines[-1][:max_chars] if lines else ""
+
     def _launch(self, task_id: str) -> dict:
         home = self.service.store.home.resolve()
         options = {}
@@ -56,8 +85,7 @@ class AutomationQueue:
         existing_pp = env.get("PYTHONPATH", "").strip()
         env["PYTHONPATH"] = f"{src_root}{os.pathsep}{existing_pp}" if existing_pp else src_root
         sess_dir = Path(self._state(task_id).load().session_dir)
-        stderr_log = sess_dir / "campaign_meta" / "worker.stderr.log"
-        stderr_log.parent.mkdir(parents=True, exist_ok=True)
+        launch_round, stderr_log = self._next_stderr_log(sess_dir)
         stderr_fh = None
         try:
             stderr_fh = open(stderr_log, "ab")
@@ -77,11 +105,7 @@ class AutomationQueue:
             if rc == 0:
                 return
             # A crash or import error must not leave a live-looking task until restart.
-            tail = ""
-            with contextlib.suppress(OSError):
-                lines = [ln.strip() for ln in stderr_log.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
-                if lines:
-                    tail = lines[-1][:200]
+            tail = self._tail_last_line(stderr_log)
             reason = f"后台进程意外退出 (rc={rc})：{tail}" if tail else f"后台进程意外退出 (rc={rc})，请检查工作区后再恢复。"
             with contextlib.suppress(OSError, ValueError):
                 with _cross_process_file_lock(self._path(task_id).with_suffix(".lock"), timeout_s=0):
@@ -89,7 +113,13 @@ class AutomationQueue:
                     if status in ("pending", "running", "settling"):
                         self._transition(task_id, status, "paused", reason)
         threading.Thread(target=reap, daemon=True).start()
-        return {"task_id": task_id, "status": "pending", "session_dir": str(sess_dir)}
+        return {
+            "task_id": task_id,
+            "status": "pending",
+            "session_dir": str(sess_dir),
+            "launch_round": launch_round,
+            "stderr_log": str(stderr_log),
+        }
 
     def enqueue(self, req: TaskRequest) -> dict:
         if req.kind != "campaign" or req.interaction_mode != "autonomous" or req.resume:

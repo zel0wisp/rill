@@ -102,7 +102,12 @@ def test_workspace_skill_trust_gate_and_shadow_protection(tmp_path: Path) -> Non
     # Granting trust for `skills` scope activates workspace skills
     TrustStore(home / "trust.json").grant(ws, scopes=["skills"])
     after = {s.name: s for s in reg.list_skills(include_untrusted=True)}
-    assert after["shared-skill"].source == "workspace"
+    # User global always wins over a trusted workspace of the same name, but
+    # the workspace version remains visible as a conflict.
+    assert after["shared-skill"].source == "user"
+    assert any(c["source"] == "workspace" for c in after["shared-skill"].conflicts)
+    all_entries = reg.list_skill_entries(include_untrusted=True)
+    assert any(e.name == "shared-skill" and e.source == "workspace" for e in all_entries)
     assert after["repo-only"].active is True
     assert "repo-only" in reg.render_catalog_prompt()
 
@@ -321,6 +326,6 @@ def test_worker_launch_preserves_pythonpath_and_logs_stderr(tmp_path: Path, monk
     assert isinstance(env, dict)
     assert "/custom/extra/path" in env["PYTHONPATH"].split(os.pathsep)
     assert Path(str(captured["cwd"])).is_dir()
-    stderr_log = Path(out["session_dir"]) / "campaign_meta" / "worker.stderr.log"
+    stderr_log = Path(out["stderr_log"])
     assert stderr_log.is_file()
     assert "simulated worker diagnostic" in stderr_log.read_text(encoding="utf-8")

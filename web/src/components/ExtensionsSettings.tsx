@@ -1,16 +1,18 @@
 import { useCallback, useEffect, useState } from "react";
 import { BookOpen, FolderPlus, Package, RefreshCw, ShieldAlert, Trash2 } from "lucide-react";
 import { api, ApiError } from "../api";
-import type { ExtensionsListResponse } from "../types";
+import type { ExtensionTrustScope, ExtensionsListResponse } from "../types";
 
 interface ExtensionsSettingsProps {
+  /** Workspace selected by the current task/new-chat context; never the server cwd. */
+  initialWorkspace: string;
   mcpSdkInstalled?: boolean;
   onChanged: (message: string) => Promise<void>;
 }
 
 function sourceLabel(src: string) {
-  if (src === "user") return "用户全局";
-  if (src === "workspace") return "工作区";
+  if (src === "user") return "用户全局（最高优先级）";
+  if (src === "workspace") return "工作区（已信任时高于插件）";
   if (src.startsWith("plugin:")) return `插件 · ${src.slice(7)}`;
   return src;
 }
@@ -22,38 +24,56 @@ function statusBadge(active: boolean, trusted: boolean, enabled: boolean, blocke
   return { text: blockedReason || "未生效", color: "var(--red)" };
 }
 
-export function ExtensionsSettings({ mcpSdkInstalled, onChanged }: ExtensionsSettingsProps) {
+function trustScopeLabel(scope: string) {
+  if (scope === "skills") return "Skills";
+  if (scope === "plugins") return "Plugins";
+  return scope;
+}
+
+export function ExtensionsSettings({ initialWorkspace, mcpSdkInstalled, onChanged }: ExtensionsSettingsProps) {
+  const [workspace, setWorkspace] = useState(initialWorkspace);
   const [data, setData] = useState<ExtensionsListResponse | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [skillPath, setSkillPath] = useState("");
   const [pluginPath, setPluginPath] = useState("");
+  const [selectedTrust, setSelectedTrust] = useState<ExtensionTrustScope[]>([]);
+
+  useEffect(() => {
+    setWorkspace(initialWorkspace);
+  }, [initialWorkspace]);
 
   const load = useCallback(async () => {
+    const target = workspace.trim();
+    if (!target) {
+      setData(null);
+      setLoading(false);
+      return;
+    }
     setLoading(true);
     setError("");
     try {
-      const res = await api.listExtensions();
+      const res = await api.listExtensions(target);
       setData(res);
     } catch (err) {
       setError(err instanceof ApiError ? err.message : String(err));
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [workspace]);
 
   useEffect(() => {
     void load();
   }, [load]);
 
-  const runAction = async (fn: () => Promise<void>, okMessage: string) => {
+  const runAction = async (fn: () => Promise<boolean | void>, okMessage: string) => {
     setBusy(true);
     setError("");
     try {
-      await fn();
+      const result = await fn();
       await load();
-      await onChanged(okMessage);
+      if (result !== false) await onChanged(okMessage);
     } catch (err) {
       setError(err instanceof ApiError ? err.message : String(err));
     } finally {
@@ -61,16 +81,55 @@ export function ExtensionsSettings({ mcpSdkInstalled, onChanged }: ExtensionsSet
     }
   };
 
+  const installWithConfirm = async (kind: "skill" | "plugin", sourcePath: string) => {
+    const install = (overwrite: boolean) =>
+      kind === "skill"
+        ? api.installSkill(sourcePath, overwrite, workspace)
+        : api.installPlugin(sourcePath, overwrite, workspace);
+    try {
+      await install(false);
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 409) {
+        const ok = window.confirm(
+          `同名的 ${kind === "skill" ? "Skill" : "Plugin"} 已存在。是否用 ${sourcePath} 替换？`,
+        );
+        if (!ok) return false;
+        await install(true);
+      } else {
+        throw err;
+      }
+    }
+    return true;
+  };
+
+  const toggleTrustScope = (scope: ExtensionTrustScope) => {
+    setSelectedTrust((current) =>
+      current.includes(scope) ? current.filter((item) => item !== scope) : [...current, scope],
+    );
+  };
+
   const hasUntrusted =
     Boolean(data?.skills.some((s) => !s.trusted)) || Boolean(data?.plugins.some((p) => !p.trusted));
+  const trustedScopes = data?.trusted_scopes ?? [];
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
       <div className="spread wrap">
         <small>管理 `SKILL.md` 技能、声明式 Plugin 扩展包（v1）与工作区信任授权。</small>
-        <button className="btn-edge" disabled={loading || busy} onClick={() => void load()}>
+        <button className="btn-edge" disabled={loading || busy || !workspace.trim()} onClick={() => void load()}>
           <RefreshCw size={14} /> 刷新
         </button>
+      </div>
+
+      <div className="box" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+        <strong>当前管理工作区</strong>
+        <input
+          className="field-input mono"
+          value={workspace}
+          onChange={(e) => setWorkspace(e.target.value)}
+          placeholder="输入目标工作区路径（不会默认使用服务启动目录）"
+        />
+        <small>列表、安装、启停与信任操作都使用上面这个工作区。</small>
       </div>
 
       {error ? (
@@ -79,25 +138,71 @@ export function ExtensionsSettings({ mcpSdkInstalled, onChanged }: ExtensionsSet
         </div>
       ) : null}
 
-      {hasUntrusted && data ? (
-        <div className="box spread wrap" style={{ borderColor: "var(--amber)", gap: 10 }}>
-          <div className="row" style={{ gap: 8 }}>
-            <ShieldAlert size={16} style={{ color: "var(--amber)", flexShrink: 0 }} />
-            <small>
-              检测到当前工作区 <span className="mono">{data.workspace}</span> 存在未授权的 Skill 或 Plugin，已默认拦截。
-            </small>
+      {!workspace.trim() ? (
+        <div className="box"><small>请先选择或输入工作区，再管理扩展。</small></div>
+      ) : null}
+
+      {data ? (
+        <div className="box" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+          <div className="spread wrap">
+            <strong>工作区信任（按范围授权）</strong>
+            <span className="tag mono">{data.workspace}</span>
           </div>
-          <button
-            className="btn-edge"
-            disabled={busy}
-            onClick={() =>
-              void runAction(async () => {
-                await api.grantTrust(data.workspace, "Authorized skills & plugins from Workbench");
-              }, "已授权当前工作区扩展权限")
-            }
-          >
-            信任当前工作区
-          </button>
+          <div className="row wrap" style={{ gap: 8 }}>
+            {trustedScopes.length === 0 ? <small>当前未授权任何扩展范围。</small> : null}
+            {trustedScopes.map((scope) => (
+              <span key={scope} className="tag">
+                {trustScopeLabel(scope)}
+                <button
+                  className="btn-icon"
+                  title={`撤销 ${trustScopeLabel(scope)} 信任`}
+                  disabled={busy}
+                  onClick={() =>
+                    void runAction(async () => {
+                      await api.revokeTrust(workspace.trim(), scope);
+                    }, `已撤销 ${trustScopeLabel(scope)} 信任`)
+                  }
+                >
+                  ×
+                </button>
+              </span>
+            ))}
+          </div>
+          <div className="row wrap" style={{ gap: 10 }}>
+            {(["skills", "plugins"] as ExtensionTrustScope[]).map((scope) => (
+              <label key={scope} className="row" style={{ gap: 6, cursor: "pointer" }}>
+                <input
+                  type="checkbox"
+                  checked={selectedTrust.includes(scope)}
+                  onChange={() => toggleTrustScope(scope)}
+                />
+                <span>{trustScopeLabel(scope)}</span>
+              </label>
+            ))}
+            <button
+              className="btn-edge"
+              disabled={busy || selectedTrust.length === 0}
+              onClick={() =>
+                void runAction(async () => {
+                  await api.grantExtensionTrust(
+                    workspace.trim(),
+                    selectedTrust,
+                    "Authorized selected extension scopes from Workbench",
+                  );
+                  setSelectedTrust([]);
+                }, "已授权所选扩展范围（不会改动其他范围的授权）")
+              }
+            >
+              授权所选范围
+            </button>
+          </div>
+          <small>只授予明确勾选的 Skills / Plugins 范围；不会隐式授予 config、models 或 mcp 权限。</small>
+          {hasUntrusted ? (
+            <div className="row wrap" style={{ borderColor: "var(--amber)", gap: 8 }}>
+              <ShieldAlert size={16} style={{ color: "var(--amber)", flexShrink: 0 }} />
+              <small>检测到当前工作区存在未授权的 Skill 或 Plugin，已默认拦截。</small>
+            </div>
+          ) : null}
         </div>
       ) : null}
 
@@ -140,6 +245,11 @@ export function ExtensionsSettings({ mcpSdkInstalled, onChanged }: ExtensionsSet
                     </div>
                     {sk.description ? <small>{sk.description}</small> : null}
                     <small className="mono muted" style={{ overflowWrap: "anywhere" }}>{sk.skill_file}</small>
+                    {sk.conflicts && sk.conflicts.length > 0 ? (
+                      <small style={{ color: "var(--amber)" }}>
+                        同名冲突：{sk.conflicts.map((c) => `${sourceLabel(c.source)}${c.trusted ? "" : "（未信任）"}`).join("、")}；当前生效版本为 {sourceLabel(sk.source)}。
+                      </small>
+                    ) : null}
                   </div>
                   <div className="row" style={{ gap: 6 }}>
                     <button
@@ -147,7 +257,7 @@ export function ExtensionsSettings({ mcpSdkInstalled, onChanged }: ExtensionsSet
                       disabled={busy}
                       onClick={() =>
                         void runAction(async () => {
-                          await api.toggleSkill(sk.name, !sk.enabled);
+                          await api.toggleSkill(sk.name, !sk.enabled, workspace.trim());
                         }, sk.enabled ? `已停用 Skill ${sk.name}` : `已启用 Skill ${sk.name}`)
                       }
                     >
@@ -160,7 +270,7 @@ export function ExtensionsSettings({ mcpSdkInstalled, onChanged }: ExtensionsSet
                         disabled={busy}
                         onClick={() =>
                           void runAction(async () => {
-                            await api.removeSkill(sk.name);
+                            await api.removeSkill(sk.name, workspace.trim());
                           }, `已移除 Skill ${sk.name}`)
                         }
                       >
@@ -179,10 +289,11 @@ export function ExtensionsSettings({ mcpSdkInstalled, onChanged }: ExtensionsSet
           style={{ gap: 8, marginTop: 4 }}
           onSubmit={(e) => {
             e.preventDefault();
-            if (!skillPath.trim()) return;
+            if (!skillPath.trim() || !workspace.trim()) return;
             void runAction(async () => {
-              await api.installSkill(skillPath.trim(), true);
-              setSkillPath("");
+              const installed = await installWithConfirm("skill", skillPath.trim());
+              if (installed) setSkillPath("");
+              return installed;
             }, "已安装本地 Skill");
           }}
         >
@@ -193,7 +304,7 @@ export function ExtensionsSettings({ mcpSdkInstalled, onChanged }: ExtensionsSet
             value={skillPath}
             onChange={(e) => setSkillPath(e.target.value)}
           />
-          <button className="btn-edge" type="submit" disabled={busy || !skillPath.trim()}>
+          <button className="btn-edge" type="submit" disabled={busy || !skillPath.trim() || !workspace.trim()}>
             <FolderPlus size={14} /> 安装 Skill
           </button>
         </form>
@@ -241,6 +352,18 @@ export function ExtensionsSettings({ mcpSdkInstalled, onChanged }: ExtensionsSet
                     <small className="mono muted">
                       skills={pl.skills_dirs.length} · rules={pl.rule_files.length} · mcp={pl.mcp_server_names.length}
                     </small>
+                    {pl.mcp_server_names.length > 0 ? (
+                      <small className="muted">
+                        MCP 声明 {pl.mcp_server_names.length} · 已启用{" "}
+                        {Object.values(pl.mcp_server_states ?? {}).filter((state) => state.enabled).length} ·
+                        可调用 0（本轮仅声明，不代表已连接）
+                      </small>
+                    ) : null}
+                    {pl.conflicts && pl.conflicts.length > 0 ? (
+                      <small style={{ color: "var(--amber)" }}>
+                        同名冲突：{pl.conflicts.map((c) => sourceLabel(c.source)).join("、")}；当前生效版本为 {sourceLabel(pl.source)}。
+                      </small>
+                    ) : null}
                     {pl.errors.length > 0 ? (
                       <small style={{ color: "var(--red)" }}>{pl.errors.join("; ")}</small>
                     ) : null}
@@ -251,7 +374,7 @@ export function ExtensionsSettings({ mcpSdkInstalled, onChanged }: ExtensionsSet
                       disabled={busy}
                       onClick={() =>
                         void runAction(async () => {
-                          await api.togglePlugin(pl.name, !pl.enabled);
+                          await api.togglePlugin(pl.name, !pl.enabled, workspace.trim());
                         }, pl.enabled ? `已停用插件 ${pl.name}` : `已启用插件 ${pl.name}`)
                       }
                     >
@@ -264,7 +387,7 @@ export function ExtensionsSettings({ mcpSdkInstalled, onChanged }: ExtensionsSet
                         disabled={busy}
                         onClick={() =>
                           void runAction(async () => {
-                            await api.removePlugin(pl.name);
+                            await api.removePlugin(pl.name, workspace.trim());
                           }, `已移除插件 ${pl.name}`)
                         }
                       >
@@ -283,10 +406,11 @@ export function ExtensionsSettings({ mcpSdkInstalled, onChanged }: ExtensionsSet
           style={{ gap: 8, marginTop: 4 }}
           onSubmit={(e) => {
             e.preventDefault();
-            if (!pluginPath.trim()) return;
+            if (!pluginPath.trim() || !workspace.trim()) return;
             void runAction(async () => {
-              await api.installPlugin(pluginPath.trim(), true);
-              setPluginPath("");
+              const installed = await installWithConfirm("plugin", pluginPath.trim());
+              if (installed) setPluginPath("");
+              return installed;
             }, "已安装本地声明式插件");
           }}
         >
@@ -297,20 +421,23 @@ export function ExtensionsSettings({ mcpSdkInstalled, onChanged }: ExtensionsSet
             value={pluginPath}
             onChange={(e) => setPluginPath(e.target.value)}
           />
-          <button className="btn-edge" type="submit" disabled={busy || !pluginPath.trim()}>
+          <button className="btn-edge" type="submit" disabled={busy || !pluginPath.trim() || !workspace.trim()}>
             <FolderPlus size={14} /> 安装插件
           </button>
         </form>
       </div>
 
-      {/* MCP SDK status (runtime lands in PR #13) */}
+      {/* MCP: declared / enabled / callable are deliberately separate. */}
       <div className="box extension-info">
         <div className="spread">
-          <strong>MCP SDK（可选依赖）</strong>
-          <span>{mcpSdkInstalled == null ? "暂无检测结果" : mcpSdkInstalled ? "已安装" : "未安装"}</span>
+          <strong>MCP（声明式元数据）</strong>
+          <span>
+            {mcpSdkInstalled == null ? "SDK 状态暂无" : mcpSdkInstalled ? "SDK 已安装" : "SDK 未安装"}
+          </span>
         </div>
         <small>
-          声明式插件中的 `mcp_servers` 清单已支持校验与展示；MCP 工具运行时连接将在下一阶段（PR #13）接入。
+          已声明 {data?.mcp?.declared_count ?? 0} · 已启用 {data?.mcp?.enabled_count ?? 0} ·
+          可调用 {data?.mcp?.callable_count ?? 0}。本轮只提供声明式元数据，未实现 MCP Runtime，因此“已声明/已启用”不等于“可调用”。
         </small>
       </div>
     </div>

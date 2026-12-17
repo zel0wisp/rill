@@ -23,6 +23,7 @@ export type SettingsSection = typeof sections[number][0];
 interface SettingsPageProps {
   initialSection: SettingsSection;
   onClose: () => void;
+  workspace?: string;
   doctor: DoctorResponse | null;
   toast: string;
   prefs: UiPrefs;
@@ -36,7 +37,7 @@ interface SettingsPageProps {
 }
 
 export function SettingsPage({
-  initialSection, onClose, doctor, toast,
+  initialSection, onClose, workspace, doctor, toast,
   prefs,
   onChangePrefs,
   models,
@@ -76,7 +77,11 @@ export function SettingsPage({
           <div className="settings-content" ref={content}>
             <h2>{sections.find(([id]) => id === section)?.[1]}</h2>
             {section === "extensions" && (
-              <ExtensionsSettings mcpSdkInstalled={sdk} onChanged={onModelsChanged} />
+              <ExtensionsSettings
+                initialWorkspace={workspace ?? ""}
+                mcpSdkInstalled={sdk}
+                onChanged={onModelsChanged}
+              />
             )}
             {section === "colors" && <ColorPreferences prefs={prefs} onChange={onChangePrefs} />}
             <section hidden={section !== "general"}>

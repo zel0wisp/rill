@@ -490,6 +490,13 @@ export function App() {
     }
   };
 
+  const settingsWorkspace =
+    page === "tasks" && selectedTaskId && snapshot?.task.task_id === selectedTaskId
+      ? snapshot.task.workdir
+      : page === "new"
+        ? draft.workdir.trim()
+        : "";
+
   return (
     <div className="shell">
       <Sidebar
@@ -602,8 +609,8 @@ export function App() {
                 const d = await api.doctor(ws);
                 setDoctor(d);
               }}
-              onGrantTrust={async (ws, note) => {
-                await api.grantTrust(ws, note);
+              onGrantTrust={async (ws, note, scopes) => {
+                await api.grantTrust(ws, note, scopes);
                 toast("已授予工作区信任");
                 await refreshGlobal();
               }}
@@ -620,6 +627,7 @@ export function App() {
             <SettingsPage
               initialSection={settings}
               onClose={() => setSettings(null)}
+              workspace={settingsWorkspace}
               doctor={doctor}
               toast={toastMsg}
               prefs={prefs}

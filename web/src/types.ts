@@ -264,6 +264,7 @@ export interface ResolvedConfigResponse {
   values: Record<string, unknown>;
   sources: Record<string, string>;
   workspace_trusted: boolean;
+  workspace_trust_scopes?: string[];
   blocked_workspace_keys: string[];
 }
 
@@ -278,8 +279,27 @@ export interface SkillInfoPublic {
   trusted: boolean;
   active: boolean;
   blocked_reason: string;
+  source_priority?: number;
+  effective?: boolean;
+  shadowed_by?: string;
+  conflicts?: {
+    name: string;
+    description: string;
+    source: string;
+    source_priority?: number;
+    plugin?: string | null;
+    skill_dir: string;
+    skill_file: string;
+    trusted: boolean;
+    enabled: boolean;
+    active: boolean;
+    effective: boolean;
+    blocked_reason: string;
+  }[];
   content?: string;
 }
+
+export type ExtensionTrustScope = "skills" | "plugins";
 
 export interface PluginInfoPublic {
   name: string;
@@ -297,15 +317,50 @@ export interface PluginInfoPublic {
   active: boolean;
   blocked_reason: string;
   errors: string[];
+  source_priority?: number;
+  effective?: boolean;
+  shadowed_by?: string;
+  conflicts?: {
+    name: string;
+    version: string;
+    source: string;
+    source_priority?: number;
+    root_dir: string;
+    trusted: boolean;
+    enabled: boolean;
+    active: boolean;
+    effective: boolean;
+    blocked_reason: string;
+    errors: string[];
+  }[];
+  mcp_server_states?: Record<string, { declared: boolean; enabled: boolean; callable: boolean }>;
 }
 
 export interface ExtensionsListResponse {
   workspace: string;
+  trusted_scopes?: string[];
   trusted_skills: boolean;
   trusted_plugins: boolean;
   trusted_mcp: boolean;
+  mcp?: {
+    declared_count: number;
+    enabled_count: number;
+    callable_count: number;
+    runtime_available: boolean;
+  };
   skills: SkillInfoPublic[];
+  skill_entries?: SkillInfoPublic[];
   plugins: PluginInfoPublic[];
+  plugin_entries?: PluginInfoPublic[];
+  rule_report?: {
+    budget_chars: number;
+    per_file_budget_chars: number;
+    total_injected_chars: number;
+    included_count: number;
+    truncated_count: number;
+    guidance_skipped_count: number;
+    rules: unknown[];
+  };
 }
 
 export interface DoctorCheck {

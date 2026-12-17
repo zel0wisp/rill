@@ -11,9 +11,13 @@ via `rill config trust --workspace <dir> --scope plugins`.
 """
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import re
 import shutil
+import time
+import uuid
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
@@ -28,6 +32,44 @@ from rill.config.settings import (
 _EXT_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 MAX_RULE_FILE_CHARS = 8_000
 MAX_TOTAL_RULES_CHARS = 24_000
+
+# Source precedence for Skills and Plugins.  The user's explicit global choice
+# always wins; a trusted workspace is more specific than plugin bundles.  All
+# lower-priority discoveries are retained as conflict records instead of being
+# silently discarded.
+SOURCE_PRIORITY: dict[str, int] = {"plugin": 1, "workspace": 2, "user": 3}
+
+
+class ExtensionConflictError(ValueError):
+    """Raised when an installation would replace an existing extension without confirmation."""
+
+
+def extension_source_priority(source: str) -> int:
+    normalized = str(source or "").strip().lower()
+    if normalized.startswith("plugin:"):
+        return SOURCE_PRIORITY["plugin"]
+    return SOURCE_PRIORITY.get(normalized, 0)
+
+
+def _env_int(name: str, default: int, *, minimum: int = 1) -> int:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        return max(minimum, int(raw))
+    except ValueError:
+        return default
+
+
+def _workspace_key(workspace: Path | None) -> str:
+    if workspace is None:
+        return "*"
+    return str(Path(workspace).expanduser().resolve())
+
+
+def _entry_key(name: str, source: str, plugin: str | None = None) -> str:
+    """Stable state key that distinguishes name, source, and owning plugin."""
+    return f"{source}|{plugin or ''}|{name}"
 
 
 def validate_extension_name(name: str, *, kind: str = "extension") -> str:
@@ -76,22 +118,175 @@ def _safe_copy_tree(src_root: Path, dst_root: Path) -> None:
             shutil.copy2(item, dest)
 
 
+def _remove_path(path: Path) -> None:
+    if path.is_symlink() or path.is_file():
+        path.unlink(missing_ok=True)
+    elif path.is_dir():
+        shutil.rmtree(path)
+
+
+def _tree_digest(root: Path) -> dict[str, str]:
+    """Return a content-integrity manifest for a copied extension tree."""
+    base = root.resolve()
+    manifest: dict[str, str] = {}
+    for item in sorted(base.rglob("*")):
+        rel = item.relative_to(base).as_posix()
+        if item.is_file():
+            digest = hashlib.sha256()
+            with item.open("rb") as fh:
+                for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                    digest.update(chunk)
+            manifest[rel] = digest.hexdigest()
+        elif item.is_dir():
+            manifest[rel + "/"] = ""
+    return manifest
+
+
+def _atomic_install_tree(
+    src_root: Path,
+    dst_root: Path,
+    *,
+    validator: Any,
+) -> None:
+    """Copy into a sibling temp directory, verify, then swap the destination.
+
+    The previous installation remains in place until both the copy and the
+    integrity/validator checks succeed, so a failed update never destroys it.
+    """
+    src = src_root.resolve()
+    dst = dst_root.resolve()
+    parent = dst.parent
+    parent.mkdir(parents=True, exist_ok=True)
+    tmp = parent / f".{dst.name}.install-{uuid.uuid4().hex}"
+    backup = parent / f".{dst.name}.backup-{uuid.uuid4().hex}"
+    try:
+        _safe_copy_tree(src, tmp)
+        if _tree_digest(src) != _tree_digest(tmp):
+            raise ValueError("Extension integrity check failed after copy")
+        validator(tmp)
+        if dst.exists():
+            dst.rename(backup)
+        tmp.rename(dst)
+    except Exception:
+        _remove_path(tmp)
+        if backup.exists() and not dst.exists():
+            try:
+                backup.rename(dst)
+            except OSError:
+                pass
+        raise
+    else:
+        if backup.exists():
+            _remove_path(backup)
+
+
 def _load_extensions_state(home: Path) -> dict[str, Any]:
     data = _load_json_dict(home / "extensions.json")
     disabled_plugins = data.get("disabled_plugins")
     disabled_skills = data.get("disabled_skills")
+    def _norm_scoped(raw: Any) -> dict[str, dict[str, bool]]:
+        if not isinstance(raw, dict):
+            return {}
+        out: dict[str, dict[str, bool]] = {}
+        for scope, entries in raw.items():
+            if isinstance(entries, list):
+                out[str(scope)] = {str(x): True for x in entries if isinstance(x, str)}
+            elif isinstance(entries, dict):
+                bucket = {str(k): bool(v) for k, v in entries.items() if isinstance(v, bool) and v}
+                if bucket:
+                    out[str(scope)] = bucket
+        return out
     return {
+        "version": 2,
         "disabled_plugins": sorted({str(x) for x in disabled_plugins if isinstance(x, str)})
         if isinstance(disabled_plugins, list)
         else [],
         "disabled_skills": sorted({str(x) for x in disabled_skills if isinstance(x, str)})
         if isinstance(disabled_skills, list)
         else [],
+        "disabled_scoped_skills": _norm_scoped(data.get("disabled_scoped_skills")),
+        "disabled_scoped_plugins": _norm_scoped(data.get("disabled_scoped_plugins")),
     }
 
 
 def _save_extensions_state(home: Path, state: dict[str, Any]) -> None:
+    state["version"] = 2
     _atomic_write_json(home / "extensions.json", state)
+
+
+def _is_disabled_in_state(
+    state: dict[str, Any],
+    kind: str,
+    workspace: Path | None,
+    name: str,
+    source: str,
+    plugin: str | None = None,
+) -> bool:
+    legacy_key = f"disabled_{kind}s"
+    if name in (state.get(legacy_key) or []):
+        return True
+    entry_key = _entry_key(name, source, plugin)
+    scoped = state.get(f"disabled_scoped_{kind}s") or {}
+    keys = ([_workspace_key(workspace)] if workspace is not None else []) + ["*"]
+    return any(bool((scoped.get(key) or {}).get(entry_key)) for key in keys)
+
+
+def _set_disabled_in_state(
+    state: dict[str, Any],
+    kind: str,
+    workspace_key: str,
+    name: str,
+    source: str,
+    plugin: str | None,
+    disabled: bool,
+) -> None:
+    scoped = state.setdefault(f"disabled_scoped_{kind}s", {})
+    bucket = scoped.setdefault(workspace_key, {})
+    entry_key = _entry_key(name, source, plugin)
+    if disabled:
+        bucket[entry_key] = True
+    else:
+        bucket.pop(entry_key, None)
+        if not bucket:
+            scoped.pop(workspace_key, None)
+
+
+def _prune_disabled_entries(
+    home: Path,
+    kind: str,
+    name: str,
+    *,
+    source: str | None = None,
+    plugin: str | None = None,
+) -> None:
+    state = _load_extensions_state(home)
+    legacy_key = f"disabled_{kind}s"
+    if source is None:
+        state[legacy_key] = [x for x in state.get(legacy_key, []) if x != name]
+    else:
+        # Preserve legacy global disables for other sources; only remove a
+        # legacy entry when removing the source that globally disabled it.
+        if source == "user":
+            state[legacy_key] = [x for x in state.get(legacy_key, []) if x != name]
+    scoped_key = f"disabled_scoped_{kind}s"
+    scoped = state.get(scoped_key) or {}
+    for scope, entries in list(scoped.items()):
+        for key in list(entries):
+            parts = key.split("|")
+            if len(parts) != 3:
+                continue
+            key_source, key_plugin, key_name = parts
+            if key_name != name:
+                continue
+            if source is not None and key_source != source:
+                continue
+            if plugin is not None and key_plugin != (plugin or ""):
+                continue
+            entries.pop(key, None)
+        if not entries:
+            scoped.pop(scope, None)
+    state[scoped_key] = scoped
+    _save_extensions_state(home, state)
 
 
 @dataclass
@@ -111,14 +306,38 @@ class PluginInfo:
     active: bool = True
     blocked_reason: str = ""
     errors: list[str] = field(default_factory=list)
+    source_priority: int = 0
+    effective: bool = True
+    shadowed_by: str = ""
+    conflicts: list[dict[str, Any]] = field(default_factory=list)
+    rule_specs: list[dict[str, Any]] = field(default_factory=list)
 
     @property
     def mcp_server_names(self) -> list[str]:
         return sorted(self.mcp_servers.keys())
 
+    @property
+    def mcp_server_states(self) -> dict[str, dict[str, bool]]:
+        """MCP runtime is intentionally not implemented in PR #12.
+
+        `declared` comes from plugin.json; `enabled` means the declarative
+        plugin is active; `callable` is always false until an MCP runtime is
+        attached.  Keeping these three states separate prevents UI/docs from
+        implying that metadata is already executable.
+        """
+        return {
+            name: {
+                "declared": True,
+                "enabled": bool(self.active),
+                "callable": False,
+            }
+            for name in self.mcp_server_names
+        }
+
     def to_public_dict(self) -> dict[str, Any]:
         d = asdict(self)
         d["mcp_server_names"] = self.mcp_server_names
+        d["mcp_server_states"] = self.mcp_server_states
         return d
 
 
@@ -154,7 +373,7 @@ def parse_plugin_manifest(plugin_dir: Path, *, source: str, trusted: bool, enabl
     else:
         errors.append("plugin.json `skills` must be a list of relative paths")
 
-    rule_files: list[str] = []
+    rule_specs: list[dict[str, Any]] = []
     raw_rules = raw.get("rules")
     if raw_rules is None:
         default_rules = plugin_dir / "rules"
@@ -163,21 +382,34 @@ def parse_plugin_manifest(plugin_dir: Path, *, source: str, trusted: bool, enabl
                 if md.is_file():
                     try:
                         resolved = _resolve_contained(plugin_dir, str(md.relative_to(plugin_dir)), label="rule file")
-                        rule_files.append(str(resolved))
+                        rule_specs.append({"path": str(resolved), "kind": "constraint"})
                     except ValueError as exc:
                         errors.append(str(exc))
     elif isinstance(raw_rules, list):
-        for rel in raw_rules:
+        for entry in raw_rules:
+            if isinstance(entry, str):
+                rel = entry
+                kind = "constraint"
+            elif isinstance(entry, dict):
+                rel = str(entry.get("path") or entry.get("file") or "")
+                kind = str(entry.get("kind") or "constraint").strip().lower()
+                if kind not in ("constraint", "guidance"):
+                    errors.append(f"rule kind must be 'constraint' or 'guidance', got {kind!r}")
+                    continue
+            else:
+                errors.append("plugin.json `rules` entries must be paths or {path, kind} objects")
+                continue
             try:
                 resolved = _resolve_contained(plugin_dir, str(rel), label="rule file")
                 if resolved.is_file():
-                    rule_files.append(str(resolved))
+                    rule_specs.append({"path": str(resolved), "kind": kind})
                 else:
                     errors.append(f"rule file not found: {rel}")
             except ValueError as exc:
                 errors.append(str(exc))
     else:
         errors.append("plugin.json `rules` must be a list of relative file paths")
+    rule_files = [str(spec["path"]) for spec in rule_specs]
 
     mcp_servers: dict[str, dict[str, Any]] = {}
     raw_mcp = raw.get("mcp_servers")
@@ -221,22 +453,41 @@ def parse_plugin_manifest(plugin_dir: Path, *, source: str, trusted: bool, enabl
         active=active,
         blocked_reason=blocked_reason,
         errors=errors,
+        source_priority=extension_source_priority(source),
+        rule_specs=rule_specs,
     )
 
 
 class PluginRegistry:
     """Discovers, validates, enables/disables, and installs declarative plugins."""
 
-    def __init__(self, *, home: Path | None = None, workspace: Path | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        home: Path | None = None,
+        workspace: Path | None = None,
+        max_rule_file_chars: int | None = None,
+        max_total_rules_chars: int | None = None,
+    ) -> None:
         self.home = Path(home) if home is not None else get_rill_home()
         self.workspace = Path(workspace).expanduser().resolve() if workspace is not None else None
         self.trust_store = TrustStore(self.home / "trust.json")
+        self.max_rule_file_chars = (
+            int(max_rule_file_chars)
+            if max_rule_file_chars is not None
+            else _env_int("RILL_PLUGIN_RULE_MAX_CHARS", MAX_RULE_FILE_CHARS)
+        )
+        self.max_total_rules_chars = (
+            int(max_total_rules_chars)
+            if max_total_rules_chars is not None
+            else _env_int("RILL_PLUGIN_RULES_TOTAL_MAX_CHARS", MAX_TOTAL_RULES_CHARS)
+        )
 
     @property
     def user_plugins_dir(self) -> Path:
         return self.home / "plugins"
 
-    def _scan_dir(self, base: Path, *, source: str, trusted: bool, disabled: set[str]) -> list[PluginInfo]:
+    def _scan_dir(self, base: Path, *, source: str, trusted: bool) -> list[PluginInfo]:
         if not base.is_dir():
             return []
         found: list[PluginInfo] = []
@@ -250,9 +501,8 @@ class PluginRegistry:
                 raw_name = json.loads(manifest.read_text(encoding="utf-8")).get("name") or entry.name
             except (OSError, json.JSONDecodeError, AttributeError):
                 raw_name = entry.name
-            enabled = str(raw_name) not in disabled and entry.name not in disabled
             try:
-                info = parse_plugin_manifest(entry, source=source, trusted=trusted, enabled=enabled)
+                info = parse_plugin_manifest(entry, source=source, trusted=trusted, enabled=True)
             except Exception as exc:
                 info = PluginInfo(
                     name=str(raw_name),
@@ -261,34 +511,92 @@ class PluginRegistry:
                     source=source,
                     root_dir=str(entry.resolve()),
                     manifest_path=str(manifest.resolve()),
-                    enabled=enabled,
+                    enabled=True,
                     trusted=trusted,
                     active=False,
                     blocked_reason="invalid_manifest" if trusted else "untrusted_workspace",
                     errors=[str(exc)],
+                    source_priority=extension_source_priority(source),
                 )
             found.append(info)
         return found
 
-    def list_plugins(self, *, include_untrusted: bool = True) -> list[PluginInfo]:
-        state = _load_extensions_state(self.home)
-        disabled = set(state["disabled_plugins"])
-        by_name: dict[str, PluginInfo] = {}
+    @staticmethod
+    def _conflict_record(plugin: PluginInfo) -> dict[str, Any]:
+        return {
+            "name": plugin.name,
+            "version": plugin.version,
+            "source": plugin.source,
+            "source_priority": plugin.source_priority,
+            "root_dir": plugin.root_dir,
+            "trusted": plugin.trusted,
+            "enabled": plugin.enabled,
+            "active": plugin.active,
+            "effective": plugin.effective,
+            "blocked_reason": plugin.blocked_reason,
+            "errors": list(plugin.errors),
+        }
 
-        for p in self._scan_dir(self.user_plugins_dir, source="user", trusted=True, disabled=disabled):
-            by_name[p.name] = p
+    def _apply_state(self, plug: PluginInfo, state: dict[str, Any]) -> None:
+        plug.enabled = not _is_disabled_in_state(
+            state, "plugin", self.workspace, plug.name, plug.source
+        )
+        plug.active = bool(plug.trusted and plug.enabled and not plug.errors)
+        if not plug.trusted:
+            plug.blocked_reason = "untrusted_workspace"
+        elif not plug.enabled:
+            plug.blocked_reason = "disabled"
+        elif plug.errors:
+            plug.blocked_reason = "invalid_manifest"
+        else:
+            plug.blocked_reason = ""
+
+    def _discover_plugins(self, *, include_untrusted: bool = True) -> list[PluginInfo]:
+        state = _load_extensions_state(self.home)
+        entries: list[PluginInfo] = []
+        for p in self._scan_dir(self.user_plugins_dir, source="user", trusted=True):
+            self._apply_state(p, state)
+            entries.append(p)
 
         if self.workspace is not None:
             ws_dir = self.workspace / ".rill" / "plugins"
             ws_trusted = self.trust_store.is_trusted(self.workspace, "plugins")
             if ws_trusted or include_untrusted:
-                for p in self._scan_dir(ws_dir, source="workspace", trusted=ws_trusted, disabled=disabled):
-                    # Trusted workspace plugins override user plugins of the same name;
-                    # untrusted workspace plugins never shadow an active user plugin.
-                    if p.trusted or p.name not in by_name:
-                        by_name[p.name] = p
+                for p in self._scan_dir(ws_dir, source="workspace", trusted=ws_trusted):
+                    self._apply_state(p, state)
+                    if include_untrusted or p.trusted:
+                        entries.append(p)
 
-        return sorted(by_name.values(), key=lambda x: x.name.lower())
+        by_name: dict[str, list[PluginInfo]] = {}
+        for p in entries:
+            by_name.setdefault(p.name, []).append(p)
+        for group in by_name.values():
+            trusted = [p for p in group if p.trusted]
+            pool = trusted or group
+            winner = sorted(pool, key=lambda p: (-p.source_priority, p.source, p.root_dir))[0]
+            for p in group:
+                if p is winner:
+                    p.effective = True
+                    p.shadowed_by = ""
+                    p.conflicts = [self._conflict_record(other) for other in group if other is not p]
+                else:
+                    p.effective = False
+                    p.active = False
+                    p.shadowed_by = winner.source
+                    p.conflicts = []
+                    if not p.blocked_reason:
+                        p.blocked_reason = "shadowed"
+        return entries
+
+    def list_plugins(self, *, include_untrusted: bool = True) -> list[PluginInfo]:
+        effective = [
+            p for p in self._discover_plugins(include_untrusted=include_untrusted) if p.effective
+        ]
+        return sorted(effective, key=lambda x: x.name.lower())
+
+    def list_plugin_entries(self, *, include_untrusted: bool = True) -> list[PluginInfo]:
+        entries = self._discover_plugins(include_untrusted=include_untrusted)
+        return sorted(entries, key=lambda x: (x.name.lower(), -x.source_priority, x.source))
 
     def get(self, name: str, *, include_untrusted: bool = True) -> PluginInfo | None:
         for p in self.list_plugins(include_untrusted=include_untrusted):
@@ -296,17 +604,31 @@ class PluginRegistry:
                 return p
         return None
 
-    def set_enabled(self, name: str, *, enabled: bool) -> PluginInfo:
-        plug = self.get(name, include_untrusted=True)
-        if plug is None:
+    def set_enabled(
+        self,
+        name: str,
+        *,
+        enabled: bool,
+        source: str | None = None,
+        global_scope: bool = False,
+    ) -> PluginInfo:
+        entries = self._discover_plugins(include_untrusted=True)
+        matches = [p for p in entries if p.name == name and (source is None or p.source == source)]
+        if source is None:
+            matches = [p for p in matches if p.effective]
+        if not matches:
             raise KeyError(f"Unknown plugin: {name!r}")
+        plug = matches[0]
         state = _load_extensions_state(self.home)
-        disabled = set(state["disabled_plugins"])
-        if enabled:
-            disabled.discard(plug.name)
+        if global_scope:
+            scope_key = "*"
+        elif self.workspace is not None:
+            scope_key = _workspace_key(self.workspace)
         else:
-            disabled.add(plug.name)
-        state["disabled_plugins"] = sorted(disabled)
+            scope_key = "*"
+        _set_disabled_in_state(
+            state, "plugin", scope_key, plug.name, plug.source, None, not enabled
+        )
         _save_extensions_state(self.home, state)
         updated = self.get(plug.name, include_untrusted=True)
         assert updated is not None
@@ -330,11 +652,18 @@ class PluginRegistry:
         except ValueError as exc:
             raise ValueError(f"Unsafe plugin destination for {parsed.name!r}") from exc
         if dest.exists() and not overwrite:
-            raise ValueError(f"Plugin {parsed.name!r} is already installed (pass overwrite=True to replace).")
+            raise ExtensionConflictError(
+                f"Plugin {parsed.name!r} is already installed (pass overwrite=True to replace)."
+            )
         if dest == src:
             return parsed
 
-        _safe_copy_tree(src, dest)
+        def _validate(tmp: Path) -> None:
+            checked = parse_plugin_manifest(tmp, source="user", trusted=True, enabled=True)
+            if checked.errors:
+                raise ValueError("Invalid plugin manifest: " + "; ".join(checked.errors))
+
+        _atomic_install_tree(src, dest, validator=_validate)
         installed = self.get(parsed.name, include_untrusted=True)
         assert installed is not None
         return installed
@@ -359,42 +688,105 @@ class PluginRegistry:
                 shutil.rmtree(entry)
                 removed = True
         if removed:
-            state = _load_extensions_state(self.home)
-            if valid in state["disabled_plugins"]:
-                state["disabled_plugins"] = [x for x in state["disabled_plugins"] if x != valid]
-                _save_extensions_state(self.home, state)
+            _prune_disabled_entries(self.home, "plugin", valid, source="user")
         return removed
 
-    def collect_active_rules(self) -> list[dict[str, str]]:
-        """Read rule Markdown snippets from all active plugins within safe size budgets."""
-        rules: list[dict[str, str]] = []
+    def _evaluate_rules(self) -> list[dict[str, Any]]:
+        """Return a complete, observable rule-injection report.
+
+        Only `constraint` rules are eligible for the always-on system prompt.
+        `guidance` rules are intentionally excluded: non-essential operational
+        advice belongs in an on-demand Skill, not in every request.
+        """
+        rules: list[dict[str, Any]] = []
         total_chars = 0
-        for plug in self.list_plugins(include_untrusted=False):
-            if not plug.active:
-                continue
-            for rpath_str in plug.rule_files:
+        plugins = sorted(
+            [p for p in self.list_plugins(include_untrusted=False) if p.active],
+            key=lambda p: (-p.source_priority, p.name),
+        )
+        for plug in plugins:
+            specs = plug.rule_specs or [
+                {"path": p, "kind": "constraint"} for p in plug.rule_files
+            ]
+            for spec in specs:
+                rpath_str = str(spec.get("path") or "")
+                kind = str(spec.get("kind") or "constraint")
                 rpath = Path(rpath_str)
+                record: dict[str, Any] = {
+                    "plugin": plug.name,
+                    "source": plug.source,
+                    "source_priority": plug.source_priority,
+                    "file": rpath.name,
+                    "path": str(rpath),
+                    "kind": kind,
+                    "original_chars": 0,
+                    "injected_chars": 0,
+                    "truncated": False,
+                    "included": False,
+                    "reason": "",
+                }
                 if not rpath.is_file():
+                    record["reason"] = "missing_file"
+                    rules.append(record)
                     continue
                 content = rpath.read_text(encoding="utf-8", errors="replace").strip()
                 if not content:
+                    record["reason"] = "empty"
+                    rules.append(record)
                     continue
-                if len(content) > MAX_RULE_FILE_CHARS:
-                    content = content[:MAX_RULE_FILE_CHARS] + "\n... [truncated]"
-                remaining = MAX_TOTAL_RULES_CHARS - total_chars
+                record["original_chars"] = len(content)
+                if kind != "constraint":
+                    record["reason"] = "guidance_not_injected"
+                    rules.append(record)
+                    continue
+                suffix = "\n... [truncated]"
+                if len(content) > self.max_rule_file_chars:
+                    budget = self.max_rule_file_chars
+                    if budget <= len(suffix):
+                        content = content[: max(0, budget)]
+                    else:
+                        content = content[: budget - len(suffix)] + suffix
+                    record["truncated"] = True
+                remaining = self.max_total_rules_chars - total_chars
                 if remaining <= 0:
-                    break
+                    record["reason"] = "total_budget_exhausted"
+                    record["content"] = ""
+                    rules.append(record)
+                    continue
                 if len(content) > remaining:
-                    content = content[:remaining] + "\n... [truncated]"
+                    if remaining <= len(suffix):
+                        content = content[: max(0, remaining)]
+                    else:
+                        content = content[: remaining - len(suffix)] + suffix
+                    record["truncated"] = True
                 total_chars += len(content)
-                rules.append({
-                    "plugin": plug.name,
-                    "source": plug.source,
-                    "file": rpath.name,
-                    "path": str(rpath),
-                    "content": content,
-                })
+                record["injected_chars"] = len(content)
+                record["included"] = True
+                record["content"] = content
+                rules.append(record)
         return rules
+
+    def collect_active_rules(self) -> list[dict[str, Any]]:
+        """Read injectable constraint rules from active plugins within safe size budgets."""
+        return [r for r in self._evaluate_rules() if r.get("included")]
+
+    def rules_report(self) -> dict[str, Any]:
+        all_rules = self._evaluate_rules()
+        public = [
+            {k: v for k, v in rule.items() if k != "content"}
+            for rule in all_rules
+        ]
+        return {
+            "budget_chars": self.max_total_rules_chars,
+            "per_file_budget_chars": self.max_rule_file_chars,
+            "total_injected_chars": sum(int(r.get("injected_chars") or 0) for r in all_rules),
+            "included_count": sum(1 for r in all_rules if r.get("included")),
+            "truncated_count": sum(1 for r in all_rules if r.get("truncated")),
+            "guidance_skipped_count": sum(
+                1 for r in all_rules if r.get("reason") == "guidance_not_injected"
+            ),
+            "rules": public,
+        }
 
     def render_rules_prompt(self) -> str:
         rules = self.collect_active_rules()

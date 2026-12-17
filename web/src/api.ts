@@ -102,16 +102,34 @@ export const api = {
     });
   },
 
-  grantTrust: (workspace: string, note = "") =>
+  grantTrust: (workspace: string, note = "", scopes?: string[]) =>
     request<{ ok: boolean }>("/api/v1/trust", {
       method: "POST",
-      body: JSON.stringify({ workspace, note }),
+      body: JSON.stringify({ workspace, note, ...(scopes ? { scopes } : {}) }),
     }),
 
-  revokeTrust: (workspace: string) =>
-    request<{ ok: boolean; revoked: boolean }>(`/api/v1/trust?workspace=${encodeURIComponent(workspace)}`, {
+  revokeTrust: (workspace: string, scope?: string) =>
+    request<{ ok: boolean; revoked: boolean; remaining_scopes?: string[] }>(
+      `/api/v1/trust?workspace=${encodeURIComponent(workspace)}${scope ? `&scope=${encodeURIComponent(scope)}` : ""}`, {
       method: "DELETE",
     }),
+
+  listTrust: (workspace?: string) =>
+    request<{ workspace?: string; scopes?: string[]; workspaces?: { workspace: string; scopes: string[]; note?: string }[] }>(
+      `/api/v1/trust${workspace ? `?workspace=${encodeURIComponent(workspace)}` : ""}`,
+    ),
+
+  grantExtensionTrust: (workspace: string, scopes: string[], note = "") =>
+    request<{ ok: boolean; trusted: { workspace: string; scopes: string[] } }>("/api/v1/extensions/trust", {
+      method: "POST",
+      body: JSON.stringify({ workspace, scopes, note }),
+    }),
+
+  revokeExtensionTrust: (workspace: string, scope: string) =>
+    request<{ ok: boolean; revoked: boolean; scopes: string[] }>(
+      `/api/v1/extensions/trust?workspace=${encodeURIComponent(workspace)}&scope=${encodeURIComponent(scope)}`,
+      { method: "DELETE" },
+    ),
 
   listModels: (workspace?: string) => {
     const qs = workspace ? `?workspace=${encodeURIComponent(workspace)}` : "";

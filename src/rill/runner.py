@@ -333,6 +333,59 @@ def _compose_prompt(spec: RunSpec, modules: dict[str, Any]) -> str:
     return base + "\n"
 
 
+def _compose_extensions_prompt(
+    spec: RunSpec,
+    sess_dir: Path,
+    *,
+    docker_side: bool,
+) -> tuple[str, dict[str, Any]]:
+    """Prepare Skills/Plugins prompt, staged resources, and an observability report.
+
+    Local runs keep relative references beside the original SKILL.md.  Docker
+    runs copy the complete skill tree (SKILL.md + references/scripts/templates)
+    into the mounted session so relative links keep the same semantics.
+    """
+    from rill.extensions.plugins import PluginRegistry
+    from rill.extensions.skills import SkillRegistry
+
+    skill_reg = SkillRegistry(home=spec.config_home, workspace=spec.workdir)
+    plug_reg = PluginRegistry(home=spec.config_home, workspace=spec.workdir)
+    ext_dir = sess_dir / "rill_meta" / "extensions"
+    ext_dir.mkdir(parents=True, exist_ok=True)
+    catalog_host_path = ext_dir / "SKILLS.md"
+    skill_stats: dict[str, Any] = {}
+    if docker_side:
+        staged = skill_reg.stage_active_skills(ext_dir / "skills")
+        path_prefix = "/session/rill_meta/extensions"
+        catalog_prompt_path = f"{path_prefix}/SKILLS.md"
+        catalog_prompt = skill_reg.render_catalog_prompt(
+            path_prefix=path_prefix,
+            staged=staged,
+            full_catalog_path=catalog_prompt_path,
+            stats=skill_stats,
+        )
+        skill_reg.write_catalog(catalog_host_path, staged=staged, path_prefix=path_prefix)
+    else:
+        catalog_prompt = skill_reg.render_catalog_prompt(
+            full_catalog_path=str(catalog_host_path),
+            stats=skill_stats,
+        )
+        skill_reg.write_catalog(catalog_host_path)
+    rules_prompt = plug_reg.render_rules_prompt()
+    rules_report = plug_reg.rules_report()
+    report = {
+        "skills": skill_stats,
+        "rules": rules_report,
+        "staged_resources": docker_side,
+        "catalog_file": str(catalog_host_path),
+        "prompt_chars": len(catalog_prompt) + len(rules_prompt),
+    }
+    (ext_dir / "prompt_report.json").write_text(
+        json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8"
+    )
+    return catalog_prompt + rules_prompt, report
+
+
 def _attach_modules(agent: Agent, spec: RunSpec) -> dict[str, Any]:
     ab = spec.features
     modules: dict[str, Any] = {}
@@ -496,6 +549,7 @@ def _run_local(spec: RunSpec) -> dict[str, Any]:
         (sess_dir / "task.md").write_text(spec.task, encoding="utf-8")
 
     agent = Agent(root=sess_dir)
+    agent.extra_env["RILL_ENABLE_EXTENSIONS"] = "1" if spec.enable_extensions else "0"
     agent.event_bus = spec.event_bus
     if spec.cancel_event is not None and spec.cancel_event.is_set():
         agent.cancel()
@@ -625,6 +679,13 @@ def _run_local(spec: RunSpec) -> dict[str, Any]:
         )
         agent.register_tool(team_tool_spec(), build_team_tool_handler(team_manager), team_tool_meta())
     modules = _attach_modules(agent, spec)
+    extension_stats: dict[str, Any] = {}
+    if spec.enable_extensions and spec.extensions_prompt is None:
+        spec.extensions_prompt, extension_stats = _compose_extensions_prompt(
+            spec, sess_dir, docker_side=False
+        )
+    if spec.enable_extensions and spec.extensions_prompt:
+        agent.extra_env["RILL_EXTENSIONS_PROMPT"] = spec.extensions_prompt
     prompt_text = _compose_prompt(spec, modules)
     (sess_dir / "prompt.md").write_text(prompt_text, encoding="utf-8")
     if spec.on_runtime_ready is not None:
@@ -782,6 +843,7 @@ def _run_local(spec: RunSpec) -> dict[str, Any]:
         **({"profile": spec.profile} if spec.profile else {}),
         "session_dir": str(sess_dir),
         "module_stats": mod_stats,
+        "extensions_stats": extension_stats,
         "reply": reply,
     }
 
@@ -804,16 +866,10 @@ def _run_docker(spec: RunSpec) -> dict[str, Any]:
     use_rate_guard = rp.max_concurrency <= 1 or ("bigmodel.cn" in api_base) or ("z.ai" in api_base)
 
     ext_prompt = ""
+    extension_stats: dict[str, Any] = {}
     if spec.enable_extensions:
-        from rill.extensions.plugins import PluginRegistry
-        from rill.extensions.skills import SkillRegistry
-
-        skill_reg = SkillRegistry(home=spec.config_home, workspace=workdir)
-        plug_reg = PluginRegistry(home=spec.config_home, workspace=workdir)
-        staged = skill_reg.stage_active_skills(sess_dir / "rill_meta" / "extensions" / "skills")
-        ext_prompt = (
-            skill_reg.render_catalog_prompt(path_prefix="/session/rill_meta/extensions", staged=staged)
-            + plug_reg.render_rules_prompt()
+        ext_prompt, extension_stats = _compose_extensions_prompt(
+            spec, sess_dir, docker_side=True
         )
 
     src_root = Path(__file__).resolve().parent.parent  # .../src
@@ -986,6 +1042,8 @@ def _run_docker(spec: RunSpec) -> dict[str, Any]:
         res = json.loads(out_json.read_text(encoding="utf-8"))
         res["sandbox"] = f"docker:{spec.docker_image}"
         res["elapsed_s"] = elapsed
+        if extension_stats:
+            res["extensions_stats"] = extension_stats
         return res
     was_cancelled = spec.cancel_event is not None and spec.cancel_event.is_set()
     return {
