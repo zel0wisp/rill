@@ -295,6 +295,7 @@ rill config untrust --workspace ./my-repo
 - **显式信任**：Workbench 扩展页面只授权用户明确勾选的 `skills`/`plugins` 范围，绝不隐式授予 `config`、`models`、`mcp`；授权是增量的，可按范围撤销。
 - **安全安装**：同名安装默认返回 409 冲突，必须由用户确认替换；先在临时目录完成复制与 SHA-256 完整性校验，再原子替换，失败保留原版本。
 - **启停作用域**：启停状态按工作区、来源与所属插件区分；兼容旧 `extensions.json` 名称列表并平滑迁移，一个工作区的操作不会影响其他工作区或全局来源。
+- **技能检索**：模型可通过只读工具 [skills](docs/EXTENSIONS.md#native-skill-lookup) 分页浏览、按名称和描述检索、按名称读取正文。检索范围包括启动提示词中省略的生效技能。
 - **渐进加载预算**：启动提示词只含紧凑目录，不注入 `SKILL.md` 正文；描述超预算时生成完整目录 `rill_meta/extensions/SKILLS.md` 供按需读取，不会静默丢弃 Skill。Docker 会复制完整 Skill 目录（含 `references/`、`templates/`、`scripts/`），保持相对路径语义一致。
 - **Rules 只放必要约束**：只有 `kind: constraint` 的规则进入常驻提示词；`kind: guidance` 应改为按需加载的 Skill。规则来源、长度与截断情况记录在 `rill_meta/extensions/prompt_report.json`。
 - **MCP 边界**：本轮只提供声明式元数据；`declared`、`enabled`、`callable` 三态分开，MCP Runtime 实现前 `callable` 始终为 false。

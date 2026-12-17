@@ -86,6 +86,31 @@ Docker staging copies the **whole** Skill directory (`SKILL.md` plus `references
 container runs. Staging files never executes them. `--no-extensions` is propagated through
 team members, CLI sub-agents, campaigns, and Docker runs.
 
+## Native skill lookup
+
+When extensions are enabled and the run has active skills, the model and its team
+share one read-only `skills` tool. It works even when the startup prompt cannot fit
+a single entry. Example calls:
+
+```json
+{"action":"list","offset":0,"limit":10}
+{"action":"search","query":"monthly report"}
+{"action":"read","name":"monthly-report"}
+```
+
+List and search return up to 20 results per page (10 by default), including source
+and a short description. Search uses the full name and description, including text
+beyond the preview. All whitespace-separated terms must match, ignoring case.
+Exact names rank first, then matches in the name, then alphabetical order.
+This is text search with no embedding service or extra model call.
+
+Read accepts only an exact name from the current run's active catalog. It returns
+the file path for relative references and up to 6,000 characters from `SKILL.md`.
+For any action, pass `next_offset` back as `offset` until it is null. The index is a
+snapshot of the enabled, trusted sources at startup. Begin a new run after changing
+trust or installing skills. Docker uses the host-selected catalog with container
+paths. `--no-extensions` omits the tool.
+
 ## Rules: constraints only in the always-on prompt
 
 Plugin `rules` entries may be a path (legacy shorthand, treated as `constraint`) or an

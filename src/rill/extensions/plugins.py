@@ -368,7 +368,10 @@ def parse_plugin_manifest(
     if raw_skills is None:
         default_skills = plugin_dir / "skills"
         if default_skills.is_dir():
-            skills_dirs.append(str(default_skills.resolve()))
+            try:
+                skills_dirs.append(str(_resolve_contained(plugin_dir, "skills", label="skills path")))
+            except ValueError as exc:
+                errors.append(str(exc))
     elif isinstance(raw_skills, list):
         for rel in raw_skills:
             try:

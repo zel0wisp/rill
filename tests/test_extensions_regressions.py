@@ -452,6 +452,9 @@ def test_docker_spec_and_prompt_report_consistent_with_no_extensions(tmp_path: P
     _run_docker(spec_on)
     payload = json.loads((sess / "docker_spec.json").read_text(encoding="utf-8"))
     assert payload["enable_extensions"] is True
+    assert [s["name"] for s in payload["staged_skills"]] == ["docker-skill"]
+    assert payload["staged_skills"][0]["path"] == "/session/rill_meta/extensions/skills/docker-skill/SKILL.md"
+    assert "Follow these steps." not in json.dumps(payload["staged_skills"])
     assert "/session/rill_meta/extensions/skills/docker-skill/SKILL.md" in payload["extensions_prompt"]
     assert (sess / "rill_meta" / "extensions" / "skills" / "docker-skill" / "references" / "guide.md").is_file()
     report = json.loads((sess / "rill_meta" / "extensions" / "prompt_report.json").read_text(encoding="utf-8"))
@@ -472,6 +475,7 @@ def test_docker_spec_and_prompt_report_consistent_with_no_extensions(tmp_path: P
     _run_docker(spec_off)
     payload_off = json.loads((sess_off / "docker_spec.json").read_text(encoding="utf-8"))
     assert payload_off["enable_extensions"] is False
+    assert payload_off["staged_skills"] == []
     assert payload_off["extensions_prompt"] == ""
     assert not (sess_off / "rill_meta" / "extensions" / "skills").exists()
 

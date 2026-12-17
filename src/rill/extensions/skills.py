@@ -150,6 +150,7 @@ class SkillRegistry:
     ) -> list[SkillInfo]:
         if not base.is_dir():
             return []
+        root = base.resolve()
         candidates: list[Path] = []
         direct = base / "SKILL.md"
         if direct.is_file():
@@ -163,8 +164,12 @@ class SkillRegistry:
         for sdir in candidates:
             sfile = sdir / "SKILL.md"
             try:
-                text = sfile.read_text(encoding="utf-8", errors="replace")
-            except OSError:
+                directory = sdir.resolve(strict=True)
+                file = sfile.resolve(strict=True)
+                if not directory.is_relative_to(root) or not file.is_relative_to(directory):
+                    continue
+                text = file.read_text(encoding="utf-8", errors="replace")
+            except (OSError, RuntimeError):
                 continue
             raw_name, desc, _body = parse_skill_markdown(text, fallback_name=sdir.name)
             try:
@@ -176,8 +181,8 @@ class SkillRegistry:
                     name=name,
                     description=desc,
                     source=source,
-                    skill_dir=str(sdir.resolve()),
-                    skill_file=str(sfile.resolve()),
+                    skill_dir=str(directory),
+                    skill_file=str(file),
                     plugin=plugin_name,
                     enabled=True,
                     trusted=trusted,
@@ -435,7 +440,7 @@ class SkillRegistry:
             return text
         return text[: max(0, limit - 1)].rstrip() + "…"
 
-    def _catalog_entries(
+    def catalog_entries(
         self,
         *,
         staged: list[dict[str, str]] | None = None,
@@ -476,7 +481,7 @@ class SkillRegistry:
         path_prefix: str | None = None,
     ) -> str:
         """Write the complete skill catalog (all names, descriptions, paths) for on-demand discovery."""
-        entries = self._catalog_entries(staged=staged, path_prefix=path_prefix)
+        entries = self.catalog_entries(staged=staged, path_prefix=path_prefix)
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
         lines = ["# Complete Skill Catalog", ""]
@@ -503,7 +508,7 @@ class SkillRegistry:
         shortened first, then the prompt points at the full catalog instead of
         silently dropping skills.
         """
-        entries = self._catalog_entries(staged=staged, path_prefix=path_prefix)
+        entries = self.catalog_entries(staged=staged, path_prefix=path_prefix)
         limit = max(0, self.catalog_max_chars)
         clipped = 0
 
@@ -525,7 +530,7 @@ class SkillRegistry:
         if not entries:
             return finish("", 0, "empty")
         header = ("\n\n[Available Skills]\n"
-                  "Read the relevant SKILL.md before following its procedure.")
+                  "Use skills to search the full catalog and read instructions by name.")
         lines = []
         compact = []
         for item in entries:

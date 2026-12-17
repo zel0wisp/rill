@@ -13,7 +13,7 @@ import subprocess
 import sys
 import time
 import uuid
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -338,6 +338,7 @@ def _compose_extensions_prompt(
     sess_dir: Path,
     *,
     docker_side: bool,
+    catalog: list[dict[str, str]] | None = None,
 ) -> tuple[str, dict[str, Any]]:
     """Prepare Skills/Plugins prompt, staged resources, and an observability report.
 
@@ -355,6 +356,8 @@ def _compose_extensions_prompt(
     staged = skill_reg.stage_active_skills(ext_dir / "skills" if docker_side else None, plugins=plugins)
     prefix = "/session/rill_meta/extensions" if docker_side else None
     catalog_path = f"{prefix}/SKILLS.md" if prefix else str(catalog_host_path.resolve())
+    if catalog is not None:
+        catalog.extend(skill_reg.catalog_entries(staged=staged, path_prefix=prefix))
     skill_reg.write_catalog(catalog_host_path, staged=staged, path_prefix=prefix)
     catalog_prompt = skill_reg.render_catalog_prompt(
         staged=staged, path_prefix=prefix, full_catalog_path=catalog_path, stats=skill_stats,
@@ -485,7 +488,7 @@ def _attach_modules(agent: Agent, spec: RunSpec) -> dict[str, Any]:
     return modules
 
 
-def _run_local(spec: RunSpec) -> dict[str, Any]:
+def _run_local(spec: RunSpec, *, staged_skills: list[dict[str, str]] | None = None) -> dict[str, Any]:
     load_dotenv(spec.workdir)
     workdir = Path(spec.workdir).resolve()
     workdir.mkdir(parents=True, exist_ok=True)
@@ -558,6 +561,28 @@ def _run_local(spec: RunSpec) -> dict[str, Any]:
         if spec.enable_goal_tool:
             agent.register_tool(goal_tool_spec(), build_goal_tool_handler(goal_store, workdir), goal_tool_meta())
 
+    extension_stats: dict[str, Any] = {}
+    skill_index = None
+    if spec.enable_extensions:
+        from rill.extensions.skill_tool import SkillIndex, skill_tool_meta, skill_tool_spec
+
+        catalog = []
+        if staged_skills is not None:
+            # Container runs use only the host-selected entries, never a rescan of /work.
+            catalog = staged_skills
+        elif spec.extensions_prompt is None:
+            prompt, extension_stats = _compose_extensions_prompt(
+                spec, sess_dir, docker_side=False, catalog=catalog
+            )
+            spec = replace(spec, extensions_prompt=prompt)
+        else:
+            from rill.extensions.skills import SkillRegistry
+
+            catalog = SkillRegistry(home=spec.config_home, workspace=workdir).catalog_entries()
+        if catalog:
+            skill_index = SkillIndex(catalog)
+            agent.register_tool(skill_tool_spec(), skill_index.handle, skill_tool_meta())
+
     team_manager: TeamManager | None = None
     if spec.enable_team_tool:
         def _team_worker_runner(handle: TeammateHandle, wspec: dict[str, Any]) -> dict[str, Any]:
@@ -592,6 +617,8 @@ def _run_local(spec: RunSpec) -> dict[str, Any]:
             (child_dir / "config.json").write_text(json.dumps(child_cfg, indent=2, ensure_ascii=False), encoding="utf-8")
             (child_dir / "task.md").write_text(str(wspec["task"]), encoding="utf-8")
             child = Agent(root=child_dir)
+            if skill_index is not None:
+                child.register_tool(skill_tool_spec(), skill_index.handle, skill_tool_meta())
             child.log_to_stderr = False
             child.budget_ledger = budget_ledger
             child.budget_category = "team"
@@ -666,11 +693,6 @@ def _run_local(spec: RunSpec) -> dict[str, Any]:
         )
         agent.register_tool(team_tool_spec(), build_team_tool_handler(team_manager), team_tool_meta())
     modules = _attach_modules(agent, spec)
-    extension_stats: dict[str, Any] = {}
-    if spec.enable_extensions and spec.extensions_prompt is None:
-        spec.extensions_prompt, extension_stats = _compose_extensions_prompt(
-            spec, sess_dir, docker_side=False
-        )
     if spec.enable_extensions and spec.extensions_prompt:
         agent.extra_env["RILL_EXTENSIONS_PROMPT"] = spec.extensions_prompt
     prompt_text = _compose_prompt(spec, modules)
@@ -853,10 +875,11 @@ def _run_docker(spec: RunSpec) -> dict[str, Any]:
     use_rate_guard = rp.max_concurrency <= 1 or ("bigmodel.cn" in api_base) or ("z.ai" in api_base)
 
     ext_prompt = ""
+    staged_skills: list[dict[str, str]] = []
     extension_stats: dict[str, Any] = {}
     if spec.enable_extensions:
         ext_prompt, extension_stats = _compose_extensions_prompt(
-            spec, sess_dir, docker_side=True
+            spec, sess_dir, docker_side=True, catalog=staged_skills
         )
 
     src_root = Path(__file__).resolve().parent.parent  # .../src
@@ -865,6 +888,7 @@ def _run_docker(spec: RunSpec) -> dict[str, Any]:
         "followup_message": spec.followup_message,
         "enable_extensions": spec.enable_extensions,
         "extensions_prompt": ext_prompt,
+        "staged_skills": staged_skills,
         "workdir": "/work",
         "session_dir": "/session",
         "focus_subdir": spec.focus_subdir,
@@ -908,12 +932,13 @@ def _run_docker(spec: RunSpec) -> dict[str, Any]:
         "import json, pathlib; "
         "from rill.runner import RunSpec, FeatureConfig, _run_local; "
         "d = json.loads(pathlib.Path('/session/docker_spec.json').read_text()); "
+        "skills = d.pop('staged_skills'); "
         "ab = FeatureConfig(**d.pop('features')); "
         "sl = d.pop('shared_ledger_path', None); sb = d.pop('shared_budget_path', None); gp = d.pop('goal_path', None); mp = d.pop('memory_path', None); "
         "spec = RunSpec(workdir=pathlib.Path(d.pop('workdir')), session_dir=pathlib.Path(d.pop('session_dir')), "
         "shared_ledger_path=pathlib.Path(sl) if sl else None, shared_budget_path=pathlib.Path(sb) if sb else None, "
         "goal_path=pathlib.Path(gp) if gp else None, memory_path=pathlib.Path(mp) if mp else None, features=ab, **d); "
-        "res = _run_local(spec); "
+        "res = _run_local(spec, staged_skills=skills); "
         "pathlib.Path('/session/docker_result.json').write_text(json.dumps(res, ensure_ascii=False, indent=2))"
     )
     container_name = spec.docker_container_name or f"rill-{uuid.uuid4().hex[:10]}"
