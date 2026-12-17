@@ -1,6 +1,7 @@
 import type { TaskStatus } from "./types";
 
 export const STATUS_LABELS: Record<TaskStatus, string> = {
+  idle: "等待消息",
   pending: "待启动",
   running: "运行中",
   settling: "收尾中",

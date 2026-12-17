@@ -4,6 +4,7 @@ import type { TaskListItem } from "../types";
 import { formatCost, formatDuration, isActiveStatus, statusLabel } from "../utils";
 
 interface OverviewPageProps {
+  automation?: boolean;
   tasks: TaskListItem[];
   onSelectTask: (taskId: string) => void;
   onCreateTask: () => void;
@@ -13,6 +14,7 @@ const FILTER_OPTIONS = [
   { id: "all", label: "全部" },
   { id: "active", label: "运行中" },
   { id: "waiting_approval", label: "待审批" },
+  { id: "blocked", label: "受阻" },
   { id: "paused", label: "已暂停" },
   { id: "completed", label: "已完成" },
   { id: "stopped", label: "已停止" },
@@ -20,7 +22,7 @@ const FILTER_OPTIONS = [
 ];
 
 export function OverviewPage({
-  tasks,
+  tasks, automation,
   onSelectTask,
   onCreateTask,
 }: OverviewPageProps) {
@@ -35,7 +37,9 @@ export function OverviewPage({
   return (
     <div>
       <div className="spread wrap" style={{ marginBottom: 8 }}>
-        <h2>历史会话</h2>
+        <div className="row wrap"><h2>{automation ? "任务中心" : "历史会话"}</h2>
+          {automation && <button className="btn-primary" onClick={onCreateTask}><Plus size={15} />新建任务</button>}
+        </div>
         <div className="row wrap">
           {FILTER_OPTIONS.map((opt) => (
             <button
@@ -53,11 +57,11 @@ export function OverviewPage({
       {visible.length === 0 ? (
         <div className="box" style={{ textAlign: "center", padding: 36 }}>
           <p className="muted" style={{ marginBottom: 14 }}>
-            当前筛选条件下暂无会话。
+            {automation ? "暂无匹配的任务。设定目标和预算后，Rill 会持续推进并等待验收。" : "当前筛选条件下暂无会话。"}
           </p>
           <button className="btn-primary" onClick={onCreateTask}>
             <Plus size={15} />
-            <span>创建新聊天</span>
+            <span>{automation ? "创建自动化任务" : "创建新聊天"}</span>
           </button>
         </div>
       ) : (

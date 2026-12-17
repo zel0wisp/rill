@@ -214,6 +214,9 @@ export const api = {
       },
     ),
 
+  acceptDelivery: (id: string) =>
+    request<{status: string}>("/api/v1/tasks/" + encodeURIComponent(id) + "/accept", {method: "POST"}),
+
   sendMessage: (taskId: string, message: string) =>
     request<{
       ok: boolean;

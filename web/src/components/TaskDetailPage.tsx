@@ -24,6 +24,8 @@ interface TaskDetailPageProps {
   teamMembers: TeamMember[];
   artifacts: TaskArtifact[];
   onSwitchTab: (tab: TaskTabId) => void;
+  onConvert: () => void;
+  onAccept: () => Promise<void>;
   onSendMessage: (message: string) => Promise<boolean>;
   onStopTask: () => Promise<boolean>;
   onApproveGoal: (approve: boolean, note: string) => Promise<boolean>;
@@ -54,7 +56,7 @@ export function TaskDetailPage({
   teamMembers,
   artifacts,
   onSwitchTab,
-  onSendMessage,
+  onConvert, onAccept, onSendMessage,
   onStopTask,
   onApproveGoal,
   onReviseGoal,
@@ -64,6 +66,11 @@ export function TaskDetailPage({
   onToast,
 }: TaskDetailPageProps) {
   const { task } = snapshot;
+  const automatic = task.interaction_mode === "autonomous";
+  const review = automatic && task.status === "waiting_approval" &&
+    task.summary?.outcome?.acceptance?.status === "needs_human" &&
+    task.summary.raw_status === "completed_by_model" && !goal?.proposed_revision?.status?.startsWith("pending") &&
+    goal?.status !== "needs_clarification";
   const active = isActiveStatus(task.status);
   const canStop = active || task.status === "paused" || task.status === "waiting_approval" || task.status === "blocked";
 
@@ -76,7 +83,7 @@ export function TaskDetailPage({
             <span className="dot" />
             {statusLabel(task.status)}
           </span>
-          <span className="tag">{task.kind === "run" ? "单次任务" : "多轮任务"}</span>
+          <span className="tag">{automatic ? "自动化任务" : task.kind === "run" ? "聊天" : "多轮任务"}</span>
           <span className="tag">{task.profile === "neutral" ? "通用" : task.profile}</span>
           {task.summary?.cancel_requested && !task.summary?.cancel_acknowledged ? (
             <span className="tag status-waiting_approval">已请求停止，等待执行器确认…</span>
@@ -85,6 +92,7 @@ export function TaskDetailPage({
 
         <div className="row">
           <span className="mono muted">{task.task_id}</span>
+          {task.kind === "run" && <button className="btn-edge" onClick={onConvert}>转为自动化任务</button>}
           {canStop ? (
             <button className="btn-danger" onClick={() => void onStopTask()}>
               <Square size={14} />
@@ -94,10 +102,29 @@ export function TaskDetailPage({
         </div>
       </div>
 
+      {automatic && <section className="automation-summary">
+        <div className="spread wrap">
+          <strong>当前目标</strong>
+          <div className="row wrap">
+            <span>{events.filter(e => e.type === "wave.finished").length} 个周期已结束</span>
+            <span>预算 {formatCost(task.max_cost_usd, true)}</span>
+            {review && <button className="btn-primary" onClick={() => void onAccept()}>确认验收</button>}
+          </div>
+        </div>
+        <p>{goal?.objective || task.objective}</p>
+        <div className="row wrap">
+          {goal?.criteria.map(c => <span key={c.id} className="tag">
+            {c.kind === "human_review" ? "人工验收" : c.kind === "json_valid" ? "有效 JSON" : "文件非空"} {c.path}
+          </span>)}
+          <span>{task.status_reason}</span>
+          {artifacts.some(a => a.path === "handoff_latest.md") &&
+            <button className="btn-edge" onClick={() => void onPreviewFile("handoff_latest.md", "session")}>查看最新交付</button>}
+        </div>
+      </section>}
       <nav className="tabbar">
         {TABS.map((t) => (
           <button key={t.id} className={tab === t.id ? "on" : ""} onClick={() => onSwitchTab(t.id)}>
-            {t.label}
+            {automatic && t.id === "chat" ? "任务进展" : t.label}
           </button>
         ))}
       </nav>

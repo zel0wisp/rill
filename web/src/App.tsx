@@ -82,6 +82,8 @@ export function App() {
   const [artifacts, setArtifacts] = useState<TaskArtifact[]>([]);
   const [sseState, setSseState] = useState<SseConnectionState | null>(null);
 
+  const [automate, setAutomate] = useState(false);
+  const [conversion, setConversion] = useState<CreateTaskInput | null>(null);
   const [showCreate, setShowCreate] = useState(false);
   const [quickStarting, setQuickStarting] = useState(false);
   const [showSearch, setShowSearch] = useState(false);
@@ -190,6 +192,24 @@ export function App() {
   useEffect(() => {
     void refreshGlobal();
   }, [refreshGlobal]);
+
+  // An automation may progress while a different conversation owns the SSE stream.
+  const watchBackground = page === "automation" || tasks.some(t =>
+    t.kind === "campaign" && ["pending", "running", "settling"].includes(t.status));
+  useEffect(() => {
+    if (!watchBackground) return;
+    let closed = false;
+    let timer: number;
+    const sync = async () => {
+      try {
+        const result = await api.listTasks(undefined, 100);
+        if (!closed) setTasks(result.tasks);
+      } catch { /* The next poll retries without interrupting a conversation. */ }
+      if (!closed) timer = window.setTimeout(sync, 5000);
+    };
+    void sync();
+    return () => { closed = true; window.clearTimeout(timer); };
+  }, [watchBackground]);
 
   // Subscribe to real-time SSE stream whenever a task is open
   useEffect(() => {
@@ -323,9 +343,24 @@ export function App() {
     navigate("tasks", taskId);
   };
 
+  const startAutomation = (fromChat = false) => {
+    const source = fromChat ? snapshot?.task : undefined;
+    const notes = events.filter(e => e.type === "chat.user_message" && !e.payload.initial)
+      .map(e => String(e.payload.text || "")).slice(-4);
+    const reply = [...events].reverse().find(e => e.type === "chat.assistant_message");
+    const context = reply ? "\n\n最近回复（仅供参考）\n" + String(reply.payload.text || "").slice(-1600) : "";
+    setConversion(source ? {
+      kind: "campaign", source_chat_id: source.task_id, workdir: source.workdir,
+      task: [source.objective, ...notes].join("\n") + context, provider: source.provider_alias,
+      sandbox: source.sandbox === "docker" ? "docker" : "local", airgap: source.airgap,
+    } : null);
+    setAutomate(true);
+    setShowCreate(true);
+  };
+
   const handleCreateTask = async (input: CreateTaskInput) => {
     const created = await api.createTask(input);
-    setDraft({ task: "", workdir: "" });
+    if (input.kind === "run") setDraft({ task: "", workdir: "" });
     toast(`已启动任务 ${created.task_id}`);
     await refreshGlobal();
     openTask(created.task_id);
@@ -343,6 +378,7 @@ export function App() {
         task: prompt,
         workdir: draft.workdir.trim() || ".",
         kind: "run",
+        interaction_mode: "chat",
         title: prompt.slice(0, 36),
         provider,
       });
@@ -460,6 +496,7 @@ export function App() {
         mobileOpen={mobileNavOpen}
         onCloseMobile={() => setMobileNavOpen(false)}
         onNavigate={navigate}
+        onAutomation={() => startAutomation()}
         onSearch={() => setShowSearch(true)}
         onSettings={setSettings}
       />
@@ -486,9 +523,13 @@ export function App() {
               starting={quickStarting}
               onStart={handleQuickStartChat}
               onSearch={() => setShowSearch(true)} onSettings={setSettings}
-              onReview={() => setShowCreate(true)} />
+              onReview={() => {setAutomate(false); setConversion(null); setShowCreate(true);}} />
           )}
 
+          {page === "automation" && (
+            <OverviewPage automation tasks={tasks.filter(t => t.kind === "campaign")}
+              onSelectTask={openTask} onCreateTask={() => startAutomation()} />
+          )}
           {page === "tasks" ? (
             selectedTaskId && snapshot?.task.task_id === selectedTaskId ? (
               <TaskDetailPage
@@ -507,6 +548,14 @@ export function App() {
                 teamMembers={teamMembers}
                 artifacts={artifacts}
                 onSwitchTab={setTaskTab}
+                onConvert={() => startAutomation(true)}
+                onAccept={async () => {
+                  try {
+                    await api.acceptDelivery(selectedTaskId);
+                    await refreshTaskDetail(selectedTaskId);
+                    await refreshGlobal();
+                  } catch (err) { handleApiError(err); }
+                }}
                 onSendMessage={handleSendMessage}
                 onStopTask={handleStopTask}
                 onApproveGoal={handleApproveGoal}
@@ -526,7 +575,7 @@ export function App() {
                 : <span role="status">加载会话中…</span>
             ) : (
               <OverviewPage
-                tasks={tasks}
+                tasks={tasks.filter(t => t.kind === "run")}
                 onSelectTask={openTask}
                 onCreateTask={() => navigate("new")}
               />
@@ -576,7 +625,9 @@ export function App() {
 
       {showCreate ? (
         <CreateTaskModal
-          initial={{ ...draft, workdir: draft.workdir.trim() || "." }}
+          automation={automate}
+          initial={conversion ?? { ...draft, task: automate ? "" : draft.task, workdir: draft.workdir.trim() || ".",
+            sandbox: config?.values.sandbox === "docker" ? "docker" : "local", airgap: !!config?.values.airgap }}
           models={models}
           defaultModel={defaultModel}
           onClose={() => setShowCreate(false)}

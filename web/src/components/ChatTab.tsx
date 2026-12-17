@@ -301,6 +301,11 @@ export function ChatTab({
       return;
     }
 
+    if (task.interaction_mode === "autonomous") {
+      onToast("自动化任务按目标运行，请使用 / 指令修订目标或进行纠偏。");
+      return;
+    }
+
     // Direct conversational reply with Rill (live-queued if running, or follow-up turn if idle/completed)
     setBusy(true);
     try {
@@ -511,7 +516,7 @@ export function ChatTab({
             ref={input}
             rows={2}
             aria-label="会话输入"
-            placeholder="输入消息，按 / 查看指令"
+            placeholder={task.interaction_mode === "autonomous" ? "按 / 修订目标或管理任务" : "输入消息，按 / 查看指令"}
             readOnly={busy}
             value={draft}
             onChange={(e) => {
@@ -534,7 +539,7 @@ export function ChatTab({
               <Sparkles size={15}/><span>{task.model_id || task.provider_alias || "默认模型"}</span>
             </span>
             <span className="compose-hint">
-              {active ? "正在回复，发送消息将实时插入" : "Enter 发送消息与 Rill 对话 · / 调用指令"}
+              {task.interaction_mode === "autonomous" ? "使用 / 查看任务指令" : active ? "正在回复，消息可加入队列" : "Enter 发送消息与 Rill 对话 · / 调用指令"}
             </span>
             <UsagePopover key={task.task_id} task={task} />
             <button

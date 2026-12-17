@@ -11,7 +11,8 @@ import { formatBytes, formatCost, statusLabel } from "../utils";
 export type ChatDraft = Pick<CreateTaskInput, "task" | "workdir" | "provider">;
 
 interface CreateTaskModalProps {
-  initial: ChatDraft;
+  automation: boolean;
+  initial: ChatDraft & Pick<CreateTaskInput, "source_chat_id" | "sandbox" | "airgap">;
   models: ModelProfilePublic[];
   defaultModel: string;
   onClose: () => void;
@@ -19,7 +20,7 @@ interface CreateTaskModalProps {
 }
 
 export function CreateTaskModal({
-  initial,
+  initial, automation,
   models,
   defaultModel,
   onClose,
@@ -28,18 +29,22 @@ export function CreateTaskModal({
   const [title, setTitle] = useState("");
   const [task, setTask] = useState(initial.task);
   const [workdir, setWorkdir] = useState(initial.workdir);
-  const [kind, setKind] = useState<"run" | "campaign">("run");
+  const kind = automation ? "campaign" : "run";
+  const [check, setCheck] = useState<NonNullable<CreateTaskInput["acceptance"]>>("human_review");
+  const [file, setFile] = useState("");
+  const [minutes, setMinutes] = useState("30");
+  const [waves, setWaves] = useState("6");
   const [profile, setProfile] = useState<"security" | "objective" | "neutral">("neutral");
   const [mode, setMode] = useState<"audit" | "ctf">("audit");
   const [provider, setProvider] = useState(initial.provider || defaultModel || "deepseek");
-  const [sandbox, setSandbox] = useState<"local" | "docker">("local");
+  const [sandbox, setSandbox] = useState<"local" | "docker">(initial.sandbox ?? "local");
   const [effort, setEffort] = useState<"low" | "medium" | "high">("medium");
   const [maxTurns, setMaxTurns] = useState("60");
   const [maxCost, setMaxCost] = useState("0.40");
   const [enableGoal, setEnableGoal] = useState(true);
   const [enableTeam, setEnableTeam] = useState(false);
   const [settlement, setSettlement] = useState(true);
-  const [airgap, setAirgap] = useState(false);
+  const [airgap, setAirgap] = useState(initial.airgap ?? false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState("");
 
@@ -56,6 +61,14 @@ export function CreateTaskModal({
         task: task.trim(),
         workdir: workdir.trim(),
         kind,
+        interaction_mode: automation ? "autonomous" : "chat",
+        source_chat_id: initial.source_chat_id,
+        ...(automation ? {
+          acceptance: check,
+          deliverable: check === "human_review" ? undefined : file.trim(),
+          max_waves: Number(waves), wave_max_turns: Number(maxTurns),
+          max_wall_s: Number(minutes) * 60,
+        } : {}),
         title: title.trim() || undefined,
         profile,
         mode,
@@ -81,7 +94,7 @@ export function CreateTaskModal({
     <div className="modal-backdrop" onClick={onClose}>
       <div className="modal-card" onClick={(e) => e.stopPropagation()}>
         <div className="spread" style={{ marginBottom: 14 }}>
-          <h2>确认任务设置</h2>
+          <h2>{initial.source_chat_id ? "转为自动化任务" : automation ? "新建自动化任务" : "聊天设置"}</h2>
           <button className="btn-icon" onClick={onClose} aria-label="关闭">
             <X size={16} />
           </button>
@@ -89,10 +102,11 @@ export function CreateTaskModal({
 
         <form onSubmit={handleSubmit} style={{ display: "flex", flexDirection: "column", gap: 12 }}>
           <label className="field-label">
-            任务目标（Authoritative Goal）
+            {automation ? "任务目标" : "本次请求"}
+            {initial.source_chat_id && <small>已带入原始目标、最近的补充和回复。请核对并编辑，原聊天将保留。</small>}
             <textarea
               className="field-textarea"
-              rows={3}
+              rows={initial.source_chat_id ? 6 : 3}
               required
               placeholder="例如，给这个项目整理一份快速入门文档。"
               value={task}
@@ -106,6 +120,7 @@ export function CreateTaskModal({
               <input
                 className="field-input mono"
                 required
+                readOnly={!!initial.source_chat_id}
                 value={workdir}
                 onChange={(e) => setWorkdir(e.target.value)}
               />
@@ -122,17 +137,27 @@ export function CreateTaskModal({
           </div>
 
           <div className="form-grid">
-            <label className="field-label">
-              运行模式（kind）
-              <select
-                className="field-select"
-                value={kind}
-                onChange={(e) => setKind(e.target.value as "run" | "campaign")}
-              >
-                <option value="run">单次任务 (run)</option>
-                <option value="campaign">长程多波次 (campaign)</option>
-              </select>
-            </label>
+            {automation && <>
+              <label className="field-label">验收方式
+                <select className="field-select" value={check} onChange={e => setCheck(e.target.value as typeof check)}>
+                  <option value="human_review">我来验收</option>
+                  <option value="file_nonempty">指定文件非空</option>
+                  <option value="json_valid">指定文件为有效 JSON</option>
+                </select>
+              </label>
+              {check !== "human_review" && <label className="field-label">交付路径（相对工作区）
+                <input className="field-input" required placeholder="docs/report.json" value={file}
+                  onChange={e => setFile(e.target.value)} />
+              </label>}
+              <label className="field-label">最长运行时间（分钟）
+                <input className="field-input" type="number" required min={2} value={minutes}
+                  onChange={e => setMinutes(e.target.value)} />
+              </label>
+              <label className="field-label">最多执行周期
+                <input className="field-input" type="number" required min={1} value={waves}
+                  onChange={e => setWaves(e.target.value)} />
+              </label>
+            </>}
             <label className="field-label">
               配置档（profile）
               <select
@@ -189,12 +214,12 @@ export function CreateTaskModal({
               </div>
             </label>
             <label className="field-label">
-              最大轮次 / 预算上限 (USD，0 = 仅免费模型)
+              {automation ? "每周期轮次" : "最大轮次"} / 预算上限（USD，0 仅免费）
               <div className="row">
                 <input
                   className="field-input mono"
                   type="number"
-                  min={1}
+                  min={1} required
                   value={maxTurns}
                   onChange={(e) => setMaxTurns(e.target.value)}
                   placeholder="turns"
@@ -202,7 +227,7 @@ export function CreateTaskModal({
                 <input
                   className="field-input mono"
                   type="number"
-                  min={0}
+                  min={0} required
                   step="0.01"
                   value={maxCost}
                   onChange={(e) => setMaxCost(e.target.value)}
@@ -236,14 +261,14 @@ export function CreateTaskModal({
           ) : null}
 
           <div className="spread" style={{ marginTop: 6 }}>
-            <small>后端将在启动前同步校验模型与零预算规则，失败不产生残留任务。</small>
+            <small>{automation ? "按目标持续执行，遇到阻塞或达到上限时停下。请确认工作区与预算。" : "处理当前请求后等待下一条消息。"}</small>
             <div className="row">
               <button type="button" className="btn-edge" onClick={onClose}>
                 取消
               </button>
               <button type="submit" className="btn-primary" disabled={submitting}>
                 <Play size={14} />
-                <span>{submitting ? "启动中…" : "启动任务"}</span>
+                <span>{submitting ? "启动中…" : automation ? "确认并启动" : "发送消息"}</span>
               </button>
             </div>
           </div>

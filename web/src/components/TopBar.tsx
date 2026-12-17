@@ -14,6 +14,7 @@ interface TopBarProps {
 }
 
 const PAGE_TITLES: Record<PageId, string> = {
+  automation: "自动化任务",
   new: "新聊天",
   tasks: "历史会话",
   usage: "用量与诊断",
