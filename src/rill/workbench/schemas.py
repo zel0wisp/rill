@@ -60,6 +60,7 @@ class CreateTaskPayload(BaseModel):
     stall_timeout_s: int = 600
     stuck_hard_stop: int = 4
     resume: bool = False
+    enable_extensions: bool = True
 
 
 class GoalDecisionPayload(BaseModel):
@@ -185,3 +186,16 @@ class SchedulePayload(BaseModel):
     """Schedule create/update payload; field validation lives in `rill.service.scheduler`."""
 
     model_config = ConfigDict(extra="allow")
+
+
+class ToggleExtensionPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = Field(strict=True)
+
+
+class InstallExtensionPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    source_path: str = Field(..., min_length=1)
+    overwrite: bool = False

@@ -353,6 +353,9 @@ export function App() {
       kind: "campaign", source_chat_id: source.task_id, workdir: source.workdir,
       task: goal?.objective || source.objective, provider: source.provider_alias,
       followups, reference: String(reply?.payload.text ?? ""),
+      profile: (["security", "objective", "neutral"].includes(source.profile)
+        ? source.profile as "security" | "objective" | "neutral"
+        : undefined),
       sandbox: source.sandbox === "docker" ? "docker" : "local", airgap: source.airgap,
     } : null);
     setAutomate(true);
@@ -488,6 +491,13 @@ export function App() {
     }
   };
 
+  const settingsWorkspace =
+    page === "tasks" && selectedTaskId && snapshot?.task.task_id === selectedTaskId
+      ? snapshot.task.workdir
+      : page === "new"
+        ? draft.workdir.trim()
+        : "";
+
   return (
     <div className="shell">
       <Sidebar
@@ -603,8 +613,8 @@ export function App() {
                 const d = await api.doctor(ws);
                 setDoctor(d);
               }}
-              onGrantTrust={async (ws, note) => {
-                await api.grantTrust(ws, note);
+              onGrantTrust={async (ws, note, scopes) => {
+                await api.grantTrust(ws, note, scopes);
                 toast("已授予工作区信任");
                 await refreshGlobal();
               }}
@@ -621,6 +631,7 @@ export function App() {
             <SettingsPage
               initialSection={settings}
               onClose={() => setSettings(null)}
+              workspace={settingsWorkspace}
               doctor={doctor}
               toast={toastMsg}
               prefs={prefs}
@@ -644,6 +655,9 @@ export function App() {
             sandbox: config?.values.sandbox === "docker" ? "docker" : "local", airgap: !!config?.values.airgap }}
           models={models}
           defaultModel={defaultModel}
+          defaultProfile={(["security", "objective", "neutral"].includes(String(config?.values.profile || ""))
+            ? String(config?.values.profile) as "security" | "objective" | "neutral"
+            : "neutral")}
           onClose={() => setShowCreate(false)}
           onSubmit={handleCreateTask}
         />

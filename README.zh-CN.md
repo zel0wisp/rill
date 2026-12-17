@@ -323,6 +323,8 @@ HTTP 客户端可使用 `interaction_mode=chat` 搭配 `kind=run`，或使用 `i
 | `rill tasks list \| show \| events \| graph \| goal \| steer \| stop` | 查看任务列表与快照、读取结构化事件流（`--since`、`--type`、`--sse`）、导出双图 JSON、审批/修订目标、实时纠偏团队或跨进程停止任务 |
 | `rill models list \| show \| add \| remove \| default \| test` | 管理内置与自定义 OpenAI/Anthropic 兼容模型、切换默认模型并测试连通性 |
 | `rill config init \| show \| set \| trust \| untrust` | 初始化 `~/.rill/`、查看各配置项生效来源、修改全局默认值以及管理工作区信任 |
+| `rill skills list \| show \| enable \| disable \| install \| remove` | 发现、查看、启停与安装 `SKILL.md` 技能（工作区技能需先授权 `trust --scope skills`；`--source` 用于选择同名冲突来源，`--global` 作用于全部工作区） |
+| `rill plugins list \| show \| enable \| disable \| install \| remove` | 管理声明式插件包（`plugin.json` 打包 `skills`、`rules` 与 `mcp_servers` 声明；工作区插件需先授权 `trust --scope plugins`；同名冲突保留全部来源记录） |
 | `rill memory [--file PATH] query \| list \| show \| record \| supersede \| evidence \| freshness \| export-graph` | 查询、记录、替代、校验 SHA-256 新鲜度并导出可修正探索记忆（`$RILL_MEMORY_FILE`） |
 | `rill report <summary_path> [校验项]` | 离线只读三态结果核验，不启动 Agent 也不访问网络（`--workspace`、`--require-file`、`--require-json`、`--sha256`、`--journal`、`--metrics`） |
 | `rill doctor [--workspace PATH] [--json]` | 诊断 Python、Shell、Git、Docker、模型就绪度、工作区信任提示与可选扩展 |
@@ -359,11 +361,28 @@ Rill 按以下明确顺序解析配置（优先级从高到低），并可通过
 # 信任已审查的工作区
 rill config trust --workspace ./my-repo --scope config --scope models
 
-# 随时撤销信任
+# 新增授权会保留已有范围
+rill config trust --workspace ./my-repo --scope skills
+
+# 按范围撤销，或一次性撤销全部信任
+rill config untrust --workspace ./my-repo --scope skills
 rill config untrust --workspace ./my-repo
 ```
 
 信任记录保存在本机 `~/.rill/trust.json`；通过 `--api-key` 传入的密钥仅保存在 `~/.rill/credentials.json`（POSIX 下权限为 `0600`），绝不写入目标代码仓。
+
+### Skills 与声明式插件（v1）
+
+- **来源优先级**：用户全局 Skill 始终优先于同名工作区 Skill（即使工作区已信任），工作区优先于插件；被遮蔽的版本仍作为冲突记录保留，CLI/Workbench 同时展示实际生效版本。
+- **显式信任**：Workbench 扩展页面只授权用户明确勾选的 `skills`/`plugins` 范围，绝不隐式授予 `config`、`models`、`mcp`；授权是增量的，可按范围撤销。
+- **安全安装**：同名安装默认返回 409 冲突，必须由用户确认替换；先在临时目录完成复制与 SHA-256 完整性校验，再原子替换，失败保留原版本。
+- **启停作用域**：启停状态按工作区、来源与所属插件区分；兼容旧 `extensions.json` 名称列表并平滑迁移，一个工作区的操作不会影响其他工作区或全局来源。
+- **技能检索**：模型可通过只读工具 [skills](docs/EXTENSIONS.md#native-skill-lookup) 分页浏览、按名称和描述检索、按名称读取正文。检索范围包括启动提示词中省略的生效技能。
+- **渐进加载预算**：启动提示词只含紧凑目录，不注入 `SKILL.md` 正文；描述超预算时生成完整目录 `rill_meta/extensions/SKILLS.md` 供按需读取，不会静默丢弃 Skill。Docker 会复制完整 Skill 目录（含 `references/`、`templates/`、`scripts/`），保持相对路径语义一致。
+- **Rules 只放必要约束**：只有 `kind: constraint` 的规则进入常驻提示词；`kind: guidance` 应改为按需加载的 Skill。规则来源、长度与截断情况记录在 `rill_meta/extensions/prompt_report.json`。
+- **MCP 边界**：本轮只提供声明式元数据；`declared`、`enabled`、`callable` 三态分开，MCP Runtime 实现前 `callable` 始终为 false。
+
+完整约定见 [Skills 与声明式插件](docs/EXTENSIONS.md)。
 
 ### 预算与定价护栏
 
@@ -376,6 +395,7 @@ rill config untrust --workspace ./my-repo
 ## 更多文档
 
 - [配置、自定义模型与工作区信任（English）](docs/CONFIGURATION.md)
+- [Skills 与声明式插件（English）](docs/EXTENSIONS.md)
 - [离线结果核验 `rill report`（English）](docs/REPORTING.md)
 - [实证基准测试摘要（English）](docs/BENCHMARKS.md)
 

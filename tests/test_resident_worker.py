@@ -113,6 +113,8 @@ def test_forced_worker_exit_task_recoverable(tmp_path: Path) -> None:
             claim = wait_for(lambda: (_c := _claim(home, task_id)) and _c.get("child_pid") and _c,
                              timeout=10, message="child pid recorded")
             child_pid = int(claim["child_pid"])
+            first_stderr = Path(claim["stderr_log"])
+            assert first_stderr.name == "worker.stderr.1.log" and first_stderr.is_file()
             st = worker_daemon.read_worker_status(home)
             daemon_pid = int(st["pid"])
             worker_daemon.stop_worker(home, force=True)
@@ -132,6 +134,8 @@ def test_forced_worker_exit_task_recoverable(tmp_path: Path) -> None:
             assert queued.get("queued") is True
             wait_for(lambda: task_status(home, task_id) == "waiting_approval", timeout=40,
                      message=f"status={task_status(home, task_id)}")
+            assert first_stderr.is_file()
+            assert (first_stderr.parent / "worker.stderr.2.log").is_file()
         finally:
             srv.release()
             worker_daemon.stop_worker(home, timeout_s=10)

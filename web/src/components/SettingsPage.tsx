@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { ExtensionsSettings } from "./ExtensionsSettings";
 import { ModelSettings } from "./ModelSettings";
 import { ColorPreferences } from "./ColorPreferences";
 import { Boxes, SlidersHorizontal, Palette, Puzzle, Settings, X, KeyRound, Monitor, Moon, Sun, Server, Wallet, ShieldCheck } from "lucide-react";
@@ -26,6 +27,7 @@ export type SettingsSection = typeof sections[number][0];
 interface SettingsPageProps {
   initialSection: SettingsSection;
   onClose: () => void;
+  workspace?: string;
   doctor: DoctorResponse | null;
   toast: string;
   prefs: UiPrefs;
@@ -40,7 +42,7 @@ interface SettingsPageProps {
 }
 
 export function SettingsPage({
-  initialSection, onClose, doctor, toast,
+  initialSection, onClose, workspace, doctor, toast,
   prefs,
   onChangePrefs,
   models,
@@ -84,18 +86,11 @@ export function SettingsPage({
           <div className="settings-content" ref={content}>
             <h2>{sections.find(([id]) => id === section)?.[1]}</h2>
             {section === "extensions" && (
-              <div className="box extension-info">
-                <div>
-                  <div className="spread"><strong>MCP SDK</strong>
-                    <span>{sdk == null ? "暂无检测结果" : sdk ? "已安装" : "未安装"}</span>
-                  </div>
-                  <small>此处仅显示本地依赖检测结果，暂不支持连接或管理 MCP 服务。</small>
-                </div>
-                <div>
-                  <strong>插件管理</strong>
-                  <small>当前版本尚未提供插件列表、安装或启停功能。</small>
-                </div>
-              </div>
+              <ExtensionsSettings
+                initialWorkspace={workspace ?? ""}
+                mcpSdkInstalled={sdk}
+                onChanged={onModelsChanged}
+              />
             )}
             {section === "colors" && <ColorPreferences prefs={prefs} onChange={onChangePrefs} />}
             <section hidden={section !== "general"}>

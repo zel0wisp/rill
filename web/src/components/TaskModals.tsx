@@ -13,9 +13,10 @@ export type ChatDraft = Pick<CreateTaskInput, "task" | "workdir" | "provider">;
 
 interface CreateTaskModalProps {
   automation: boolean;
-  initial: ChatDraft & { followups?: string[]; reference?: string } & Pick<CreateTaskInput, "source_chat_id" | "sandbox" | "airgap">;
+  initial: ChatDraft & { followups?: string[]; reference?: string } & Pick<CreateTaskInput, "source_chat_id" | "sandbox" | "airgap" | "profile">;
   models: ModelProfilePublic[];
   defaultModel: string;
+  defaultProfile?: "security" | "objective" | "neutral";
   onClose: () => void;
   onSubmit: (input: CreateTaskInput) => Promise<void>;
 }
@@ -24,6 +25,7 @@ export function CreateTaskModal({
   initial, automation,
   models,
   defaultModel,
+  defaultProfile = "neutral",
   onClose,
   onSubmit,
 }: CreateTaskModalProps) {
@@ -38,7 +40,7 @@ export function CreateTaskModal({
   });
   const [minutes, setMinutes] = useState("30");
   const [waves, setWaves] = useState("6");
-  const [profile, setProfile] = useState<"security" | "objective" | "neutral">("neutral");
+  const [profile, setProfile] = useState<"security" | "objective" | "neutral">(initial.profile || defaultProfile);
   const [mode, setMode] = useState<"audit" | "ctf">("audit");
   const [provider, setProvider] = useState(initial.provider || defaultModel || "deepseek");
   const [sandbox, setSandbox] = useState<"local" | "docker">(initial.sandbox ?? "local");

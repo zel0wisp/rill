@@ -12,9 +12,10 @@ SRC_ROOT = Path(__file__).resolve().parents[1] / "src" / "rill"
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 _FORBIDDEN_BY_LAYER: dict[str, tuple[str, ...]] = {
-    "core": ("rill.policies", "rill.packs", "rill.workbench", "fastapi", "uvicorn", "starlette"),
-    "runtime": ("rill.policies", "rill.packs", "rill.workbench", "fastapi", "uvicorn", "starlette"),
-    "config": ("rill.policies", "rill.packs", "rill.workbench", "fastapi", "uvicorn", "starlette"),
+    "core": ("rill.policies", "rill.packs", "rill.extensions", "rill.workbench", "fastapi", "uvicorn", "starlette"),
+    "runtime": ("rill.policies", "rill.packs", "rill.extensions", "rill.workbench", "fastapi", "uvicorn", "starlette"),
+    "config": ("rill.policies", "rill.packs", "rill.extensions", "rill.workbench", "fastapi", "uvicorn", "starlette"),
+    "extensions": ("rill.policies", "rill.packs", "rill.workbench", "fastapi", "uvicorn", "starlette"),
     "policies": ("rill.packs", "rill.workbench", "fastapi", "uvicorn", "starlette"),
     "packs": ("rill.workbench", "fastapi", "uvicorn", "starlette"),
     "service": ("rill.workbench", "fastapi", "uvicorn", "starlette"),

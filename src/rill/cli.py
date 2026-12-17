@@ -79,6 +79,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
         settlement_enabled=args.settlement,
         settlement_max_turns=args.settlement_max_turns,
         memory_path=Path(args.memory_file) if args.memory_file else None,
+        enable_extensions=not bool(args.no_extensions),
         feature_overrides={
             "cognitive_state": bool(args.cognitive_state),
             "coverage_ledger": bool(args.coverage_ledger),
@@ -136,6 +137,7 @@ def _cmd_campaign(args: argparse.Namespace) -> int:
         settlement_enabled=bool(args.settlement),
         settlement_max_turns=args.settlement_max_turns,
         memory_path=Path(args.memory_file) if args.memory_file else None,
+        enable_extensions=not bool(args.no_extensions),
     )
     try:
         summary = svc.run_task(req)
@@ -354,9 +356,131 @@ def _cmd_config(args: argparse.Namespace) -> int:
         print(json.dumps({"ok": True, "trusted": rec}, indent=2, ensure_ascii=False))
         return 0
     if action == "untrust":
-        existed = TrustStore().revoke(ws)
-        print(json.dumps({"ok": True, "revoked": existed, "workspace": str(ws.resolve())}, indent=2, ensure_ascii=False))
+        scopes = args.scope or None
+        existed = TrustStore().revoke(ws, scopes=scopes)
+        print(json.dumps({
+            "ok": True,
+            "revoked": existed,
+            "workspace": str(ws.resolve()),
+            "remaining_scopes": TrustStore().scopes_for(ws),
+        }, indent=2, ensure_ascii=False))
         return 0
+    return 1
+
+
+def _cmd_skills(args: argparse.Namespace) -> int:
+    from rill.extensions.skills import SkillRegistry
+
+    ws = Path(args.workspace) if getattr(args, "workspace", None) else Path.cwd()
+    reg = SkillRegistry(workspace=ws)
+    action = args.skills_cmd
+    try:
+        if action == "list":
+            items = [s.to_public_dict() for s in reg.list_skills(include_untrusted=True)]
+            if args.json:
+                print(json.dumps({"count": len(items), "skills": items}, indent=2, ensure_ascii=False))
+            else:
+                if not items:
+                    print("No skills discovered.")
+                for r in items:
+                    state = "active" if r["active"] else (r["blocked_reason"] or "inactive")
+                    print(f"  {r['name']:22s} src={r['source']:18s} [{state:19s}] {r['description']}")
+                    for conflict in r.get("conflicts") or []:
+                        print(
+                            f"    conflict: src={conflict.get('source')} "
+                            f"trusted={conflict.get('trusted')} "
+                            f"file={conflict.get('skill_file') or conflict.get('root_dir')}"
+                        )
+            return 0
+        if action == "show":
+            sk = reg.get(args.name, include_untrusted=True)
+            if sk is None:
+                print(f"Unknown skill: {args.name}", file=sys.stderr)
+                return 1
+            print(json.dumps(sk.to_public_dict(include_body=True), indent=2, ensure_ascii=False))
+            return 0
+        if action in ("enable", "disable"):
+            updated = reg.set_enabled(
+                args.name,
+                enabled=(action == "enable"),
+                source=getattr(args, "source", None),
+                global_scope=bool(getattr(args, "global_scope", False)),
+            )
+            print(json.dumps({"ok": True, "skill": updated.to_public_dict()}, indent=2, ensure_ascii=False))
+            return 0
+        if action == "install":
+            installed = reg.install_from_dir(Path(args.path), overwrite=bool(args.overwrite))
+            print(json.dumps({"ok": True, "installed": installed.to_public_dict()}, indent=2, ensure_ascii=False))
+            return 0
+        if action == "remove":
+            removed = reg.remove(args.name)
+            if not removed:
+                print(f"User skill {args.name!r} not found (only user skills under ~/.rill/skills can be removed).", file=sys.stderr)
+                return 1
+            print(json.dumps({"ok": True, "removed": args.name}, ensure_ascii=False))
+            return 0
+    except (KeyError, ValueError) as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    return 1
+
+
+def _cmd_plugins(args: argparse.Namespace) -> int:
+    from rill.extensions.plugins import PluginRegistry
+
+    ws = Path(args.workspace) if getattr(args, "workspace", None) else Path.cwd()
+    reg = PluginRegistry(workspace=ws)
+    action = args.plugins_cmd
+    try:
+        if action == "list":
+            items = [p.to_public_dict() for p in reg.list_plugins(include_untrusted=True)]
+            if args.json:
+                print(json.dumps({"count": len(items), "plugins": items}, indent=2, ensure_ascii=False))
+            else:
+                if not items:
+                    print("No plugins discovered.")
+                for r in items:
+                    state = "active" if r["active"] else (r["blocked_reason"] or "inactive")
+                    print(
+                        f"  {r['name']:22s} v{r['version']:8s} src={r['source']:10s} [{state:19s}] "
+                        f"skills={len(r['skills_dirs'])} rules={len(r['rule_files'])} mcp={len(r['mcp_server_names'])}"
+                    )
+                    for conflict in r.get("conflicts") or []:
+                        print(
+                            f"    conflict: src={conflict.get('source')} "
+                            f"trusted={conflict.get('trusted')} dir={conflict.get('root_dir')}"
+                        )
+            return 0
+        if action == "show":
+            pl = reg.get(args.name, include_untrusted=True)
+            if pl is None:
+                print(f"Unknown plugin: {args.name}", file=sys.stderr)
+                return 1
+            print(json.dumps(pl.to_public_dict(), indent=2, ensure_ascii=False))
+            return 0
+        if action in ("enable", "disable"):
+            updated = reg.set_enabled(
+                args.name,
+                enabled=(action == "enable"),
+                source=getattr(args, "source", None),
+                global_scope=bool(getattr(args, "global_scope", False)),
+            )
+            print(json.dumps({"ok": True, "plugin": updated.to_public_dict()}, indent=2, ensure_ascii=False))
+            return 0
+        if action == "install":
+            installed = reg.install_from_dir(Path(args.path), overwrite=bool(args.overwrite))
+            print(json.dumps({"ok": True, "installed": installed.to_public_dict()}, indent=2, ensure_ascii=False))
+            return 0
+        if action == "remove":
+            removed = reg.remove(args.name)
+            if not removed:
+                print(f"User plugin {args.name!r} not found (only user plugins under ~/.rill/plugins can be removed).", file=sys.stderr)
+                return 1
+            print(json.dumps({"ok": True, "removed": args.name}, ensure_ascii=False))
+            return 0
+    except (KeyError, ValueError) as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
     return 1
 
 
@@ -832,6 +956,7 @@ def main(argv: list[str] | None = None) -> int:
     p_run.add_argument("--settlement", action=argparse.BooleanOptionalAction, default=None, help="Enable bounded dual-semantic Settlement")
     p_run.add_argument("--settlement-max-turns", type=int, default=4)
     p_run.add_argument("--memory-file", default=None, help="Revisable exploration memory JSON path ($RILL_MEMORY_FILE)")
+    p_run.add_argument("--no-extensions", action="store_true", help="Disable Skills and declarative Plugins for this run")
     p_run.set_defaults(func=_cmd_run)
 
     # ---- rill campaign ----
@@ -868,6 +993,7 @@ def main(argv: list[str] | None = None) -> int:
     p_camp.add_argument("--settlement", action="store_true", default=True)
     p_camp.add_argument("--settlement-max-turns", type=int, default=4)
     p_camp.add_argument("--memory-file", default=None)
+    p_camp.add_argument("--no-extensions", action="store_true", help="Disable Skills and declarative Plugins for this campaign")
     p_camp.set_defaults(func=_cmd_campaign)
 
     # ---- rill models ----
@@ -918,9 +1044,12 @@ def main(argv: list[str] | None = None) -> int:
     pc_set.add_argument("key")
     pc_set.add_argument("value")
     pc_tr = cfg_sub.add_parser("trust", help="Grant explicit trust for a workspace's .rill/ extensions & config")
+    pc_tr.add_argument("--workspace", default=argparse.SUPPRESS)
     pc_tr.add_argument("--scope", action="append", choices=list(TRUST_SCOPES), default=None)
     pc_tr.add_argument("--note", default="")
-    cfg_sub.add_parser("untrust", help="Revoke trust for a workspace")
+    pc_untr = cfg_sub.add_parser("untrust", help="Revoke all trust or selected scopes for a workspace")
+    pc_untr.add_argument("--workspace", default=argparse.SUPPRESS)
+    pc_untr.add_argument("--scope", action="append", choices=list(TRUST_SCOPES), default=None)
     p_cfg.set_defaults(func=_cmd_config)
 
     # ---- rill memory ----
@@ -929,6 +1058,52 @@ def main(argv: list[str] | None = None) -> int:
     mem_sub = p_mem.add_subparsers(dest="mem_cmd", required=True)
     register_memory_subparsers(mem_sub)
     p_mem.set_defaults(func=dispatch_memory)
+
+    # ---- rill skills ----
+    p_sk = sub.add_parser("skills", help="List, inspect, install, and toggle SKILL.md extensions")
+    p_sk.add_argument("--workspace", default=None)
+    sk_sub = p_sk.add_subparsers(dest="skills_cmd", required=True)
+    ps_list = sk_sub.add_parser("list", help="List discovered skills with provenance and trust status")
+    ps_list.add_argument("--json", action="store_true")
+    ps_show = sk_sub.add_parser("show", help="Show skill metadata and SKILL.md body")
+    ps_show.add_argument("name")
+    ps_en = sk_sub.add_parser("enable", help="Enable a skill")
+    ps_en.add_argument("name")
+    ps_en.add_argument("--source", default=None, help="Optional source when duplicate names exist (user/workspace/plugin:<name>)")
+    ps_en.add_argument("--global", dest="global_scope", action="store_true", help="Apply to all workspaces")
+    ps_dis = sk_sub.add_parser("disable", help="Disable a skill")
+    ps_dis.add_argument("name")
+    ps_dis.add_argument("--source", default=None, help="Optional source when duplicate names exist (user/workspace/plugin:<name>)")
+    ps_dis.add_argument("--global", dest="global_scope", action="store_true", help="Apply to all workspaces")
+    ps_inst = sk_sub.add_parser("install", help="Install a local skill directory into ~/.rill/skills")
+    ps_inst.add_argument("path")
+    ps_inst.add_argument("--overwrite", action="store_true")
+    ps_rm = sk_sub.add_parser("remove", help="Remove a user-installed skill")
+    ps_rm.add_argument("name")
+    p_sk.set_defaults(func=_cmd_skills)
+
+    # ---- rill plugins ----
+    p_pl = sub.add_parser("plugins", help="List, inspect, install, and toggle declarative plugin packs (v1)")
+    p_pl.add_argument("--workspace", default=None)
+    pl_sub = p_pl.add_subparsers(dest="plugins_cmd", required=True)
+    pp_list = pl_sub.add_parser("list", help="List discovered declarative plugins with trust status")
+    pp_list.add_argument("--json", action="store_true")
+    pp_show = pl_sub.add_parser("show", help="Show plugin manifest details")
+    pp_show.add_argument("name")
+    pp_en = pl_sub.add_parser("enable", help="Enable a plugin")
+    pp_en.add_argument("name")
+    pp_en.add_argument("--source", default=None, help="Optional source when duplicate names exist (user/workspace)")
+    pp_en.add_argument("--global", dest="global_scope", action="store_true", help="Apply to all workspaces")
+    pp_dis = pl_sub.add_parser("disable", help="Disable a plugin")
+    pp_dis.add_argument("name")
+    pp_dis.add_argument("--source", default=None, help="Optional source when duplicate names exist (user/workspace)")
+    pp_dis.add_argument("--global", dest="global_scope", action="store_true", help="Apply to all workspaces")
+    pp_inst = pl_sub.add_parser("install", help="Install a local declarative plugin directory into ~/.rill/plugins")
+    pp_inst.add_argument("path")
+    pp_inst.add_argument("--overwrite", action="store_true")
+    pp_rm = pl_sub.add_parser("remove", help="Remove a user-installed plugin")
+    pp_rm.add_argument("name")
+    p_pl.set_defaults(func=_cmd_plugins)
 
     # ---- rill doctor ----
     p_doc = sub.add_parser("doctor", help="Diagnose environment, Docker, models, trust, and optional extras")

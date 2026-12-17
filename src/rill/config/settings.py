@@ -97,28 +97,64 @@ class TrustStore:
         scopes = entry.get("scopes") or []
         return scope in scopes or "*" in scopes
 
+    def scopes_for(self, workspace: Path) -> list[str]:
+        """Return the explicitly granted scopes for one workspace (without wildcard expansion)."""
+        key = _canonical_workspace(workspace)
+        entry = self.load()["workspaces"].get(key)
+        if not isinstance(entry, dict):
+            return []
+        scopes = entry.get("scopes") or []
+        return sorted({str(scope) for scope in scopes if isinstance(scope, str)})
+
     def grant(self, workspace: Path, *, scopes: list[str] | tuple[str, ...] = TRUST_SCOPES, note: str = "") -> dict[str, Any]:
         key = _canonical_workspace(workspace)
         data = self.load()
-        valid_scopes = sorted({s for s in scopes if s in TRUST_SCOPES or s == "*"})
+        existing = data["workspaces"].get(key)
+        if not isinstance(existing, dict):
+            existing = {}
+        # Trust grants are additive: adding a scope must never silently remove scopes
+        # that the user already authorized for this workspace.
+        merged_scopes = {s for s in (existing.get("scopes") or []) if isinstance(s, str)}
+        merged_scopes.update(s for s in scopes if s in TRUST_SCOPES or s == "*")
+        if not merged_scopes:
+            raise ValueError("At least one valid trust scope is required")
+        now = round(time.time(), 3)
         record = {
             "workspace": key,
-            "scopes": valid_scopes,
-            "granted_at": round(time.time(), 3),
-            "note": note,
+            "scopes": sorted(merged_scopes),
+            "granted_at": existing.get("granted_at", now),
+            "updated_at": now,
+            "note": note or str(existing.get("note") or ""),
         }
         data["workspaces"][key] = record
         _atomic_write_json(self.path, data)
         return record
 
-    def revoke(self, workspace: Path) -> bool:
+    def revoke(self, workspace: Path, scopes: list[str] | tuple[str, ...] | None = None) -> bool:
         key = _canonical_workspace(workspace)
         data = self.load()
-        existed = key in data["workspaces"]
-        if existed:
+        entry = data["workspaces"].get(key)
+        if not isinstance(entry, dict):
+            return False
+        if scopes is None:
             del data["workspaces"][key]
             _atomic_write_json(self.path, data)
-        return existed
+            return True
+        requested = {s for s in scopes if isinstance(s, str)}
+        current = {s for s in (entry.get("scopes") or []) if isinstance(s, str)}
+        if "*" in current and requested.intersection(TRUST_SCOPES):
+            current = (current - {"*"}) | set(TRUST_SCOPES)
+        remaining = current - requested
+        if remaining == current:
+            return False
+        if remaining:
+            entry["scopes"] = sorted(remaining)
+            entry["updated_at"] = round(time.time(), 3)
+            data["workspaces"][key] = entry
+        else:
+            del data["workspaces"][key]
+        _atomic_write_json(self.path, data)
+        return True
 
     def list_trusted(self) -> list[dict[str, Any]]:
         return list(self.load()["workspaces"].values())
@@ -236,5 +272,6 @@ def resolve_config(
             "workspace_config": str(ws_cfg_path) if ws_cfg_path is not None else None,
         },
         "workspace_trusted": ws_trusted,
+        "workspace_trust_scopes": trust.scopes_for(workspace) if workspace is not None else [],
         "blocked_workspace_keys": blocked_workspace_keys,
     }

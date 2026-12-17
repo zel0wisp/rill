@@ -85,6 +85,7 @@ class CampaignConfig:
     enable_context_pruner: bool = True
     config_home: Path | None = None
     require_acceptance: bool = False
+    enable_extensions: bool = True
 
 
 def _latest_activity_mtime(paths: list[Path]) -> float:
@@ -525,6 +526,7 @@ def run_campaign(cfg: CampaignConfig) -> dict[str, Any]:
             settlement_max_turns=cfg.settlement_max_turns,
             settlement_scope=wave_settlement_scope,
             profile=cfg.profile,
+            enable_extensions=cfg.enable_extensions,
             extra_mounts=extra_mounts,
             extra_env=wave_extra_env,
             features=wave_ab,

@@ -891,21 +891,25 @@ class WorkerDaemon:
         else:
             options["start_new_session"] = True
         log_path = client_log_path(self.home, task_id)
+        sess_dir = Path(self.queue._state(task_id).load().session_dir)
+        launch_round, stderr_path = self.queue._next_stderr_log(sess_dir)
         try:
             log_path.parent.mkdir(parents=True, exist_ok=True)
             log_fh = log_path.open("ab")
         except OSError:
             log_fh = None
         try:
-            proc = subprocess.Popen(
-                [sys.executable, "-m", "rill.service.worker", task_id],
-                stdin=subprocess.DEVNULL,
-                stdout=log_fh if log_fh is not None else subprocess.DEVNULL,
-                stderr=subprocess.STDOUT if log_fh is not None else subprocess.DEVNULL,
-                cwd=_src_root(),
-                env=env,
-                **options,
-            )
+            with stderr_path.open("ab") as stderr_fh:
+                proc = subprocess.Popen(
+                    [sys.executable, "-m", "rill.service.worker", task_id],
+                    stdin=subprocess.DEVNULL,
+                    stdout=log_fh if log_fh is not None else subprocess.DEVNULL,
+                    stderr=stderr_fh,
+                    cwd=_src_root(),
+                    env=env,
+                    **options,
+                )
+            claim.update(launch_round=launch_round, stderr_log=str(stderr_path))
         except OSError as exc:
             if log_fh is not None:
                 with contextlib.suppress(Exception):
