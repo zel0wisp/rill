@@ -56,7 +56,7 @@ export function UsagePopover({ task }: { task: TaskRecord }) {
         </div>
         <div className="spread"><span>费用</span><b>{known ? formatCost(cost) : "暂无数据"}</b></div>
         {percent != null && <progress aria-label="预算占比" max={100} value={Math.min(percent, 100)} />}
-        <div className="spread"><span>预算上限</span><span>{limit == null ? "未设置" : formatCost(limit)}{percent != null && " · 已用 " + Math.round(percent) + "%"}</span></div>
+        <div className="spread"><span>预算上限</span><span>{limit == null ? "不限" : formatCost(limit)}{percent != null && " · 已用 " + Math.round(percent) + "%"}</span></div>
         <hr/>
         <div className="spread"><span>当前模型</span><b>{task.model_id || task.provider_alias || "默认"}</b></div>
         <div className="spread"><span>运行轮次</span><b>{turns ?? "—"}</b></div>

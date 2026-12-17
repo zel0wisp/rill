@@ -88,7 +88,7 @@ class FeatureConfig:
     recon_effort: str = "low"
     deep_effort: str = "medium"
     max_subagents: int = 8
-    max_total_cost_usd: float = 0.40
+    max_total_cost_usd: float | None = 0.40
     max_subagent_depth: int = 1
     max_subagent_concurrency: int = 3
     stuck_hard_stop_nudges: int = 0
@@ -431,7 +431,7 @@ def _attach_modules(agent: Agent, spec: RunSpec) -> dict[str, Any]:
             provider_preset=resolved.alias,
             model=resolved.model,
             max_subagents=ab.max_subagents,
-            max_total_cost_usd=ab.max_total_cost_usd,
+            **({} if ab.max_total_cost_usd is None else {"max_total_cost_usd": ab.max_total_cost_usd}),
             max_depth=ab.max_subagent_depth,
             max_concurrency=ab.max_subagent_concurrency,
             budget_path=spec.shared_budget_path,

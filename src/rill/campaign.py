@@ -17,6 +17,7 @@ Design philosophy:
 """
 from __future__ import annotations
 
+import itertools
 import json
 import os
 import subprocess
@@ -67,11 +68,11 @@ class CampaignConfig:
     goal_scope: list[str] | None = None
     goal_criteria: list[GoalCriterion] | None = None
     # Generous outer campaign budgets (governed by model self-handoff + wall-clock + cost + StuckGuard + 60K pruner)
-    max_total_wall_s: int = 18000       # 5 hours total hard buzzer
-    max_total_cost_usd: float = 2.50    # Global USD ceiling (parent + all sub-agents)
+    max_total_wall_s: int | None = 18000       # 5 hours total hard buzzer
+    max_total_cost_usd: float | None = 2.50    # Global USD ceiling (parent + all sub-agents)
     wave_max_wall_s: int = 3600         # 60 min generous per-wave safety cap (model decides earlier)
     wave_max_turns: int | None = None   # Unlimited by default so tight turn caps never interrupt healthy runs mid-stride
-    max_waves: int = 24
+    max_waves: int | None = 24
     # Watchdog resilience & loop circuit-breaker settings
     stall_timeout_s: int = 600          # Kill & recover if no heartbeat for 10 min
     watchdog_poll_s: float = 15.0
@@ -153,8 +154,8 @@ class CampaignWatchdog:
         campaign_dir: Path,
         meta_dir: Path,
         campaign_t0: float,
-        max_total_wall_s: int,
-        max_total_cost_usd: float,
+        max_total_wall_s: int | None,
+        max_total_cost_usd: float | None,
         stall_timeout_s: int,
         poll_s: float,
         prior_parent_cost_usd: float,
@@ -243,7 +244,7 @@ class CampaignWatchdog:
             total_elapsed = now_ts - self.campaign_t0
 
             # 1. Hard campaign wall-clock buzzer
-            if total_elapsed >= self.max_total_wall_s + 90:
+            if self.max_total_wall_s is not None and total_elapsed >= self.max_total_wall_s + 90:
                 self._kill_active(f"global wall-clock buzzer reached ({total_elapsed:.0f}s >= {self.max_total_wall_s}s)")
                 return
 
@@ -275,7 +276,7 @@ class CampaignWatchdog:
             self._write_status(state="healthy", idle_s=round(idle_s, 1))
 
             if (self.max_total_cost_usd == 0.0 and total_cost > 1e-9) or (
-                self.max_total_cost_usd > 0.0 and total_cost >= self.max_total_cost_usd
+                self.max_total_cost_usd is not None and self.max_total_cost_usd > 0.0 and total_cost >= self.max_total_cost_usd
             ):
                 self._kill_active(f"global cost ceiling reached (${total_cost:.4f} / ${self.max_total_cost_usd:.4f})")
                 return
@@ -300,15 +301,18 @@ def _compose_wave_prompt(
     *,
     handoff_text: str,
     ledger_snap: dict[str, int],
-    remaining_wall_s: float,
-    remaining_cost_usd: float,
+    remaining_wall_s: float | None,
+    remaining_cost_usd: float | None,
     goal_anchor: str = "",
 ) -> str:
+    wall_label = "unlimited" if remaining_wall_s is None else f"{remaining_wall_s:.0f}s"
+    cost_label = "unlimited" if remaining_cost_usd is None else f"USD {remaining_cost_usd:.4f}"
     if cfg.require_acceptance:
+        cycle = str(wave_num) if cfg.max_waves is None else f"{wave_num} of {cfg.max_waves}"
         return (
             f"{goal_anchor or cfg.task}\n\n"
-            f"Work cycle {wave_num} of {cfg.max_waves}. Remaining time {remaining_wall_s:.0f}s, "
-            f"remaining budget USD {remaining_cost_usd:.4f}. "
+            f"Work cycle {cycle}. Remaining time {wall_label}, "
+            f"remaining task budget {cost_label}. "
             "Work toward the approved objective. Respect its scope and ask for clarification when blocked. "
             f"Include {CAMPAIGN_COMPLETE_MARKER} on its own line when the result is ready for review. "
             "Otherwise summarize progress and remaining work for the next cycle.\n"
@@ -322,7 +326,7 @@ def _compose_wave_prompt(
     env_block = (
         "\n\n---\n"
         f"[Campaign Environment | Wave {wave_num} | Wave cap: {wave_cap_str} | "
-        f"Remaining total budget: {remaining_wall_s / 60:.1f} min, ~${remaining_cost_usd:.2f}]\n"
+        f"Remaining total budget: {wall_label}, {cost_label}]\n"
         "You have full autonomy over how you plan, audit, spawn sub-agents, verify, and pace this campaign. "
         "Your persistent project ledger (`$RILL_LEDGER_FILE`, inspect via `python3 -m rill.packs.security.tools ledger`) and persistent "
         "cross-wave scratch directory (`$RILL_CAMPAIGN_SCRATCH`) survive across waves (note: container `/tmp` is wiped between waves). "
@@ -362,11 +366,9 @@ def run_campaign(cfg: CampaignConfig) -> dict[str, Any]:
     host_goal = meta_dir / "goal.json"
     state_file = meta_dir / "campaign_state.json"
     PersistentProjectLedger(host_ledger)
-    SharedBudgetPool(
-        host_budget,
-        max_subagents=cfg.max_subagents_total,
-        max_total_cost_usd=cfg.max_total_cost_usd,
-    )
+    # The legacy delegate pool has its own defaults when there is no campaign ceiling.
+    pool_limits = {} if cfg.max_total_cost_usd is None else {"max_total_cost_usd": cfg.max_total_cost_usd}
+    SharedBudgetPool(host_budget, max_subagents=cfg.max_subagents_total, **pool_limits)
     goal_store = GoalStore(
         host_goal,
         objective=cfg.task,
@@ -402,17 +404,19 @@ def run_campaign(cfg: CampaignConfig) -> dict[str, Any]:
             # Never silently reset progress on a corrupt checkpoint.
             raise ValueError(f"检查点文件损坏，拒绝静默重置：{state_file} ({exc})") from exc
 
-    for wave_num in range(start_wave, cfg.max_waves + 1):
+    cycles = itertools.count(start_wave) if cfg.max_waves is None else range(start_wave, cfg.max_waves + 1)
+    for wave_num in cycles:
         if cfg.cancel_event is not None and cfg.cancel_event.is_set():
             final_status = "cancelled"
             stop_reason = "user_requested"
             break
         elapsed_total = elapsed_prior_s + (time.time() - t0)
-        remaining_wall = cfg.max_total_wall_s - elapsed_total
+        remaining_wall = None if cfg.max_total_wall_s is None else cfg.max_total_wall_s - elapsed_total
         sub_spent = float(SharedBudgetPool(host_budget).stats().get("spent_usd") or 0.0)
-        remaining_cost = cfg.max_total_cost_usd - (total_parent_cost + sub_spent)
+        remaining_cost = (None if cfg.max_total_cost_usd is None else
+                          cfg.max_total_cost_usd - (total_parent_cost + sub_spent))
 
-        if remaining_wall < 90:
+        if remaining_wall is not None and remaining_wall < 90:
             final_status = "completed_wall_budget"
             stop_reason = f"remaining wall-clock time {remaining_wall:.0f}s < 90s"
             break
@@ -421,15 +425,17 @@ def run_campaign(cfg: CampaignConfig) -> dict[str, Any]:
                 final_status = "completed_cost_budget"
                 stop_reason = f"zero-budget ceiling exceeded (${total_parent_cost + sub_spent:.4f} > $0.00)"
                 break
-        elif remaining_cost <= 1e-9:
+        elif remaining_cost is not None and remaining_cost <= 1e-9:
             final_status = "completed_cost_budget"
             stop_reason = f"global cost ceiling reached (${total_parent_cost + sub_spent:.4f} / ${cfg.max_total_cost_usd:.4f})"
             break
 
         before_snap = _ledger_snapshot(host_ledger)
         if cfg.event_bus is not None:
-            cfg.event_bus.emit("wave.started", actor="system", payload={"wave": wave_num, "remaining_cost_usd": round(remaining_cost, 6)})
-        wave_wall_s = int(min(cfg.wave_max_wall_s, remaining_wall))
+            cfg.event_bus.emit("wave.started", actor="system", payload={
+                "wave": wave_num, "remaining_cost_usd": None if remaining_cost is None else round(remaining_cost, 6),
+            })
+        wave_wall_s = cfg.wave_max_wall_s if remaining_wall is None else int(min(cfg.wave_max_wall_s, remaining_wall))
         wave_sess = sessions_root / f"wave_{wave_num:02d}"
         wave_sess.mkdir(parents=True, exist_ok=True)
 
@@ -474,7 +480,10 @@ def run_campaign(cfg: CampaignConfig) -> dict[str, Any]:
             prior_parent_cost_usd=total_parent_cost,
         )
 
-        is_final_deadline_wave = bool(remaining_wall <= cfg.wave_max_wall_s + 120 or wave_num >= cfg.max_waves)
+        is_final_deadline_wave = (
+            (remaining_wall is not None and remaining_wall <= cfg.wave_max_wall_s + 120)
+            or (cfg.max_waves is not None and wave_num >= cfg.max_waves)
+        )
         wave_settlement_scope = "task_deadline" if is_final_deadline_wave else "per_run_budget"
         wave_ab, _ = resolve_profile(
             cfg.profile,
@@ -503,7 +512,7 @@ def run_campaign(cfg: CampaignConfig) -> dict[str, Any]:
             reasoning_effort=cfg.reasoning_effort,
             max_turns=cfg.wave_max_turns,
             max_wall_s=wave_wall_s,
-            max_cost_usd=max(0.0, remaining_cost),
+            max_cost_usd=remaining_cost,
             bash_timeout_s=45,
             subagent_timeout_s=300,
             sandbox=cfg.sandbox,
@@ -536,9 +545,11 @@ def run_campaign(cfg: CampaignConfig) -> dict[str, Any]:
             on_runtime_ready=cfg.on_runtime_ready,
         )
 
+        wall_label = "unlimited" if remaining_wall is None else f"{remaining_wall / 60:.1f}m"
+        cost_label = "unlimited" if remaining_cost is None else f"${remaining_cost:.2f}"
         print(
-            f"\n[campaign] === Starting Wave {wave_num} (wall_cap={wave_wall_s}s, rem_total={remaining_wall/60:.1f}m, "
-            f"rem_cost=${remaining_cost:.2f}) ===",
+            f"\n[campaign] === Starting Wave {wave_num} (wall_cap={wave_wall_s}s, rem_total={wall_label}, "
+            f"rem_cost={cost_label}) ===",
             flush=True,
         )
         watchdog.start_wave(wave_num, wave_sess, container_name)
@@ -656,6 +667,12 @@ def run_campaign(cfg: CampaignConfig) -> dict[str, Any]:
             stop_reason = f"model emitted {CAMPAIGN_COMPLETE_MARKER} on wave {wave_num}"
             break
 
+        # A global refusal cannot be fixed by starting a fresh, unbounded wave.
+        if wave_status == "stopped_max_cost" or res.get("stop_reason") == "budget_exhausted":
+            final_status = "completed_cost_budget"
+            stop_reason = res.get("stop_reason") or "budget_exhausted"
+            break
+
         # Watchdog cross-wave circuit breakers (prevent multi-hour runaway loops)
         any_ledger_progress = sum(delta.values()) > 0
         is_bad_wave = wave_status in ("stopped_stuck_loop", "watchdog_tripped", "error", "timeout")
@@ -716,6 +733,9 @@ def run_campaign(cfg: CampaignConfig) -> dict[str, Any]:
             "settlement_max_turns": cfg.settlement_max_turns,
             "enable_goal_tool": cfg.enable_goal_tool,
             "enable_team_tool": cfg.enable_team_tool,
+            "max_waves": cfg.max_waves,
+            "max_total_wall_s": cfg.max_total_wall_s,
+            "max_total_cost_usd": cfg.max_total_cost_usd,
             "wave_max_turns": cfg.wave_max_turns,
             "wave_max_wall_s": cfg.wave_max_wall_s,
             "airgap": cfg.docker_egress_allowlist is not None,

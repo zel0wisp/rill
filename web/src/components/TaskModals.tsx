@@ -21,6 +21,26 @@ interface CreateTaskModalProps {
   onSubmit: (input: CreateTaskInput) => Promise<void>;
 }
 
+function LimitField({ label, value, onChange, unlimited, onToggle, min, step = 1 }: {
+  label: string; value: string; onChange: (value: string) => void;
+  unlimited: boolean; onToggle: (checked: boolean) => void; min: number; step?: number;
+}) {
+  return (
+    <div className="field-label">
+      <div className="limit-heading">
+        <span>{label}</span>
+        <label>
+          <input type="checkbox" aria-label={label + "不限"} checked={unlimited}
+            onChange={(e) => onToggle(e.target.checked)} />不限
+        </label>
+      </div>
+      <input className="field-input" type="number" aria-label={label} min={min} step={step}
+        disabled={unlimited} required={!unlimited} placeholder={unlimited ? "不限" : undefined}
+        value={unlimited ? "" : value} onChange={(e) => onChange(e.target.value)} />
+    </div>
+  );
+}
+
 export function CreateTaskModal({
   initial, automation,
   models,
@@ -47,6 +67,10 @@ export function CreateTaskModal({
   const [effort, setEffort] = useState<"low" | "medium" | "high">("medium");
   const [maxTurns, setMaxTurns] = useState("60");
   const [maxCost, setMaxCost] = useState("0.40");
+  const [noTime, setNoTime] = useState(false);
+  const [noWaves, setNoWaves] = useState(false);
+  const [noTurns, setNoTurns] = useState(false);
+  const [noCost, setNoCost] = useState(false);
   const [enableGoal, setEnableGoal] = useState(true);
   const [enableTeam, setEnableTeam] = useState(false);
   const [settlement, setSettlement] = useState(true);
@@ -71,8 +95,9 @@ export function CreateTaskModal({
         source_chat_id: initial.source_chat_id,
         ...(automation ? {
           delivery_checks: deliveryChecks(rules, review),
-          max_waves: Number(waves), wave_max_turns: Number(maxTurns),
-          max_wall_s: Number(minutes) * 60,
+          max_waves: noWaves ? "unlimited" as const : Number(waves),
+          wave_max_turns: noTurns ? null : Number(maxTurns),
+          max_wall_s: noTime ? "unlimited" as const : Number(minutes) * 60,
         } : {}),
         title: title.trim() || undefined,
         profile,
@@ -81,8 +106,8 @@ export function CreateTaskModal({
         sandbox,
         effort,
         airgap,
-        max_turns: maxTurns.trim() ? Number(maxTurns) : null,
-        max_total_cost: maxCost.trim() !== "" ? Number(maxCost) : null,
+        max_turns: automation && noTurns ? null : Number(maxTurns),
+        max_total_cost: automation && noCost ? "unlimited" : Number(maxCost),
         enable_goal_tool: enableGoal,
         enable_team_tool: enableTeam,
         settlement_enabled: settlement,
@@ -111,7 +136,7 @@ export function CreateTaskModal({
             {initial.source_chat_id && <small>原聊天将保留。请核对目标与全部补充，删除已经失效的要求。</small>}
             <textarea
               className="field-textarea"
-              rows={3}
+              rows={automation ? 2 : 3}
               required
               placeholder="例如，给这个项目整理一份快速入门文档。"
               value={task}
@@ -145,17 +170,22 @@ export function CreateTaskModal({
           </div>
 
           {automation && <DeliveryEditor rules={rules} change={setRules} review={review} setReview={setReview} />}
+          {automation && (
+            <div className="form-grid automation-limits" role="group" aria-label="任务上限">
+              <LimitField label="最长运行时间（分钟）" value={minutes} onChange={setMinutes}
+                min={2} unlimited={noTime} onToggle={setNoTime} />
+              <LimitField label="最多执行周期" value={waves} onChange={setWaves}
+                min={1} unlimited={noWaves} onToggle={setNoWaves} />
+              <LimitField label="每周期轮次" value={maxTurns} onChange={setMaxTurns}
+                min={1} unlimited={noTurns} onToggle={setNoTurns} />
+              <LimitField label="预算（USD，0 仅免费）" value={maxCost} onChange={setMaxCost}
+                min={0} step={0.01} unlimited={noCost} onToggle={setNoCost} />
+              {noCost && <small role="status" className="limit-notice">
+                本任务不设费用上限，付费模型可能持续扣费。已设置的全局日、月预算仍生效。
+              </small>}
+            </div>
+          )}
           <div className="form-grid">
-            {automation && <>
-              <label className="field-label">最长运行时间（分钟）
-                <input className="field-input" type="number" required min={2} value={minutes}
-                  onChange={e => setMinutes(e.target.value)} />
-              </label>
-              <label className="field-label">最多执行周期
-                <input className="field-input" type="number" required min={1} value={waves}
-                  onChange={e => setWaves(e.target.value)} />
-              </label>
-            </>}
             <label className="field-label">
               配置档（profile）
               <select
@@ -211,8 +241,8 @@ export function CreateTaskModal({
                 </select>
               </div>
             </label>
-            <label className="field-label">
-              {automation ? "每周期轮次" : "最大轮次"} / 预算上限（USD，0 仅免费）
+            {!automation && <label className="field-label">
+              最大轮次 / 预算上限（USD，0 仅免费）
               <div className="row">
                 <input
                   className="field-input mono"
@@ -232,7 +262,7 @@ export function CreateTaskModal({
                   placeholder="USD"
                 />
               </div>
-            </label>
+            </label>}
           </div>
 
           <div className="row wrap" style={{ gap: 16, paddingTop: 4 }}>
@@ -258,7 +288,7 @@ export function CreateTaskModal({
             <div style={{ color: "var(--red)", fontSize: 13 }}>{error}</div>
           ) : null}
 
-          <div className="spread" style={{ marginTop: 6 }}>
+          <div className="spread task-form-actions">
             <small>{automation ? "关闭网页或服务后仍会在后台运行。请确认工作区、执行环境与预算。" : "处理当前请求后等待下一条消息。"}</small>
             <div className="row">
               <button type="button" className="btn-edge" onClick={onClose}>

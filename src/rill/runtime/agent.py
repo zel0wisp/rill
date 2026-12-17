@@ -2040,7 +2040,8 @@ class Agent:
         while True:
             m = self.meta
             in_settlement = bool(self._settlement and self._settlement.active)
-            if not in_settlement and m["turn"] - start_turn >= int(self.cfg.get("max_turns") or 10**9):
+            turn_limit = self.cfg.get("max_turns")
+            if not in_settlement and turn_limit and m["turn"] - start_turn >= int(turn_limit):
                 self.last_stop_reason = "max_turns"
                 return "stopped_max_turns", f"max_turns={self.cfg.get('max_turns')} reached"
             if not in_settlement:

@@ -193,7 +193,8 @@ class AutomationQueue:
                          profile=cfg.profile, mode=cfg.mode, provider=cfg.provider_preset,
                          model=cfg.model, effort=cfg.reasoning_effort, sandbox=cfg.sandbox,
                          airgap=cfg.docker_egress_allowlist is not None, docker_image=cfg.docker_image,
-                         max_total_cost=cfg.max_total_cost_usd, max_wall_s=cfg.max_total_wall_s,
+                         max_total_cost=cfg.max_total_cost_usd if cfg.max_total_cost_usd is not None else "unlimited",
+                         max_wall_s=cfg.max_total_wall_s if cfg.max_total_wall_s is not None else "unlimited",
                          memory_path=req.memory_path.resolve() if req.memory_path else None)
         path = self._path(plan.task_id)
         self.service._commit_task_context(plan, queued=True)
@@ -262,9 +263,11 @@ class AutomationQueue:
                     if not isinstance(saved, dict) or not isinstance(saved.get("waves"), list):
                         raise ValueError(f"检查点格式无效，无法恢复：{checkpoint}")
                     cfg = plan.exec_cfg
-                    if (len(saved["waves"]) >= cfg.max_waves or
-                            cfg.max_total_wall_s - saved.get("elapsed_total_s", 0) < 90 or
-                            (cfg.max_total_cost_usd > 0 and saved.get("total_parent_cost", 0) >= cfg.max_total_cost_usd)):
+                    if ((cfg.max_waves is not None and len(saved["waves"]) >= cfg.max_waves) or
+                            (cfg.max_total_wall_s is not None and
+                             cfg.max_total_wall_s - saved.get("elapsed_total_s", 0) < 90) or
+                            (cfg.max_total_cost_usd is not None and cfg.max_total_cost_usd > 0 and
+                             saved.get("total_parent_cost", 0) >= cfg.max_total_cost_usd)):
                         raise ValueError("已达到原执行上限，请核对已交付内容后新建任务并重新授权预算。")
                 clear_cancel_request(cancel_request_path_for(state.path))
                 from rill.service import recovery

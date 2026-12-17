@@ -14,7 +14,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Literal
 
 from rill.campaign import CampaignConfig, run_campaign
 from rill.config.settings import resolve_config
@@ -143,8 +143,9 @@ class TaskRequest:
     extra_mounts: list[str] = field(default_factory=list)
     shell: str | None = None
     max_turns: int | None = None
-    max_wall_s: int | None = None
-    max_total_cost: float | None = None
+    # Omitted/null inherits existing defaults. Only an explicit opt-in removes a task cap.
+    max_wall_s: int | Literal["unlimited"] | None = None
+    max_total_cost: float | Literal["unlimited"] | None = None
     max_subagents: int = 8
     enable_subagent: bool = False
     enable_goal_tool: bool | None = None
@@ -156,7 +157,7 @@ class TaskRequest:
     # Campaign-specific
     wave_max_wall_s: int = 3600
     wave_max_turns: int | None = None
-    max_waves: int = 24
+    max_waves: int | Literal["unlimited"] = 24
     stall_timeout_s: int = 600
     stuck_hard_stop: int = 4
     resume: bool = False
@@ -490,12 +491,18 @@ class RillService:
         sandbox = req.sandbox or "docker"
         docker_image = req.docker_image or str(cfg.get("docker_image") or "rill-sandbox:latest")
         airgap = bool(req.airgap if req.airgap is not None else (bool(req.egress_allow) or cfg.get("airgap", False)))
-        max_cost = self._resolve_budget_cap(req.max_total_cost, cfg_bundle, fallback=2.50, is_campaign=True)
-
+        max_cost = (None if req.max_total_cost == "unlimited" else
+                    self._resolve_budget_cap(req.max_total_cost, cfg_bundle, fallback=2.50, is_campaign=True))
+        max_waves = None if req.max_waves == "unlimited" else req.max_waves
+        wall = None if req.max_wall_s == "unlimited" else req.max_wall_s
+        if req.max_wall_s is None:
+            wall = 18000
         automatic = req.interaction_mode == "autonomous"
-        if automatic and (not math.isfinite(max_cost) or req.max_waves < 1 or
-                          (req.max_wall_s is not None and req.max_wall_s < 90)):
-            raise ValueError("自动化任务需要有效的预算、至少一轮和至少 90 秒执行时间。")
+        if automatic and ((max_cost is not None and not math.isfinite(max_cost)) or
+                          (max_waves is not None and max_waves < 1) or
+                          (wall is not None and wall < 90) or
+                          (req.wave_max_turns is not None and req.wave_max_turns < 1)):
+            raise ValueError("请设置有效的预算、至少一个周期、每周期至少一轮、至少 90 秒，或选择不限。")
         criteria = _delivery_criteria(req, workdir) if automatic else None
 
         ccfg = CampaignConfig(
@@ -513,11 +520,11 @@ class RillService:
             docker_image=docker_image,
             docker_egress_allowlist=(list(req.egress_allow or []) if airgap else None),
             extra_mounts=list(req.extra_mounts or []),
-            max_total_wall_s=req.max_wall_s or 18000,
+            max_total_wall_s=wall,
             max_total_cost_usd=max_cost,
             wave_max_wall_s=req.wave_max_wall_s,
             wave_max_turns=req.wave_max_turns,
-            max_waves=req.max_waves,
+            max_waves=max_waves,
             stall_timeout_s=req.stall_timeout_s,
             max_subagents_total=req.max_subagents,
             stuck_hard_stop_nudges=req.stuck_hard_stop,
@@ -553,6 +560,10 @@ class RillService:
         """Pure validation and planning step with zero disk, registry, or active-handle side effects."""
         if req.interaction_mode not in (None, "chat", "autonomous"):
             raise ValueError("Unknown interaction mode")
+        if req.interaction_mode != "autonomous" and "unlimited" in (
+            req.max_wall_s, req.max_waves, req.max_total_cost
+        ):
+            raise ValueError("不限选项仅适用于自动化任务。")
         if req.interaction_mode and not req.task.strip():
             raise ValueError("请输入消息或任务目标。")
         if req.interaction_mode == "chat" and (req.kind != "run" or req.resume):
@@ -682,6 +693,12 @@ class RillService:
                 max_cost_usd=plan.meta["max_cost_usd"],
                 status="pending",
             )
+            if plan.req.interaction_mode == "autonomous" and isinstance(plan.exec_cfg, CampaignConfig):
+                rec.summary["automation_limits"] = {
+                    "max_wall_s": plan.exec_cfg.max_total_wall_s,
+                    "max_waves": plan.exec_cfg.max_waves,
+                    "wave_max_turns": plan.exec_cfg.wave_max_turns,
+                }
             if plan.req.interaction_mode == "chat" and isinstance(plan.exec_cfg, RunSpec):
                 spec = plan.exec_cfg
                 rec.summary["chat_settings"] = {

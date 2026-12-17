@@ -22,7 +22,7 @@ def resolve_profile(
     mode: str = "audit",
     enable_subagent: bool = False,
     max_subagents: int = 8,
-    max_total_cost_usd: float = 0.40,
+    max_total_cost_usd: float | None = 0.40,
     overrides: dict[str, Any] | None = None,
 ) -> tuple[FeatureConfig, dict[str, Any]]:
     prof = (profile or "security").strip().lower()
