@@ -2,7 +2,7 @@
 
 **Rill** is a minimal-intrusion autonomous agent runtime built around **stable user-owned goals, free exploration methods, trustworthy accounting, and optional domain packs** (including defensive security auditing).
 
-Rill runs natively on **Windows (Git Bash / PowerShell)**, **Linux**, **macOS**, and **Docker sandboxes** (with opt-in `--airgap` isolation). The core CLI has only one required dependency (`requests`); **MCP** (`mcp` SDK) and **Workbench UI** (`fastapi`/`uvicorn`) are clean optional extras.
+Rill runs on **Windows (Git Bash / PowerShell)**, **Linux**, **macOS**, and **Docker sandboxes** (with opt-in `--airgap` isolation). The core CLI requires `requests` and `anthropic`. The optional `[ui]` extra installs FastAPI and Uvicorn for Workbench. The `[mcp]` extra installs the SDK for dependency detection only. Connecting MCP servers and managing plugins are still planned.
 
 ---
 
@@ -42,6 +42,7 @@ git clone https://github.com/zel0wisp/rill.git
 cd rill
 pip install -e .
 pip install -e ".[dev]"          # pytest regression suite
+pip install -e ".[ui]"           # bundled Workbench UI and HTTP/SSE server
 ```
 
 ### Optional Docker Sandbox Image

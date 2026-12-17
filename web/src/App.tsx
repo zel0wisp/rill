@@ -366,7 +366,11 @@ export function App() {
     try {
       const res = await api.sendMessage(selectedTaskId, message);
       if (res.mode === "queued_live") {
-        toast("消息已插入当前对话，Rill 将立即响应");
+        if (!res.delivered_live) {
+          toast("消息未送达，草稿已保留，请稍后重试");
+          return false;
+        }
+        toast("消息已加入当前任务的队列");
       }
       void api.getTask(selectedTaskId).then((s) => {
         if (currentTask.current === selectedTaskId) setSnapshot(s);

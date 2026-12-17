@@ -175,6 +175,7 @@ class _ActiveHandle:
         self.cancel_cb: Callable[[], None] | None = None
         self.team_manager: Any = None
         self.agent: Any = None
+        self.inbox_lock = threading.RLock()
         self.thread: threading.Thread | None = None
         self.result: dict[str, Any] | None = None
         self.error: str | None = None
@@ -565,7 +566,8 @@ class RillService:
         def _on_runtime_ready(rt: dict[str, Any]) -> None:
             handle.cancel_cb = rt.get("cancel_cb")
             handle.team_manager = rt.get("team_manager")
-            handle.agent = rt.get("agent")
+            with handle.inbox_lock:
+                handle.agent = rt.get("agent")
             creq = read_cancel_request(handle.cancel_path)
             if handle.cancel_event.is_set() or (creq is not None and creq.get("acknowledged_at") is None):
                 reason = handle.cancel_reason or str((creq or {}).get("reason") or "user_requested")
@@ -648,10 +650,15 @@ class RillService:
         watcher.start()
 
         try:
-            if isinstance(exec_cfg, CampaignConfig):
-                res = self._campaign_executor(exec_cfg)
-            else:
-                res = self._run_executor(exec_cfg)
+            try:
+                if isinstance(exec_cfg, CampaignConfig):
+                    res = self._campaign_executor(exec_cfg)
+                else:
+                    res = self._run_executor(exec_cfg)
+            finally:
+                # The handle remains active while terminal events and state are persisted.
+                with handle.inbox_lock:
+                    handle.agent = None
             handle.result = res
 
             raw_reply = str(res.get("reply") or "").strip()
@@ -837,17 +844,21 @@ class RillService:
         with self._lock:
             active = self._active.get(task_id)
         if active is not None:
-            active.bus.emit("chat.user_message", actor="user", payload={"text": text, "queued_live": True})
-            delivered = False
-            if active.agent is not None and hasattr(active.agent, "queue_message"):
-                active.agent.queue_message(text)
-                delivered = True
+            with active.inbox_lock:
+                rec = active.lifecycle.load()
+                enqueue = getattr(active.agent, "queue_message", None)
+                if rec.kind != "run":
+                    raise InvalidTransitionError("Campaign 任务请使用 /steer 指令。")
+                if rec.status != "running" or active.cancel_event.is_set() or not callable(enqueue):
+                    raise InvalidTransitionError("当前任务暂时无法接收消息，请稍后重试。")
+                enqueue(text)
+                active.bus.emit("chat.user_message", actor="user", payload={"text": text, "queued_live": True})
             return {
                 "ok": True,
                 "task_id": task_id,
                 "mode": "queued_live",
-                "delivered_live": delivered,
-                "status": active.lifecycle.load().status,
+                "delivered_live": True,
+                "status": rec.status,
             }
 
         entry = self.store.get_entry(task_id)
@@ -896,7 +907,8 @@ class RillService:
         def _on_runtime_ready(rt: dict[str, Any]) -> None:
             handle.cancel_cb = rt.get("cancel_cb")
             handle.team_manager = rt.get("team_manager")
-            handle.agent = rt.get("agent")
+            with handle.inbox_lock:
+                handle.agent = rt.get("agent")
             creq = read_cancel_request(handle.cancel_path)
             if handle.cancel_event.is_set() or (creq is not None and creq.get("acknowledged_at") is None):
                 reason = handle.cancel_reason or str((creq or {}).get("reason") or "user_requested")
