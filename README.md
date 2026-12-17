@@ -261,6 +261,10 @@ rill schedules run <id>             # run now (respects budget; --force override
 rill schedules remove <id>
 ```
 
+The daemon identifies each launch separately from the launcher PID, including Windows virtual environments. When it is online, reopening the Workbench leaves pending tasks in its queue. With automatic recovery disabled, opening the UI will not relaunch old jobs. Automatic retries retain their count across requeue and restart. Only explicit manual resume starts a new retry allowance.
+
+Scheduled and manual runs of the same schedule share the overlap guard, even with `--force`. Catch-up keeps the most recent 200 slots and `run_once` selects the latest due time. The lifetime total and open instances survive history trimming. Earlier costs already discarded by a previous version cannot be reconstructed from trimmed history. A damaged global ledger blocks new reservations until restored.
+
 Semantics: one schedule never overlaps itself (a due slot while an instance is unfinished is recorded as `skipped_overlap`); occurrences missed while the machine was off are skipped and recorded as `missed` (`--misfire-policy skip`, default), or only the latest missed slot runs with `run_once`; slots are claimed atomically under an OS lock, so two workers can never create duplicate instances; each instance links back via `summary.schedule_id / schedule_run_id / scheduled_for`; edits only affect future firings — existing instances keep their pinned request. `per_run_cost_usd` is the budget passed to each instance; `total_budget_usd` is a separate cumulative ceiling. DST gaps shift forward to the next valid local time, ambiguous local times use the first occurrence; day/month budget boundaries follow the configured IANA timezone.
 
 ### Optional autostart (`rill worker autostart`)
