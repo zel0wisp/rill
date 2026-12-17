@@ -29,7 +29,7 @@ interface TaskDetailPageProps {
   onAccept: () => Promise<void>;
   onSendMessage: (message: string) => Promise<boolean>;
   onStopTask: () => Promise<boolean>;
-  onApproveGoal: (approve: boolean, note: string) => Promise<boolean>;
+  onApproveGoal: (proposalId: string, approve: boolean, note: string) => Promise<boolean>;
   onReviseGoal: (objective: string, note: string) => Promise<boolean>;
   onSteerMember: (member: string, message: string) => Promise<boolean>;
   onRefreshGraph: () => Promise<void>;
@@ -118,9 +118,21 @@ export function TaskDetailPage({
         </div>
         <p>{goal?.objective || task.objective}</p>
         <div className="row wrap">
-          {goal?.criteria.map(c => <span key={c.id} className="tag">
-            {c.kind === "human_review" ? "人工验收" : c.kind === "json_valid" ? "有效 JSON" : "文件非空"} {c.path}
-          </span>)}
+          {goal?.criteria.map(c => {
+            const result = task.summary?.outcome?.acceptance?.checks?.find(item => item.check_id === c.id);
+            const label = ({human_review: "人工验收", json_valid: "有效 JSON",
+              json_schema: "JSON 结构", junit_passed: "JUnit 测试", file_nonempty: "文件大小"} as Record<string, string>)[c.kind] || c.kind;
+            const status = result?.status === "passed" ? "通过" : result?.status === "needs_human"
+              ? task.summary?.accepted_by_user ? "已签收" : "待签收" : result ? "未通过" : "待检查";
+            return <div key={c.id} className="delivery-result">
+              <strong>{label} · {status}</strong> {c.path}
+              {!!c.required_keys?.length && <small>{c.kind === "junit_passed" ? "测试名称" : "必填字段"} · {c.required_keys.join(", ")}</small>}
+              {(!!c.min_items || !!c.nonempty_list_keys?.length) &&
+                <small>{c.nonempty_list_keys?.join(", ") || "根数组"} · 至少 {c.min_items || 1} 条</small>}
+              {!!c.min_bytes && c.min_bytes > 1 && <small>至少 {c.min_bytes} 字节</small>}
+              {result && ["failed", "error"].includes(result.status) && <small role="alert">{result.detail}</small>}
+            </div>;
+          })}
           <span>{task.status_reason}</span>
           {artifacts.some(a => a.path === "handoff_latest.md") &&
             <button className="btn-edge" onClick={() => void onPreviewFile("handoff_latest.md", "session")}>查看最新交付</button>}

@@ -465,7 +465,8 @@ def test_goal_approve_reject_and_manual_revise_sync_task_state_and_index(tmp_pat
     live_evs: list[tuple[int, str]] = []
     sub = svc.subscribe(tid_app, lambda ev: live_evs.append((ev.seq, ev.type)))
     assert sub is not None
-    app_out = svc.approve_goal_proposal(tid_app, approve=True, note="approved expansion")
+    pid = GoalStore(svc.store.resolve_goal_path(tid_app)).load()["proposed_revision"]["proposal_id"]
+    app_out = svc.approve_goal_proposal(tid_app, proposal_id=pid, approve=True, note="approved expansion")
     svc.unsubscribe(tid_app, sub)
 
     assert app_out["task_status"] == "paused"
@@ -486,7 +487,8 @@ def test_goal_approve_reject_and_manual_revise_sync_task_state_and_index(tmp_pat
     tid_rej = r_rej["task_id"]
     assert r_rej["lifecycle_status"] == "waiting_approval"
 
-    rej_out = svc.approve_goal_proposal(tid_rej, approve=False, note="keep original scope")
+    pid = GoalStore(svc.store.resolve_goal_path(tid_rej)).load()["proposed_revision"]["proposal_id"]
+    rej_out = svc.approve_goal_proposal(tid_rej, proposal_id=pid, approve=False, note="keep original scope")
     assert rej_out["task_status"] == "paused"
     assert rej_out["objective"] == "Audit auth.c"
     rec_rej = svc.store.get_record(tid_rej)

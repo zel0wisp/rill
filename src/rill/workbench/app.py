@@ -369,6 +369,8 @@ def create_workbench_app(
             source_chat_id=payload.source_chat_id,
             deliverable=payload.deliverable,
             acceptance=payload.acceptance,
+            delivery_checks=([c.model_dump(exclude_unset=True) for c in payload.delivery_checks]
+                             if payload.delivery_checks is not None else None),
             title=payload.title,
             session_dir=Path(payload.session_dir) if payload.session_dir else None,
             out_dir=Path(payload.out_dir) if payload.out_dir else None,
@@ -517,11 +519,12 @@ def create_workbench_app(
         if svc.store.get_entry(task_id) is None:
             raise HTTPException(status_code=404, detail=f"Unknown task_id: {task_id!r}")
         try:
-            return svc.approve_goal_proposal(task_id, approve=payload.approve, note=payload.note)
+            return svc.approve_goal_proposal(task_id, proposal_id=payload.proposal_id,
+                                             approve=payload.approve, note=payload.note)
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc))
         except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc))
+            raise HTTPException(status_code=409, detail=str(exc))
 
     @app.post("/api/v1/tasks/{task_id}/goal/revise", dependencies=auth_dep)
     def revise_task_goal(task_id: str, payload: GoalRevisePayload) -> dict[str, Any]:

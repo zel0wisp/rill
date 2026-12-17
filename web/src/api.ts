@@ -178,12 +178,12 @@ export const api = {
       `/api/v1/tasks/${encodeURIComponent(taskId)}/goal`,
     ),
 
-  decideGoal: (taskId: string, approve: boolean, note = "") =>
+  decideGoal: (taskId: string, proposalId: string, approve: boolean, note = "") =>
     request<{ ok: boolean; task_status: string; objective: string; goal: GoalDocument }>(
       `/api/v1/tasks/${encodeURIComponent(taskId)}/goal/decision`,
       {
         method: "POST",
-        body: JSON.stringify({ approve, note }),
+        body: JSON.stringify({ proposal_id: proposalId, approve, note }),
       },
     ),
 

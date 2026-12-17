@@ -11,6 +11,7 @@ rather than falsely forcing file writes.
 from __future__ import annotations
 
 import json
+import xml.etree.ElementTree as ET
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
@@ -21,12 +22,13 @@ class AcceptanceCheck:
     """One public, user-declared deliverable check (never reads hidden benchmark answers)."""
 
     check_id: str
-    kind: str  # "file_nonempty" | "json_valid" | "json_schema" | "human_review"
+    kind: str  # "file_nonempty" | "json_valid" | "json_schema" | "junit_passed" | "human_review"
     path: str | None = None
     required_keys: tuple[str, ...] = ()
     min_bytes: int = 1
     nonempty_list_keys: tuple[str, ...] = ()
     description: str = ""
+    min_items: int = 0
 
 
 @dataclass
@@ -51,6 +53,32 @@ class RunOutcome:
             "model_claim": self.model_claim,
             "acceptance": self.acceptance.to_dict(),
         }
+
+
+def _check_junit(target: Path, required: tuple[str, ...]) -> tuple[bool, str]:
+    """Read an existing JUnit report. Never execute commands from a task or report."""
+    try:
+        root = ET.parse(target).getroot()
+        if root.tag not in ("testsuite", "testsuites"):
+            return False, "expected JUnit testsuite or testsuites"
+        suites = [s for s in root.iter() if s.tag in ("testsuite", "testsuites")]
+        if any(int(s.get(key, "0")) != 0 for s in suites for key in ("errors", "failures", "skipped")):
+            return False, "JUnit reports failed, errored or skipped tests"
+        cases = list(root.iter("testcase"))
+        if not cases or any(not (c.get("name") or "").strip() for c in cases):
+            return False, "expected named JUnit test cases"
+        if any(t.tag in ("failure", "error", "skipped") for t in root.iter()):
+            return False, "JUnit contains failed, errored or skipped tests"
+        if any("tests" in s.attrib and int(s.attrib["tests"]) != sum(1 for _ in s.iter("testcase"))
+               for s in suites):
+            return False, "JUnit test count differs from recorded cases"
+        names = {c.attrib["name"] for c in cases}
+        missing = [name for name in required if name not in names]
+        if missing:
+            return False, f"missing JUnit test cases: {missing}"
+        return True, f"{len(cases)} JUnit cases passed"
+    except (ET.ParseError, OSError, ValueError, LookupError) as exc:
+        return False, f"invalid JUnit XML: {exc}"
 
 
 def evaluate_deliverables(workspace: Path, checks: list[AcceptanceCheck] | None) -> AcceptanceResult:
@@ -136,6 +164,15 @@ def evaluate_deliverables(workspace: Path, checks: list[AcceptanceCheck] | None)
             })
             continue
 
+        if chk.kind == "junit_passed":
+            ok, detail = _check_junit(target, chk.required_keys)
+            any_failed |= not ok
+            results.append({
+                "check_id": chk.check_id, "kind": chk.kind, "path": chk.path,
+                "status": "passed" if ok else "failed", "detail": detail,
+            })
+            continue
+
         if chk.kind in ("json_valid", "json_schema"):
             try:
                 parsed = json.loads(target.read_text(encoding="utf-8", errors="replace"))
@@ -151,6 +188,16 @@ def evaluate_deliverables(workspace: Path, checks: list[AcceptanceCheck] | None)
                 continue
 
             if chk.kind == "json_schema":
+                if chk.min_items and not chk.nonempty_list_keys:
+                    count = len(parsed) if isinstance(parsed, list) else None
+                    ok = count is not None and count >= chk.min_items and not chk.required_keys
+                    any_failed |= not ok
+                    results.append({
+                        "check_id": chk.check_id, "kind": chk.kind, "path": chk.path,
+                        "status": "passed" if ok else "failed",
+                        "detail": f"expected top-level array with >= {chk.min_items} items, got {count}",
+                    })
+                    continue
                 if not isinstance(parsed, dict):
                     any_failed = True
                     results.append({
@@ -164,7 +211,7 @@ def evaluate_deliverables(workspace: Path, checks: list[AcceptanceCheck] | None)
                 missing = [k for k in chk.required_keys if k not in parsed]
                 empty_lists = [
                     k for k in chk.nonempty_list_keys
-                    if not isinstance(parsed.get(k), list) or len(parsed.get(k)) == 0
+                    if not isinstance(parsed.get(k), list) or len(parsed[k]) < max(1, chk.min_items)
                 ]
                 if missing or empty_lists:
                     any_failed = True
@@ -172,7 +219,7 @@ def evaluate_deliverables(workspace: Path, checks: list[AcceptanceCheck] | None)
                     if missing:
                         parts.append(f"missing keys: {missing}")
                     if empty_lists:
-                        parts.append(f"empty/invalid list keys: {empty_lists}")
+                        parts.append(f"expected >= {max(1, chk.min_items)} items in arrays: {empty_lists}")
                     results.append({
                         "check_id": chk.check_id,
                         "kind": chk.kind,

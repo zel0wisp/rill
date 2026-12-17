@@ -31,11 +31,16 @@ export interface GoalCriterionRecord {
   kind: string;
   path?: string | null;
   status: string;
+  required_keys?: string[];
+  nonempty_list_keys?: string[];
+  min_items?: number;
+  min_bytes?: number;
   verified_by_runtime?: boolean;
   proof_reason?: string;
 }
 
 export interface GoalProposedRevision {
+  proposal_id: string;
   proposed_by: string;
   base_version: number;
   ts: number;
@@ -71,7 +76,11 @@ export interface GoalSummary {
 }
 
 export interface TaskSummary {
-  outcome?: { acceptance?: {status: string; summary?: string} };
+  outcome?: { acceptance?: {
+    status: string;
+    summary?: string;
+    checks?: { check_id: string; status: string; detail?: string; path?: string }[];
+  } };
   accepted_by_user?: boolean;
   raw_status?: string;
   stop_reason?: string;
@@ -274,7 +283,17 @@ export interface DoctorResponse {
   models?: ModelProfilePublic[];
 }
 
+export interface DeliveryCheck {
+  kind: "file_nonempty" | "json_valid" | "json_schema" | "junit_passed" | "human_review";
+  path?: string;
+  required_keys?: string[];
+  nonempty_list_keys?: string[];
+  min_items?: number;
+  min_bytes?: number;
+}
+
 export interface CreateTaskInput {
+  delivery_checks?: DeliveryCheck[];
   interaction_mode?: "chat" | "autonomous";
   source_chat_id?: string;
   deliverable?: string;
