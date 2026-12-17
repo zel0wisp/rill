@@ -45,9 +45,41 @@ def _now() -> float:
 # Process & file helpers
 # ---------------------------------------------------------------------------
 
+def _is_zombie(pid: int) -> bool:
+    """POSIX: detect exited-but-not-yet-reaped processes (os.kill(pid, 0) still succeeds)."""
+    if os.name == "nt":
+        return False
+    proc_root = Path("/proc")
+    if proc_root.is_dir():
+        try:
+            raw = (proc_root / str(pid) / "stat").read_text(encoding="utf-8", errors="replace")
+        except FileNotFoundError:
+            return True  # /proc is present and the entry is gone -> process no longer exists
+        except OSError:
+            return False
+        idx = raw.rfind(")")
+        if idx != -1:
+            state = raw[idx + 1:].strip()[:1]
+            if state in ("Z", "X"):
+                return True
+        return False
+    # macOS and other POSIX without /proc: ask ps for the process state.
+    try:
+        proc = subprocess.run(
+            ["ps", "-o", "stat=", "-p", str(pid)],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=5, check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    state = (proc.stdout or "").strip()
+    if proc.returncode != 0 and not state:
+        return True
+    return state.startswith("Z")
+
+
 def is_pid_alive(pid: int | None) -> bool:
-    """Cross-platform, side-effect free process liveness check."""
-    if not isinstance(pid, int) or pid <= 0:
+    """Cross-platform, side-effect free process liveness check (zombies count as dead)."""
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
         return False
     if os.name == "nt":
         try:
@@ -74,13 +106,13 @@ def is_pid_alive(pid: int | None) -> bool:
     except ProcessLookupError:
         return False
     except PermissionError:
-        return True
+        return not _is_zombie(pid)
     except OSError:
         return False
-    return True
+    return not _is_zombie(pid)
 
 
-def _terminate_pid(pid: int) -> None:
+def _terminate_pid(pid: int, *, hard: bool = False) -> None:
     if not is_pid_alive(pid):
         return
     try:
@@ -91,7 +123,7 @@ def _terminate_pid(pid: int) -> None:
                 timeout=15, check=False,
             )
         else:
-            os.kill(pid, signal.SIGTERM)
+            os.kill(pid, signal.SIGKILL if hard else signal.SIGTERM)
     except Exception:
         pass
 
@@ -459,7 +491,7 @@ class WorkerDaemon:
     def _shutdown_cleanup(self) -> None:
         for tid, child in list(self.children.items()):
             if not child.adopted and child.proc is not None and child.proc.poll() is None:
-                _terminate_pid(child.proc.pid)
+                _terminate_pid(child.proc.pid, hard=True)
             with contextlib.suppress(Exception):
                 if child.log_fh is not None:
                     child.log_fh.close()
@@ -509,7 +541,7 @@ class WorkerDaemon:
             for tid, child in list(self.children.items()):
                 pid = child.claim.get("child_pid") or (child.proc.pid if child.proc is not None else 0)
                 self._log(f"task {tid} did not stop in time; terminating child pid={pid}")
-                _terminate_pid(int(pid or 0))
+                _terminate_pid(int(pid or 0), hard=True)
             return False
         return not self.children or now >= self._kill_deadline
 
@@ -974,10 +1006,16 @@ def stop_worker(
         return {"ok": True, "stopped": False, "reason": "not_running", "status": worker_status(base)}
     pid = int(st.get("pid") or 0)
     if force:
+        # Ask politely first, then hard-kill so a forced stop never waits for the grace period.
         _terminate_pid(pid)
-        deadline = _now() + 5.0
+        deadline = _now() + 1.0
         while _now() < deadline and is_pid_alive(pid):
             time.sleep(0.05)
+        if is_pid_alive(pid):
+            _terminate_pid(pid, hard=True)
+            deadline = _now() + 5.0
+            while _now() < deadline and is_pid_alive(pid):
+                time.sleep(0.05)
         with contextlib.suppress(OSError):
             _stop_path(base).unlink()
         return {"ok": not is_pid_alive(pid), "stopped": not is_pid_alive(pid), "forced": True, "pid": pid}
@@ -995,7 +1033,7 @@ def stop_worker(
                 _stop_path(base).unlink()
             return {"ok": True, "stopped": True, "forced": False, "pid": pid, "status": worker_status(base)}
         time.sleep(0.05)
-    _terminate_pid(pid)
+    _terminate_pid(pid, hard=True)
     with contextlib.suppress(OSError):
         _stop_path(base).unlink()
     return {"ok": True, "stopped": True, "forced": True, "pid": pid, "reason": "timeout"}

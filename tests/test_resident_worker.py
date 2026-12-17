@@ -270,3 +270,15 @@ def test_worker_config_defaults_are_unlimited_and_validated(tmp_path: Path) -> N
     (home / "worker.json").write_text("{broken", encoding="utf-8")
     with pytest.raises(ValueError, match="无法读取"):
         load_worker_config(home)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX zombie semantics (os.kill(pid, 0) succeeds for zombies)")
+def test_is_pid_alive_treats_zombie_process_as_dead() -> None:
+    """CI portability: an exited-but-unreaped child must not be reported as alive."""
+    pid = os.fork()
+    if pid == 0:  # pragma: no cover - child branch
+        os._exit(0)
+    try:
+        wait_for(lambda: not is_pid_alive(pid), timeout=10, message="zombie child reported alive")
+    finally:
+        os.waitpid(pid, 0)
