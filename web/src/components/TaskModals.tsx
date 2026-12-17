@@ -6,13 +6,14 @@ import type {
   ModelProfilePublic,
   TaskListItem,
 } from "../types";
+import { DeliveryEditor, deliveryChecks, HandoffEditor, handoffText, type FileRule } from "./AutomationFields";
 import { formatBytes, formatCost, statusLabel } from "../utils";
 
 export type ChatDraft = Pick<CreateTaskInput, "task" | "workdir" | "provider">;
 
 interface CreateTaskModalProps {
   automation: boolean;
-  initial: ChatDraft & Pick<CreateTaskInput, "source_chat_id" | "sandbox" | "airgap">;
+  initial: ChatDraft & { followups?: string[]; reference?: string } & Pick<CreateTaskInput, "source_chat_id" | "sandbox" | "airgap">;
   models: ModelProfilePublic[];
   defaultModel: string;
   onClose: () => void;
@@ -30,8 +31,11 @@ export function CreateTaskModal({
   const [task, setTask] = useState(initial.task);
   const [workdir, setWorkdir] = useState(initial.workdir);
   const kind = automation ? "campaign" : "run";
-  const [check, setCheck] = useState<NonNullable<CreateTaskInput["acceptance"]>>("human_review");
-  const [file, setFile] = useState("");
+  const [rules, setRules] = useState<FileRule[]>([]);
+  const [review, setReview] = useState(true);
+  const [handoff, setHandoff] = useState({
+    notes: initial.followups?.join("\n\n") ?? "", constraints: "", decisions: "", progress: "", remaining: "", output: "",
+  });
   const [minutes, setMinutes] = useState("30");
   const [waves, setWaves] = useState("6");
   const [profile, setProfile] = useState<"security" | "objective" | "neutral">("neutral");
@@ -58,14 +62,13 @@ export function CreateTaskModal({
     setError("");
     try {
       await onSubmit({
-        task: task.trim(),
+        task: task.trim() + (initial.source_chat_id ? handoffText(handoff) : ""),
         workdir: workdir.trim(),
         kind,
         interaction_mode: automation ? "autonomous" : "chat",
         source_chat_id: initial.source_chat_id,
         ...(automation ? {
-          acceptance: check,
-          deliverable: check === "human_review" ? undefined : file.trim(),
+          delivery_checks: deliveryChecks(rules, review),
           max_waves: Number(waves), wave_max_turns: Number(maxTurns),
           max_wall_s: Number(minutes) * 60,
         } : {}),
@@ -92,7 +95,7 @@ export function CreateTaskModal({
 
   return (
     <div className="modal-backdrop" onClick={onClose}>
-      <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+      <div className={automation ? "modal-card wide" : "modal-card"} onClick={(e) => e.stopPropagation()}>
         <div className="spread" style={{ marginBottom: 14 }}>
           <h2>{initial.source_chat_id ? "转为自动化任务" : automation ? "新建自动化任务" : "聊天设置"}</h2>
           <button className="btn-icon" onClick={onClose} aria-label="关闭">
@@ -103,16 +106,19 @@ export function CreateTaskModal({
         <form onSubmit={handleSubmit} style={{ display: "flex", flexDirection: "column", gap: 12 }}>
           <label className="field-label">
             {automation ? "任务目标" : "本次请求"}
-            {initial.source_chat_id && <small>已带入原始目标、最近的补充和回复。请核对并编辑，原聊天将保留。</small>}
+            {initial.source_chat_id && <small>原聊天将保留。请核对目标与全部补充，删除已经失效的要求。</small>}
             <textarea
               className="field-textarea"
-              rows={initial.source_chat_id ? 6 : 3}
+              rows={3}
               required
               placeholder="例如，给这个项目整理一份快速入门文档。"
               value={task}
               onChange={(e) => setTask(e.target.value)}
             />
           </label>
+
+          {initial.source_chat_id && <HandoffEditor value={handoff} change={setHandoff}
+            count={initial.followups?.length ?? 0} reference={initial.reference} />}
 
           <div className="form-grid">
             <label className="field-label">
@@ -136,19 +142,9 @@ export function CreateTaskModal({
             </label>
           </div>
 
+          {automation && <DeliveryEditor rules={rules} change={setRules} review={review} setReview={setReview} />}
           <div className="form-grid">
             {automation && <>
-              <label className="field-label">验收方式
-                <select className="field-select" value={check} onChange={e => setCheck(e.target.value as typeof check)}>
-                  <option value="human_review">我来验收</option>
-                  <option value="file_nonempty">指定文件非空</option>
-                  <option value="json_valid">指定文件为有效 JSON</option>
-                </select>
-              </label>
-              {check !== "human_review" && <label className="field-label">交付路径（相对工作区）
-                <input className="field-input" required placeholder="docs/report.json" value={file}
-                  onChange={e => setFile(e.target.value)} />
-              </label>}
               <label className="field-label">最长运行时间（分钟）
                 <input className="field-input" type="number" required min={2} value={minutes}
                   onChange={e => setMinutes(e.target.value)} />

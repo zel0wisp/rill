@@ -465,7 +465,8 @@ def test_goal_approve_reject_and_manual_revise_sync_task_state_and_index(tmp_pat
     live_evs: list[tuple[int, str]] = []
     sub = svc.subscribe(tid_app, lambda ev: live_evs.append((ev.seq, ev.type)))
     assert sub is not None
-    app_out = svc.approve_goal_proposal(tid_app, approve=True, note="approved expansion")
+    pid = GoalStore(svc.store.resolve_goal_path(tid_app)).load()["proposed_revision"]["proposal_id"]
+    app_out = svc.approve_goal_proposal(tid_app, proposal_id=pid, approve=True, note="approved expansion")
     svc.unsubscribe(tid_app, sub)
 
     assert app_out["task_status"] == "paused"
@@ -486,7 +487,8 @@ def test_goal_approve_reject_and_manual_revise_sync_task_state_and_index(tmp_pat
     tid_rej = r_rej["task_id"]
     assert r_rej["lifecycle_status"] == "waiting_approval"
 
-    rej_out = svc.approve_goal_proposal(tid_rej, approve=False, note="keep original scope")
+    pid = GoalStore(svc.store.resolve_goal_path(tid_rej)).load()["proposed_revision"]["proposal_id"]
+    rej_out = svc.approve_goal_proposal(tid_rej, proposal_id=pid, approve=False, note="keep original scope")
     assert rej_out["task_status"] == "paused"
     assert rej_out["objective"] == "Audit auth.c"
     rec_rej = svc.store.get_record(tid_rej)
@@ -552,3 +554,37 @@ def test_async_start_validation_failure_leaves_no_pending_task_or_active_handle(
     tasks_root = home / "tasks"
     leftover_states = list(tasks_root.rglob("task_state.json")) if tasks_root.exists() else []
     assert leftover_states == []
+
+@pytest.mark.parametrize("state, waiting", [("blocked", "blocked"), ("needs_clarification", "waiting_approval")])
+@pytest.mark.parametrize("approve", [False, True])
+def test_decide_legacy_request_while_waiting(tmp_path, state, waiting, approve):
+    def run(spec):
+        store = GoalStore(spec.session_dir / "rill_meta" / "goal.json", objective=spec.task)
+        store.propose_revision(rationale="New format", proposed_objective="Write a memo")
+        data = store.load()
+        del data["proposed_revision"]["proposal_id"]
+        data.update(status=state, status_reason="Need input")
+        if state == "needs_clarification":
+            data["clarification_questions"] = ["Which format?"]
+        store.path.write_text(json.dumps(data), encoding="utf-8")
+        return {"status": "done", "reply": "Need input", "goal_summary": store.summary()}
+
+    svc = RillService(home=tmp_path / "home", run_executor=run)
+    task = svc.run_task(TaskRequest(task="Write a report", workdir=tmp_path, profile="neutral", provider="deepseek"))
+    tid = task["task_id"]
+    assert task["lifecycle_status"] == waiting
+    goal = GoalStore(svc.store.resolve_goal_path(tid))
+    pid = goal.load()["proposed_revision"]["proposal_id"]
+    result = svc.approve_goal_proposal(tid, proposal_id=pid, approve=approve, note="Reviewed")
+    assert result["task_status"] == ("paused" if approve else waiting)
+    assert not result["goal_summary"]["has_pending_proposal"]
+    assert svc.store.get_record(tid).status == result["task_status"]
+    assert svc.store.get_entry(tid)["status"] == result["task_status"]
+    if approve:
+        assert result["goal"]["version"] == 2 and result["objective"] == "Write a memo"
+    else:
+        assert result["goal"]["version"] == 1 and result["objective"] == "Write a report"
+        assert result["goal"]["status"] == state and result["goal"]["status_reason"] == "Need input"
+        assert result["goal"]["proposed_revision"]["user_note"] == "Reviewed"
+        if state == "needs_clarification":
+            assert result["goal"]["clarification_questions"] == ["Which format?"]

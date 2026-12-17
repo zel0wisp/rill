@@ -140,7 +140,9 @@ def test_service_sync_run_events_goal_approval_steer_and_dual_graph(tmp_path: Pa
     assert graph["summary"]["anchors"] >= 1
 
     # 2. Approve proposed goal revision via CLI `rill tasks goal --approve`
-    assert cli_main(["tasks", "goal", task_id, "--approve", "--note", "approved scope"]) == 0
+    assert cli_main(["tasks", "goal", task_id]) == 0
+    pid = json.loads(capsys.readouterr().out)["goal"]["proposed_revision"]["proposal_id"]
+    assert cli_main(["tasks", "goal", task_id, "--approve", "--proposal-id", pid, "--note", "approved scope"]) == 0
     approved = json.loads(capsys.readouterr().out)
     assert approved["approved"] is True
     assert approved["goal"]["version"] == 2

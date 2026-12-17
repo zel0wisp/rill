@@ -83,7 +83,7 @@ export function App() {
   const [sseState, setSseState] = useState<SseConnectionState | null>(null);
 
   const [automate, setAutomate] = useState(false);
-  const [conversion, setConversion] = useState<CreateTaskInput | null>(null);
+  const [conversion, setConversion] = useState<(CreateTaskInput & { followups: string[]; reference: string }) | null>(null);
   const [showCreate, setShowCreate] = useState(false);
   const [quickStarting, setQuickStarting] = useState(false);
   const [showSearch, setShowSearch] = useState(false);
@@ -345,13 +345,13 @@ export function App() {
 
   const startAutomation = (fromChat = false) => {
     const source = fromChat ? snapshot?.task : undefined;
-    const notes = events.filter(e => e.type === "chat.user_message" && !e.payload.initial)
-      .map(e => String(e.payload.text || "")).slice(-4);
+    const followups = events.filter(e => e.type === "chat.user_message" && !e.payload.initial)
+      .map(e => String(e.payload.text ?? "")).filter(Boolean);
     const reply = [...events].reverse().find(e => e.type === "chat.assistant_message");
-    const context = reply ? "\n\n最近回复（仅供参考）\n" + String(reply.payload.text || "").slice(-1600) : "";
     setConversion(source ? {
       kind: "campaign", source_chat_id: source.task_id, workdir: source.workdir,
-      task: [source.objective, ...notes].join("\n") + context, provider: source.provider_alias,
+      task: goal?.objective || source.objective, provider: source.provider_alias,
+      followups, reference: String(reply?.payload.text ?? ""),
       sandbox: source.sandbox === "docker" ? "docker" : "local", airgap: source.airgap,
     } : null);
     setAutomate(true);
@@ -425,15 +425,16 @@ export function App() {
     }
   };
 
-  const handleApproveGoal = async (approve: boolean, note: string) => {
+  const handleApproveGoal = async (proposalId: string, approve: boolean, note: string) => {
     if (!selectedTaskId) return false;
     try {
-      await api.decideGoal(selectedTaskId, approve, note);
+      await api.decideGoal(selectedTaskId, proposalId, approve, note);
       toast(approve ? "已批准目标修订" : "已拒绝提案并保留原目标");
       await refreshTaskDetail(selectedTaskId);
       await refreshGlobal();
       return true;
     } catch (err) {
+      if (err instanceof ApiError && err.status === 409) await refreshTaskDetail(selectedTaskId);
       handleApiError(err);
       return false;
     }

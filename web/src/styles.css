@@ -1216,3 +1216,20 @@ body.compact .work-progress { gap: 6px; }
     opacity: 0;
   }
 }
+
+.automation-fields, .delivery-rule {
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+  background: var(--card-2);
+  border: 1px solid var(--border);
+  border-radius: var(--panel-radius);
+  padding: 14px;
+  font-size: 13px;
+}
+.delivery-rule { background: var(--card); }
+.automation-fields summary { cursor: pointer; color: var(--muted); }
+.handoff-reference { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 180px; overflow: auto; }
+.delivery-result { overflow-wrap: anywhere; max-width: 100%; }
+.delivery-result small { display: block; color: var(--muted); }
+.delivery-result [role="alert"] { color: var(--red); }

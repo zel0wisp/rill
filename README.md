@@ -185,9 +185,20 @@ rill campaign \
 
 **New chat** handles the current request, including any tool calls it needs, then returns to `idle`. Send another message to continue with the saved transcript. If the agent cannot accept a message, the composer keeps the draft.
 
-**New automation** starts an independent job. Check the workspace, model, sandbox, time, cycles and USD limit before starting. A job may also be created from an existing chat. Edit the proposed handoff before confirming. It includes the original objective, up to four recent user updates and an excerpt of the latest reply. The original chat stays available.
+**New automation** starts an independent job. Check the workspace, model, sandbox, time, cycles and USD limit before starting. When converting a chat, review the current objective and all recorded follow-up messages. Edit outdated instructions, add constraints, decisions, progress, outstanding questions and expected outputs, then confirm. The latest assistant response is visible for reference and excluded from the new request. The original chat stays available.
 
-Use **Task center** to follow progress, pause, resume or stop. With manual review, inspect the latest result and accept it explicitly. A nonempty file or valid JSON check verifies only that condition, not the correctness of its contents. Failed checks feed back into subsequent cycles within the authorized limits.
+Use **Task center** to follow progress, pause, resume or stop. All selected file checks must pass. Choose a minimum size, valid JSON, required top-level keys, minimum lengths for named arrays or a root array, or a JUnit XML report with named tests and no failures, errors or skips. Report checks read the supplied file without running the tests or establishing its freshness. Failed checks feed back into subsequent cycles within the authorized limits. Human sign-off is enabled by default. Signing off rechecks the files against the current goal. Review the contents yourself when quality matters.
+
+For example, set `delivery_checks` on an autonomous campaign to require 100 rows plus manual review. Use this field separately from the legacy `acceptance` and `deliverable` pair.
+
+```json
+[
+  {"kind": "json_schema", "path": "report.json", "required_keys": ["source"], "nonempty_list_keys": ["rows"], "min_items": 100},
+  {"kind": "human_review"}
+]
+```
+
+Goal decisions now require the exact proposal ID. Inspect `rill tasks goal TASK_ID` before calling `rill tasks goal TASK_ID --approve --proposal-id ID` or using `--reject`. HTTP clients must include `goal.proposed_revision.proposal_id` from the goal endpoint as `proposal_id` in the decision body. On HTTP 409 reload and review the new proposal.
 
 The local worker continues after the tab or web server closes. Restart `rill ui` or run `rill tasks recover` to relaunch pending jobs. An interrupted worker is marked paused. Check the workspace before resuming because a partially completed operation may have changed files. Recovery uses completed cycle checkpoints and the original limits. An exhausted budget requires a new authorization through a new task. No operating system startup service is installed.
 

@@ -6,6 +6,17 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 
+class DeliveryCheckPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    kind: Literal["file_nonempty", "json_valid", "json_schema", "junit_passed", "human_review"]
+    path: str | None = None
+    required_keys: list[str] = Field(default_factory=list)
+    nonempty_list_keys: list[str] = Field(default_factory=list)
+    min_items: int = Field(default=0, ge=0)
+    min_bytes: int = Field(default=1, ge=1)
+
+
 class CreateTaskPayload(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -15,6 +26,7 @@ class CreateTaskPayload(BaseModel):
     interaction_mode: Literal["chat", "autonomous"] | None = None
     source_chat_id: str | None = None
     deliverable: str | None = None
+    delivery_checks: list[DeliveryCheckPayload] | None = Field(default=None, min_length=1)
     acceptance: Literal["file_nonempty", "json_valid", "human_review"] = "human_review"
     title: str = ""
     session_dir: str | None = None
@@ -53,7 +65,8 @@ class CreateTaskPayload(BaseModel):
 class GoalDecisionPayload(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    approve: bool
+    proposal_id: str = Field(min_length=1)
+    approve: bool = Field(strict=True)
     note: str = ""
 
 

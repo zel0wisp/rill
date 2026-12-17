@@ -708,20 +708,9 @@ def _run_local(spec: RunSpec) -> dict[str, Any]:
     if effective_checks is None and goal_store is not None:
         gdata = goal_store.load()
         if gdata.get("criteria"):
-            from rill.core.goal import GoalCriterion
+            from rill.core.goal import _criterion_definition
 
-            effective_checks = [
-                GoalCriterion(
-                    id=c["id"],
-                    description=c.get("description", ""),
-                    kind=c.get("kind", "human_review"),
-                    path=c.get("path"),
-                    required_keys=list(c.get("required_keys") or []),
-                    nonempty_list_keys=list(c.get("nonempty_list_keys") or []),
-                    min_bytes=int(c.get("min_bytes", 1)),
-                ).to_acceptance_check()
-                for c in gdata["criteria"]
-            ]
+            effective_checks = [_criterion_definition(c).to_acceptance_check() for c in gdata["criteria"]]
     acceptance = evaluate_deliverables(workdir, effective_checks)
     # Honest model_claim semantics: NEVER infer "completed" from bare status=="done" text replies
     # (which would misclassify honest failure reports like "cannot complete due to missing data"!).

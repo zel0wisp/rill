@@ -185,7 +185,10 @@ def _cmd_tasks(args: argparse.Namespace) -> int:
             return 0
         if action == "goal":
             if args.approve or args.reject:
-                res = svc.approve_goal_proposal(args.task_id, approve=bool(args.approve), note=args.note or "")
+                if not args.proposal_id:
+                    raise ValueError("Read the pending proposal with 'rill tasks goal TASK_ID' and pass --proposal-id ID")
+                res = svc.approve_goal_proposal(args.task_id, proposal_id=args.proposal_id,
+                                                approve=bool(args.approve), note=args.note or "")
             elif args.revise:
                 res = svc.revise_goal(args.task_id, objective=args.revise, note=args.note or "")
             else:
@@ -590,9 +593,11 @@ def main(argv: list[str] | None = None) -> int:
 
     pt_go = tsk_sub.add_parser("goal", help="Inspect, revise, or approve/reject proposed goal revisions")
     pt_go.add_argument("task_id")
-    pt_go.add_argument("--approve", action="store_true")
-    pt_go.add_argument("--reject", action="store_true")
-    pt_go.add_argument("--revise", default=None, help="New authoritative user objective text")
+    pt_go.add_argument("--proposal-id", help="ID from the pending proposed_revision")
+    decision = pt_go.add_mutually_exclusive_group()
+    decision.add_argument("--approve", action="store_true")
+    decision.add_argument("--reject", action="store_true")
+    decision.add_argument("--revise", default=None, help="New authoritative user objective text")
     pt_go.add_argument("--note", default="")
 
     pt_st = tsk_sub.add_parser("steer", help="Send a live steer directive to a team member")

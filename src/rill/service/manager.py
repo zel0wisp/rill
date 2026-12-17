@@ -18,8 +18,9 @@ from typing import Any, Callable
 
 from rill.campaign import CampaignConfig, run_campaign
 from rill.config.settings import resolve_config
-from rill.core.events import EventBus, EventSubscriber, _cross_process_file_lock
-from rill.core.goal import GoalCriterion, GoalStore
+from rill.core.events import EventBus, EventSubscriber
+from rill.core.goal import GoalCriterion, GoalStore, _criterion_definition
+from rill.core.outcome import evaluate_deliverables
 from rill.core.lifecycle import (
     InvalidTransitionError,
     TaskLifecycleStore,
@@ -160,6 +161,64 @@ class TaskRequest:
     source_chat_id: str | None = None
     deliverable: str | None = None
     acceptance: str = "human_review"
+    delivery_checks: list[dict[str, Any]] | None = None
+
+
+def _delivery_criteria(req: TaskRequest, workdir: Path) -> list[GoalCriterion]:
+    """Validate persisted requests as well as the HTTP representation."""
+    checks = req.delivery_checks
+    if checks is None:
+        checks = [{"kind": req.acceptance, "path": req.deliverable}]
+    elif req.deliverable or req.acceptance != "human_review":
+        raise ValueError("请勿混用单项验收与组合验收。")
+    if not isinstance(checks, list) or not checks:
+        raise ValueError("至少选择一项验收条件。")
+    criteria = []
+    allowed = {"kind", "path", "required_keys", "nonempty_list_keys", "min_items", "min_bytes"}
+    for i, check in enumerate(checks, 1):
+        if not isinstance(check, dict) or check.keys() - allowed:
+            raise ValueError("未知验收参数。")
+        kind = check.get("kind")
+        if kind not in ("file_nonempty", "json_valid", "json_schema", "junit_passed", "human_review"):
+            raise ValueError("Unknown acceptance check")
+        key = "delivery" if i == 1 else f"delivery-{i}"
+        if kind == "human_review":
+            if any(v is not None for k, v in check.items() if k != "kind"):
+                raise ValueError("人工验收不接受文件参数。")
+            criteria.append(GoalCriterion(key, "User review", kind=kind))
+            continue
+        path = check.get("path")
+        if (not isinstance(path, str) or not path.strip() or Path(path.strip()).is_absolute()
+                or not (workdir / path.strip()).resolve().is_relative_to(workdir.resolve())):
+            raise ValueError("请指定工作区内的交付文件相对路径。")
+        keys = check.get("required_keys", [])
+        lists = check.get("nonempty_list_keys", [])
+        if any(not isinstance(group, list) or any(not isinstance(k, str) or not k.strip() for k in group)
+               for group in (keys, lists)):
+            raise ValueError("字段名和测试名称不能为空。")
+        size, count = check.get("min_bytes", 1), check.get("min_items", 0)
+        if type(size) is not int or type(count) is not int or size < 1 or count < 0:
+            raise ValueError("验收数量与文件大小必须是有效整数。")
+        details = [kind, f">= {size} bytes"]
+        if kind == "json_schema":
+            if not (keys or lists or count) or (keys and count and not lists):
+                raise ValueError("请声明必填字段或数组要求。对象中的数组须指定字段名。")
+            if keys:
+                details.append(f"required keys {keys}")
+            if lists or count:
+                details.append(f"arrays {lists or 'at root'} >= {max(1, count)} items each")
+        elif kind == "junit_passed":
+            if lists or count:
+                raise ValueError("JUnit 不接受 JSON 数组参数。")
+            details.append("JUnit XML with all cases passing, no skips")
+            if keys:
+                details.append(f"required test names {keys}")
+        elif keys or lists or count:
+            raise ValueError("JSON 字段和数量要求仅适用于结构检查。")
+        criteria.append(GoalCriterion(key, ", ".join(details), kind=kind, path=path.strip(),
+                                      required_keys=keys, nonempty_list_keys=lists, min_bytes=size,
+                                      min_items=count))
+    return criteria
 
 
 class _ActiveHandle:
@@ -405,15 +464,7 @@ class RillService:
         if automatic and (not math.isfinite(max_cost) or req.max_waves < 1 or
                           (req.max_wall_s is not None and req.max_wall_s < 90)):
             raise ValueError("自动化任务需要有效的预算、至少一轮和至少 90 秒执行时间。")
-        criteria = None
-        if automatic:
-            path = (req.deliverable or "").strip()
-            if req.acceptance not in ("file_nonempty", "json_valid", "human_review"):
-                raise ValueError("Unknown acceptance check")
-            if req.acceptance != "human_review":
-                if not path or Path(path).is_absolute() or not (workdir / path).resolve().is_relative_to(workdir):
-                    raise ValueError("请指定工作区内的交付文件相对路径。")
-            criteria = [GoalCriterion("delivery", path or "User review", kind=req.acceptance, path=path or None)]
+        criteria = _delivery_criteria(req, workdir) if automatic else None
 
         ccfg = CampaignConfig(
             require_acceptance=automatic,
@@ -480,6 +531,8 @@ class RillService:
                 source = self.store.get_record(req.source_chat_id)
                 if source is None or source.kind != "run" or Path(source.workdir).resolve() != req.workdir.resolve():
                     raise ValueError("请选择同一工作区内的源会话。")
+        elif req.delivery_checks is not None:
+            raise ValueError("组合验收仅适用于自动化任务。")
         elif req.source_chat_id:
             raise ValueError("Only automated tasks can reference a chat")
         meta_subdir = "campaign_meta" if req.kind == "campaign" else "rill_meta"
@@ -929,12 +982,17 @@ class RillService:
         if goal_path is None or not goal.get("goal_id") or not goal.get("version"):
             raise InvalidTransitionError("缺少交付时的目标版本，请重新核对任务。")
         # Serialize acceptance against goal edits by the CLI or an external worker.
-        with _cross_process_file_lock(goal_path.with_name(goal_path.name + ".lock")):
-            current = GoalStore(goal_path).summary()
+        with GoalStore(goal_path).locked_snapshot() as current:
             if (current["goal_id"] != goal["goal_id"] or current["version"] != goal["version"]
                     or current["status"] in ("blocked", "proposed_revision", "needs_clarification")
-                    or current["has_pending_proposal"]):
+                    or (current.get("proposed_revision") or {}).get("status") == "pending_user_confirmation"):
                 raise InvalidTransitionError("目标或审批状态已变更，请刷新后重新核对交付。")
+            checks = [_criterion_definition(c).to_acceptance_check() for c in current.get("criteria", [])]
+            result = evaluate_deliverables(Path(rec.workdir), checks)
+            if result.status != "needs_human":
+                failures = [c for c in result.checks if c["status"] in ("failed", "error")]
+                reason = ", ".join(f"{c.get('path')}: {c['detail']}" for c in failures)
+                raise InvalidTransitionError("交付复检未通过，请重新核对。" + reason)
             rec, prev = lifecycle.transition("completed", reason="accepted by user",
                                              expected="waiting_approval",
                                              summary_update={"accepted_by_user": True}, allow_noop=False)
@@ -1195,7 +1253,7 @@ class RillService:
 
         cur = lc.load()
         target_status: str | None = None
-        if cur.status == "waiting_approval":
+        if cur.status == "waiting_approval" and gdata.get("status") == "active":
             target_status = "running" if h is not None else "paused"
         elif unblock_if_active and cur.status == "blocked" and gdata.get("status") == "active":
             target_status = "running" if h is not None else "paused"
@@ -1224,19 +1282,19 @@ class RillService:
         self.store.sync_record(rec)
         return rec
 
-    def approve_goal_proposal(self, task_id: str, *, approve: bool, note: str = "") -> dict[str, Any]:
+    def approve_goal_proposal(self, task_id: str, *, proposal_id: str, approve: bool, note: str = "") -> dict[str, Any]:
         gpath = self.store.resolve_goal_path(task_id)
         if gpath is None:
             raise FileNotFoundError(f"No goal.json found for task {task_id!r}")
         store = GoalStore(gpath)
-        updated = store.confirm_proposed_revision(approve=approve, note=note)
+        updated = store.confirm_proposed_revision(proposal_id=proposal_id, approve=approve, note=note)
         entry = self.store.get_entry(task_id)
         bus = self._get_event_bus(task_id, Path(entry["events_path"])) if (entry and entry.get("events_path")) else None
         if bus is not None:
             bus.emit(
                 "goal.proposal_decided",
                 actor="user",
-                payload={"approved": approve, "version": updated.get("version"), "note": note},
+                payload={"proposal_id": proposal_id, "approved": approve, "version": updated.get("version"), "note": note},
             )
             if approve:
                 bus.emit(
@@ -1245,7 +1303,9 @@ class RillService:
                     payload={"version": updated.get("version"), "objective": updated.get("objective")},
                 )
         action_reason = note or ("goal proposal approved" if approve else "goal proposal rejected")
-        rec = self._sync_after_goal_mutation(task_id, store, action_reason=action_reason, bus=bus)
+        rec = self._sync_after_goal_mutation(
+            task_id, store, action_reason=action_reason, bus=bus, unblock_if_active=approve,
+        )
         return {
             "ok": True,
             "task_id": task_id,

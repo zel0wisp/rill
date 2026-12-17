@@ -101,7 +101,8 @@ def test_proposed_revision_requires_user_confirmation_and_block_guidance(tmp_pat
     assert store.summary()["has_pending_proposal"] is True
 
     # User approves -> version bumps to v2 with updated scope
-    store.confirm_proposed_revision(approve=True)
+    pid = store.load()["proposed_revision"]["proposal_id"]
+    store.confirm_proposed_revision(proposal_id=pid, approve=True)
     d = store.load()
     assert d["version"] == 2
     assert d["scope"] == ["src/a/", "src/b/"]

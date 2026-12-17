@@ -339,9 +339,14 @@ def test_workbench_tasks_dual_graph_goal_steer_files_and_validation(tmp_path: Pa
         assert escape.status_code == 403
 
         # 5. Goal approval & manual revision sync task state
+        url = f"{base}/api/v1/tasks/{tid}/goal"
+        pid = requests.get(url, timeout=5).json()["goal"]["proposed_revision"]["proposal_id"]
+        assert requests.post(url + "/decision", json={"approve": True}, timeout=5).status_code == 422
+        stale = requests.post(url + "/decision", json={"approve": True, "proposal_id": "old"}, timeout=5)
+        assert stale.status_code == 409
         dec = requests.post(
-            f"{base}/api/v1/tasks/{tid}/goal/decision",
-            json={"approve": True, "note": "approved in UI"},
+            url + "/decision",
+            json={"approve": True, "proposal_id": pid, "note": "approved in UI"},
             timeout=5,
         )
         assert dec.status_code == 200
@@ -718,3 +723,30 @@ def test_deepseek_messages_catalog_and_reply(monkeypatch, suffix) -> None:
     opts["base"] = "https://example.invalid/anthropic"
     check_provider(model=None, **opts)
     assert calls[2][1] == "https://example.invalid/anthropic/v1/models"
+
+def test_combined_delivery_request_roundtrip_in_worker(tmp_path, monkeypatch):
+    pytest.importorskip("fastapi")
+    from rill.service.worker import AutomationQueue
+    from rill.workbench.app import create_workbench_app
+
+    home = tmp_path / "home"
+    _register_offline_free(home, tmp_path)
+    svc = RillService(home=home)
+    app = create_workbench_app(service=svc)
+    monkeypatch.setattr(AutomationQueue, "_launch", lambda self, tid: {"task_id": tid, "status": "pending"})
+    check = {"kind": "json_schema", "path": "list.json", "min_items": 100, "nonempty_list_keys": ["rows"]}
+    body = {"task": "Prepare a report", "workdir": str(tmp_path), "provider": "offline-free",
+            "kind": "campaign", "profile": "neutral", "interaction_mode": "autonomous", "max_total_cost": 0}
+    with _live_workbench_server(app) as base:
+        url = base + "/api/v1/tasks"
+        bad = requests.post(url, json={**body, "delivery_checks": [{**check, "min_items": 1.5}]}, timeout=5)
+        assert bad.status_code == 422
+        assert svc.store.list_tasks() == []
+        checks = [check, {"kind": "human_review"}]
+        good = requests.post(url, json={**body, "delivery_checks": checks}, timeout=5)
+        assert good.status_code == 201
+        plan = AutomationQueue(RillService(home=home))._plan(good.json()["task_id"])
+        assert plan.req.delivery_checks == checks
+        rules = plan.exec_cfg.goal_criteria
+        assert rules[0].min_items == 100 and rules[0].nonempty_list_keys == ["rows"]
+        assert rules[1].kind == "human_review"

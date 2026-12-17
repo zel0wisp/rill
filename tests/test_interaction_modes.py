@@ -124,3 +124,71 @@ def test_invalid_conversion_and_path_create_no_task(tmp_path):
         with pytest.raises(ValueError):
             svc.run_task(req)
     assert not svc.store.list_tasks()
+
+def test_combined_checks_and_fresh_human_acceptance(tmp_path, monkeypatch):
+    prompts = []
+    report = tmp_path / "report.json"
+    note = tmp_path / "notes.txt"
+    note.write_text("hello", encoding="utf-8")
+
+    def wave(spec):
+        prompts.append(spec.task)
+        report.write_text('{"title":"T","rows":[1]}' if len(prompts) == 1 else
+                          '{"title":"T","rows":[1,2]}', encoding="utf-8")
+        return {"status": "done", "reply": "[CAMPAIGN_COMPLETE]"}
+
+    monkeypatch.setattr("rill.campaign.run_agent", wave)
+    svc = RillService(home=tmp_path / "home")
+    checks = [{"kind": "json_schema", "path": "report.json", "required_keys": ["title"],
+               "nonempty_list_keys": ["rows"], "min_items": 2},
+              {"kind": "file_nonempty", "path": "notes.txt", "min_bytes": 5},
+              {"kind": "human_review"}]
+    result = svc.run_task(automation(tmp_path, max_waves=2, delivery_checks=checks))
+    assert ">= 2 items" in prompts[0] and "Delivery check failed" in prompts[1]
+    assert result["lifecycle_status"] == "waiting_approval"
+    assert [c["status"] for c in result["outcome"]["acceptance"]["checks"]] == ["passed", "passed", "needs_human"]
+    note.write_text("x", encoding="utf-8")
+    with pytest.raises(ValueError, match="notes.txt"):
+        svc.accept_delivery(result["task_id"])
+    note.write_text("hello", encoding="utf-8")
+    assert svc.accept_delivery(result["task_id"])["status"] == "completed"
+
+
+@pytest.mark.parametrize("bad", [[], [{"kind": "file_nonempty", "path": "../out"}],
+    [{"kind": "json_schema", "path": "x", "required_keys": [" "]}],
+    [{"kind": "json_schema", "path": "x", "min_items": -1}],
+    [{"kind": "json_valid", "path": "x", "min_items": 3}],
+    [{"kind": "json_schema", "path": "x", "min_items": 3, "required_keys": ["id"]}]])
+def test_invalid_combined_check_is_rejected_before_launch(tmp_path, bad):
+    svc = RillService(home=tmp_path / "home")
+    with pytest.raises(ValueError):
+        svc.run_task(automation(tmp_path, delivery_checks=bad))
+    assert not svc.store.list_tasks()
+
+
+def test_root_json_array_count(tmp_path):
+    from rill.core.outcome import AcceptanceCheck, evaluate_deliverables
+
+    checks = [AcceptanceCheck("data", "json_schema", path="rows.json", min_items=2)]
+    for data, status in [('{"a":1,"b":2}', "failed"), ("[1]", "failed"), ("[1,2]", "passed")]:
+        (tmp_path / "rows.json").write_text(data, encoding="utf-8")
+        assert evaluate_deliverables(tmp_path, checks).status == status
+
+@pytest.mark.parametrize("body, expected", [
+    ("<testcase name='test_save'/>", "passed"),
+    ("<testcase name='other'/>", "failed"),
+    ("<testcase name='test_save'><failure/></testcase>", "failed"),
+    ("<testcase name='test_save'><skipped/></testcase>", "failed"),
+    ("<testcase name='test_save'><error/></testcase>", "failed"),
+    ("", "failed"),
+    ("<testcase", "failed"),
+])
+def test_junit_delivery(tmp_path, monkeypatch, body, expected):
+    monkeypatch.setattr("rill.campaign.run_agent", lambda spec: {"status": "done", "reply": "[CAMPAIGN_COMPLETE]"})
+    xml = f"<testsuites><testsuite tests='1'>{body}</testsuite></testsuites>"
+    (tmp_path / "result.xml").write_text(xml, encoding="utf-8")
+    svc = RillService(home=tmp_path / "home")
+    checks = [{"kind": "junit_passed", "path": "result.xml", "required_keys": ["test_save"]}]
+    result = svc.run_task(automation(tmp_path, max_waves=1, delivery_checks=checks))
+    assert result["outcome"]["acceptance"]["status"] == expected
+    assert result["lifecycle_status"] == ("completed" if expected == "passed" else "paused")

@@ -18,6 +18,7 @@ import os
 import threading
 import time
 import uuid
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Callable
@@ -47,7 +48,7 @@ class GoalConstraint:
 class GoalCriterion:
     id: str
     description: str
-    kind: str = "human_review"  # "file_nonempty" | "json_valid" | "json_schema" | "human_review"
+    kind: str = "human_review"  # "file_nonempty" | "json_valid" | "json_schema" | "junit_passed" | "human_review"
     path: str | None = None
     required_keys: list[str] = field(default_factory=list)
     nonempty_list_keys: list[str] = field(default_factory=list)
@@ -57,6 +58,7 @@ class GoalCriterion:
     proof_reason: str = ""
     proved_at_version: int | None = None
     verified_by_runtime: bool = False
+    min_items: int = 0
 
     def to_acceptance_check(self) -> AcceptanceCheck:
         return AcceptanceCheck(
@@ -65,6 +67,7 @@ class GoalCriterion:
             path=self.path,
             required_keys=tuple(self.required_keys),
             min_bytes=self.min_bytes,
+            min_items=self.min_items,
             nonempty_list_keys=tuple(self.nonempty_list_keys),
             description=self.description,
         )
@@ -80,6 +83,7 @@ def _criterion_definition(record: dict[str, Any]) -> GoalCriterion:
         required_keys=list(record.get("required_keys") or []),
         nonempty_list_keys=list(record.get("nonempty_list_keys") or []),
         min_bytes=int(record.get("min_bytes", 1)),
+        min_items=int(record.get("min_items", 0)),
     )
 
 
@@ -156,7 +160,7 @@ def _pending_revision(data: dict[str, Any]) -> dict[str, Any] | None:
 
 def _review_in_progress(data: dict[str, Any]) -> dict[str, Any] | None:
     """Agent actions cannot replace the proposal currently shown for a user decision."""
-    if data["status"] == "proposed_revision" and _pending_revision(data) is not None:
+    if _pending_revision(data) is not None:
         return {
             "ok": False,
             "goal_status": data["status"],
@@ -229,6 +233,10 @@ class GoalStore:
         # Older versions could persist a derived proof status over a pending review.
         # Restore the decision in memory without writing on a read-only operation.
         prop = _pending_revision(data)
+        if prop is not None and not prop.get("proposal_id"):
+            # Stable across reloads and processes without rewriting legacy records on read.
+            key = json.dumps([data["goal_id"], prop], sort_keys=True)
+            prop["proposal_id"] = uuid.uuid5(uuid.NAMESPACE_URL, key).hex
         if prop is not None and data.get("status") in ("satisfied", "partial"):
             data["status"] = "proposed_revision"
             data["status_reason"] = prop.get("rationale", "")
@@ -243,6 +251,12 @@ class GoalStore:
     def load(self) -> dict[str, Any]:
         with self._lock:
             return self._read()
+
+    @contextmanager
+    def locked_snapshot(self):
+        """Keep goal writers out until a delivery decision commits."""
+        with self._lock, _goal_write_lock(self._write_lock_path):
+            yield self._read()
 
     # ---- User-owned revisions (ONLY user edits / confirmations mutate effective goal) ----
 
@@ -328,17 +342,21 @@ class GoalStore:
         self._write(data)
         return data
 
-    def confirm_proposed_revision(self, *, approve: bool, note: str = "") -> dict[str, Any]:
+    def confirm_proposed_revision(self, *, proposal_id: str, approve: bool, note: str = "") -> dict[str, Any]:
         with self._lock, _goal_write_lock(self._write_lock_path):
             data = self._read()
             prop = _pending_revision(data)
-            if prop is None or data.get("status") != "proposed_revision":
+            if prop is None:
                 raise ValueError("no pending proposed_revision to confirm")
+            if prop["proposal_id"] != proposal_id:
+                raise ValueError("目标提案已更新，请刷新后重新核对。")
             if not approve:
                 prop["status"] = "rejected"
                 prop["user_note"] = note
-                data["status"] = "active"
-                data["status_reason"] = note or "user rejected proposed revision"
+                # Older records can carry a separate block or question alongside the proposal.
+                if data["status"] == "proposed_revision":
+                    data["status"] = "active"
+                    data["status_reason"] = note or "user rejected proposed revision"
                 data["proposed_revision"] = prop
                 self._write(data)
                 return data
@@ -440,6 +458,7 @@ class GoalStore:
             if pending := _review_in_progress(data):
                 return pending
             data["proposed_revision"] = {
+                "proposal_id": uuid.uuid4().hex,
                 "proposed_by": "agent",
                 "base_version": int(data.get("version", 1)),
                 "ts": round(time.time(), 3),
@@ -455,6 +474,7 @@ class GoalStore:
                 "ok": True,
                 "goal_status": "proposed_revision",
                 "effective_version": data["version"],
+                "proposal_id": data["proposed_revision"]["proposal_id"],
                 "note": "Effective goal unchanged until user confirms the proposed revision.",
             }
 
@@ -533,7 +553,7 @@ class GoalStore:
             "criteria_pending": sum(1 for c in criteria if c.get("status") == "pending"),
             "criteria_needs_human": sum(1 for c in criteria if c.get("status") == "needs_human"),
             "revisions_count": len(d.get("revisions") or []),
-            "has_pending_proposal": d["status"] == "proposed_revision" and _pending_revision(d) is not None,
+            "has_pending_proposal": _pending_revision(d) is not None,
             "drift_events_count": len(d.get("drift_events") or []),
         }
 

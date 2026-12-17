@@ -44,7 +44,7 @@ interface ChatTabProps {
   teamMembers: TeamMember[];
   onSwitchTab: (tab: TaskTabId) => void;
   onSendMessage: (message: string) => Promise<boolean>;
-  onApproveGoal: (approve: boolean, note: string) => Promise<boolean>;
+  onApproveGoal: (proposalId: string, approve: boolean, note: string) => Promise<boolean>;
   onReviseGoal: (objective: string, note: string) => Promise<boolean>;
   onSteerMember: (member: string, message: string) => Promise<boolean>;
   onStopTask: () => Promise<boolean>;
@@ -110,9 +110,12 @@ export function ChatTab({
   }, [picked]);
 
   const pendingProposal =
-    goal?.proposed_revision && goal.proposed_revision.status === "pending_user_confirmation"
+    goal?.proposed_revision && goal.proposed_revision.base_version === goal.version &&
+      goal.proposed_revision.status === "pending_user_confirmation"
       ? goal.proposed_revision
       : null;
+
+  useEffect(() => setDecisionNote(""), [pendingProposal?.proposal_id]);
 
   const keyEvents = useMemo(() => events.filter(isProgressEvent), [events]);
 
@@ -230,9 +233,10 @@ export function ChatTab({
   }
 
   const handleDecision = async (approve: boolean) => {
+    if (!pendingProposal) return;
     setBusy(true);
     try {
-      if (await onApproveGoal(approve, decisionNote.trim())) setDecisionNote("");
+      if (await onApproveGoal(pendingProposal.proposal_id, approve, decisionNote.trim())) setDecisionNote("");
     } finally {
       setBusy(false);
     }
