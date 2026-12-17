@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 from rill.config.models import ModelRegistry
+from rill.core.goal import GoalStore
 from rill.service import RillService, TaskRequest
 from rill.service.worker import AutomationQueue
 
@@ -52,7 +53,9 @@ def test_worker_pause_and_resume_use_one_inbox_and_original_budget(tmp_path, mon
             ready.set()
             assert cfg.cancel_event.wait(6)
             return {"status": "cancelled"}
-        return {"status": "completed_by_model", "outcome": {"acceptance": {"status": "needs_human"}}}
+        goal = GoalStore(cfg.campaign_dir / "campaign_meta" / "goal.json", objective=cfg.task)
+        return {"status": "completed_by_model", "goal_summary": goal.summary(),
+                "outcome": {"acceptance": {"status": "needs_human"}}}
 
     queue, tid, launches = prepare(tmp_path, monkeypatch, run)
     thread = threading.Thread(target=queue.run, args=(tid,))

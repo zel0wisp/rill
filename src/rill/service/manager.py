@@ -18,7 +18,7 @@ from typing import Any, Callable
 
 from rill.campaign import CampaignConfig, run_campaign
 from rill.config.settings import resolve_config
-from rill.core.events import EventBus, EventSubscriber
+from rill.core.events import EventBus, EventSubscriber, _cross_process_file_lock
 from rill.core.goal import GoalCriterion, GoalStore
 from rill.core.lifecycle import (
     InvalidTransitionError,
@@ -596,6 +596,19 @@ class RillService:
                 max_cost_usd=plan.meta["max_cost_usd"],
                 status="pending",
             )
+            if plan.req.interaction_mode == "chat" and isinstance(plan.exec_cfg, RunSpec):
+                spec = plan.exec_cfg
+                rec.summary["chat_settings"] = {
+                    "effort": spec.reasoning_effort,
+                    "max_turns": spec.max_turns,
+                    "max_wall_s": spec.max_wall_s,
+                    "enable_goal_tool": spec.enable_goal_tool,
+                    "enable_team_tool": spec.enable_team_tool,
+                    "settlement_enabled": spec.settlement_enabled,
+                    "settlement_max_turns": spec.settlement_max_turns,
+                    "enable_subagent": plan.req.enable_subagent,
+                    "max_subagents": plan.req.max_subagents,
+                }
             lifecycle = TaskLifecycleStore(plan.state_path, initial=rec)
 
         handle = _ActiveHandle(
@@ -912,8 +925,19 @@ class RillService:
                 or acceptance != "needs_human" or rec.summary.get("raw_status") != "completed_by_model"
                 or goal.get("status") in ("needs_clarification", "proposed_revision", "blocked")):
             raise InvalidTransitionError("该任务当前无需人工验收。")
-        rec, prev = lifecycle.transition("completed", reason="accepted by user",
-                                         summary_update={"accepted_by_user": True}, allow_noop=False)
+        goal_path = self.store.resolve_goal_path(task_id)
+        if goal_path is None or not goal.get("goal_id") or not goal.get("version"):
+            raise InvalidTransitionError("缺少交付时的目标版本，请重新核对任务。")
+        # Serialize acceptance against goal edits by the CLI or an external worker.
+        with _cross_process_file_lock(goal_path.with_name(goal_path.name + ".lock")):
+            current = GoalStore(goal_path).summary()
+            if (current["goal_id"] != goal["goal_id"] or current["version"] != goal["version"]
+                    or current["status"] in ("blocked", "proposed_revision", "needs_clarification")
+                    or current["has_pending_proposal"]):
+                raise InvalidTransitionError("目标或审批状态已变更，请刷新后重新核对交付。")
+            rec, prev = lifecycle.transition("completed", reason="accepted by user",
+                                             expected="waiting_approval",
+                                             summary_update={"accepted_by_user": True}, allow_noop=False)
         self.store.sync_record(rec)
         bus = self._get_event_bus(task_id)
         bus.emit("task.status_changed", actor="user", payload={"from": prev, "to": rec.status})
@@ -960,10 +984,16 @@ class RillService:
         sess_dir = Path(rec.session_dir).resolve()
         events_path = Path(entry["events_path"])
         cancel_path = cancel_request_path_for(state_path)
+        settings = rec.summary.get("chat_settings") or {}
         req = TaskRequest(
             task=rec.objective,
             workdir=Path(rec.workdir),
             kind="run",
+            interaction_mode=rec.interaction_mode,
+            **{key: settings[key] for key in (
+                "effort", "max_turns", "max_wall_s", "enable_goal_tool", "enable_team_tool",
+                "settlement_enabled", "settlement_max_turns", "enable_subagent", "max_subagents",
+            ) if key in settings},
             title=rec.title,
             session_dir=sess_dir,
             profile=rec.profile,

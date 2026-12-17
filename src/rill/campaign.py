@@ -27,7 +27,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-from rill.core.goal import GoalConstraint, GoalCriterion, GoalStore
+from rill.core.goal import GoalConstraint, GoalCriterion, GoalStore, _criterion_definition
 from rill.core.outcome import AcceptanceCheck, RunOutcome, evaluate_deliverables
 from rill.packs.security.subagent import PersistentProjectLedger, SharedBudgetPool
 from rill.profiles import resolve_profile
@@ -632,9 +632,14 @@ def run_campaign(cfg: CampaignConfig) -> dict[str, Any]:
                 final_status = current["status"]
                 stop_reason = current.get("status_reason") or final_status
                 break
-            if _is_campaign_complete(reply):
+            if current["version"] != goal_data["version"]:
+                # The worker was given an older objective. Let the next cycle read the revision.
+                handoff_text = "Goal revised during execution. Recheck the latest objective and deliverables."
+                reply = ""
+            elif _is_campaign_complete(reply):
                 verification = evaluate_deliverables(
-                    Path(cfg.workdir), [c.to_acceptance_check() for c in cfg.goal_criteria or []]
+                    Path(cfg.workdir), [_criterion_definition(c).to_acceptance_check()
+                                        for c in current.get("criteria", [])] or cfg.acceptance_checks,
                 )
                 if verification.status not in ("passed", "needs_human"):
                     handoff_text += "\nDelivery check failed. Correct before finishing: " + str(verification.checks)
@@ -686,18 +691,7 @@ def run_campaign(cfg: CampaignConfig) -> dict[str, Any]:
     gdata = goal_store.load()
     effective_checks = cfg.acceptance_checks
     if gdata.get("criteria"):
-        effective_checks = [
-            GoalCriterion(
-                id=c["id"],
-                description=c.get("description", ""),
-                kind=c.get("kind", "human_review"),
-                path=c.get("path"),
-                required_keys=list(c.get("required_keys") or []),
-                nonempty_list_keys=list(c.get("nonempty_list_keys") or []),
-                min_bytes=int(c.get("min_bytes", 1)),
-            ).to_acceptance_check()
-            for c in gdata["criteria"]
-        ]
+        effective_checks = [_criterion_definition(c).to_acceptance_check() for c in gdata["criteria"]]
     acceptance = evaluate_deliverables(Path(cfg.workdir), effective_checks)
     model_claim = "completed" if final_status == "completed_by_model" else "handoff"
     outcome = RunOutcome(
