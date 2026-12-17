@@ -148,13 +148,21 @@ class AutomationQueue:
                 plan = self._plan(task_id)
                 checkpoint = plan.meta_dir / "campaign_state.json"
                 if checkpoint.is_file():
-                    saved = json.loads(checkpoint.read_text(encoding="utf-8"))
+                    try:
+                        saved = json.loads(checkpoint.read_text(encoding="utf-8"))
+                    except (OSError, ValueError) as exc:
+                        raise ValueError(f"检查点损坏，无法恢复：{checkpoint} ({exc})") from exc
+                    if not isinstance(saved, dict) or not isinstance(saved.get("waves"), list):
+                        raise ValueError(f"检查点格式无效，无法恢复：{checkpoint}")
                     cfg = plan.exec_cfg
                     if (len(saved["waves"]) >= cfg.max_waves or
                             cfg.max_total_wall_s - saved.get("elapsed_total_s", 0) < 90 or
                             (cfg.max_total_cost_usd > 0 and saved.get("total_parent_cost", 0) >= cfg.max_total_cost_usd)):
                         raise ValueError("已达到原执行上限，请核对已交付内容后新建任务并重新授权预算。")
                 clear_cancel_request(cancel_request_path_for(state.path))
+                from rill.service.recovery import clear_retry_state
+
+                clear_retry_state(state.path)
                 self._transition(task_id, rec.status, "pending", "Resume requested")
         except TimeoutError as exc:
             raise InvalidTransitionError("后台任务正在运行或收尾，请稍后重试。") from exc

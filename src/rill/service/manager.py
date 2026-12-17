@@ -575,10 +575,10 @@ class RillService:
                 try:
                     data = json.loads(checkpoint.read_text(encoding="utf-8"))
                 except (OSError, ValueError) as exc:
-                    raise ValueError(f"--resume cannot read campaign checkpoint {checkpoint}.") from exc
+                    raise ValueError(f"--resume 失败：检查点损坏，无法恢复：{checkpoint} ({exc})") from exc
                 waves = data.get("waves") if isinstance(data, dict) else None
                 if not isinstance(waves, list) or not all(isinstance(w, dict) for w in waves):
-                    raise ValueError(f"--resume found invalid wave history in {checkpoint}.")
+                    raise ValueError(f"--resume 失败：检查点格式无效，无法恢复：{checkpoint}")
         else:
             task_id = new_task_id("camp" if req.kind == "campaign" else "run")
             sess_dir = Path(explicit_dir).resolve() if explicit_dir is not None else (self.store.tasks_root / task_id)
@@ -1407,10 +1407,16 @@ class RillService:
         gpath = self.store.resolve_goal_path(task_id)
         goal_summary = GoalStore(gpath).summary() if (gpath and gpath.is_file()) else None
         events = self.store.get_events(task_id)
+        from rill.service.recovery import classify_task_outcome, load_retry_state
+
+        state_path = Path(self.store.get_entry(task_id)["state_path"])
+        recovery_view = classify_task_outcome(rec, load_retry_state(state_path))
         return {
             "task": rec.to_dict(),
             "goal_summary": goal_summary,
             "events_count": len(events),
             "last_seq": events[-1].seq if events else 0,
             "dual_graph_summary": self.store.build_dual_graph(task_id)["summary"],
+            "recovery": recovery_view,
+            "checkpoint": recovery_view.get("checkpoint"),
         }

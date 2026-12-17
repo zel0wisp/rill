@@ -223,6 +223,13 @@ rill worker restart
 
 Settings live in `~/.rill/worker.json` (`rill worker config --set worker.max_concurrent_tasks=2`, `--set worker.max_concurrent_tasks_per_workspace=1`, `--set worker.auto_recover=false`, `--set worker.max_retries=3`). Budget limits (`budget.daily_limit_usd`, `budget.monthly_limit_usd`, `budget.timezone`) default to `null` (unlimited) and are never enabled on your behalf. Tasks interrupted mid-run are always paused for explicit review — the worker never silently replays an uncertain action. Multiple cooperating workers claim jobs through per-task OS-locked claims and a global queue lock, so a job is never executed twice.
 
+### Recovery rules
+
+- Provider failures are classified (`auth_failed`, `rate_limited`, `provider_unavailable`, `budget_exhausted`, `checkpoint_corrupt`, …). Only pre-start transient failures are retried automatically — bounded by `worker.max_retries` with exponential backoff and the server's `Retry-After`. A task that already started executing is **never** auto-replayed: it pauses for review so an uncertain external side effect is not repeated.
+- Explicit user stops and pauses are never auto-resumed. `waiting_approval` and `completed` tasks stay untouched across restarts.
+- Corrupt checkpoints raise an explicit error (`检查点损坏`) instead of silently resetting progress.
+- Recovery keeps the original goal, the latest goal revision, consumed budget, remaining time and acceptance criteria. `rill tasks show <id>` (and the Workbench task detail) now include a `recovery` view and checkpoint health.
+
 HTTP clients can opt into `interaction_mode=chat` with `kind=run` or `interaction_mode=autonomous` with `kind=campaign`. Omit the mode to retain legacy execution behavior. Automation controls are POST actions under `/api/v1/tasks/{task_id}/` named `pause`, `resume`, `accept` and `stop`.
 
 - **Inline Goal Governance**: When the agent proposes a goal revision, approve or reject it directly in the chat banner with an optional note.

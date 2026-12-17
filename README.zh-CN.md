@@ -223,6 +223,13 @@ rill worker restart
 
 配置保存在 `~/.rill/worker.json`（例如 `rill worker config --set worker.max_concurrent_tasks=2`、`--set worker.max_concurrent_tasks_per_workspace=1`、`--set worker.auto_recover=false`、`--set worker.max_retries=3`）。全局预算上限（`budget.daily_limit_usd`、`budget.monthly_limit_usd`、`budget.timezone`）默认为 `null`（不限制），Rill 不会替用户设定消费额度。执行中断的任务一律进入暂停状态等待用户核对，绝不自动重放结果不确定的操作。多个协作 Worker 通过任务级 OS 锁的领取记录与全局队列锁竞争任务，同一个任务不会被重复执行。
 
+### 异常恢复规则
+
+- 模型失败按类型归类（`auth_failed`、`rate_limited`、`provider_unavailable`、`budget_exhausted`、`checkpoint_corrupt` 等）。只有尚未开始执行的暂时性失败才会自动重试——受 `worker.max_retries` 限制，采用指数退避并遵循服务端 `Retry-After`。已经进入执行阶段的任务**绝不**自动重放：一律暂停等待用户核对，避免重复不确定的外部副作用。
+- 用户主动停止、暂停的任务永不自动恢复；等待审批（`waiting_approval`）与已完成（`completed`）任务在重启后保持原状，不会重复执行。
+- 检查点损坏会明确报错（`检查点损坏`），不会静默重置进度。
+- 恢复沿用原目标、最新目标版本、已消费预算、剩余时间与验收条件。`rill tasks show <id>`（以及 Workbench 任务详情）新增 `recovery` 恢复视图与检查点健康信息。
+
 HTTP 客户端可使用 `interaction_mode=chat` 搭配 `kind=run`，或使用 `interaction_mode=autonomous` 搭配 `kind=campaign`。省略交互模式时保留原执行方式。任务控制接口为 `/api/v1/tasks/{task_id}/` 下的 `pause`、`resume`、`accept` 和 `stop`，均使用 POST。
 
 - **目标修订内联审批**：当 Agent 提议修改目标时，主会话会弹出审批横幅，支持附带备注一键批准或拒绝。

@@ -666,51 +666,66 @@ class WorkerDaemon:
         with contextlib.suppress(OSError):
             _atomic_write_json(path, claim)
 
-    # ---- retry policy (PR13 extends classification) ------------------------
+    # ---- retry policy ------------------------------------------------------
     def _schedule_retry_if_safe(self, task_id: str, rec: Any, exit_code: int | None, state_path: Path) -> float | None:
+        from rill.service import recovery
+
         cfg = self.config["worker"]
+        if rec.status == "stopped" or rec.status not in ("paused", "failed"):
+            return None  # user stop / waiting / running states are never auto-retried
+        retry_state = recovery.load_retry_state(state_path)
+        view = recovery.classify_task_outcome(rec, retry_state)
+        kind = str(view["category"])
+        summary = getattr(rec, "summary", {}) or {}
+        last = retry_state.get("last_failure") if isinstance(retry_state.get("last_failure"), dict) else None
+        message = str((last or {}).get("message") or getattr(rec, "status_reason", "") or view["label"])
+        # Classification of an interrupted run is explicit; never auto replay it.
+        if kind == "worker_interrupted":
+            state = recovery.record_failure(
+                state_path, task_id=task_id, kind=kind, message=message, retryable=False,
+                auto_retry=False, exit_code=exit_code, raw_status=str(summary.get("raw_status") or ""),
+                stop_reason=str(summary.get("stop_reason") or ""),
+            )
+            self._log(f"task {task_id}: {kind}; manual review required (attempts={state['attempts']})")
+            return None
         if not cfg["auto_recover"] or int(cfg["max_retries"]) <= 0:
+            recovery.record_failure(
+                state_path, task_id=task_id, kind=kind, message=message, retryable=view["retryable"],
+                auto_retry=False, exit_code=exit_code, raw_status=str(summary.get("raw_status") or ""),
+                stop_reason=str(summary.get("stop_reason") or ""),
+            )
             return None
-        if rec.status == "stopped":
-            return None  # user stop: never auto-resume
-        if rec.status not in ("paused", "failed"):
-            return None
-        reason = f"{getattr(rec, 'status_reason', '')}"
-        # An interrupted execution may already have changed external state: never auto replay.
-        if exit_code is None and "中断" in reason:
-            return None
+        decision = recovery.decide_retry(
+            kind, int(retry_state.get("attempts") or 0), cfg,
+            started=getattr(rec, "started_at", None) is not None,
+        )
+        now = _now()
+        delay = decision.get("delay_s")
+        next_at = (now + float(delay)) if decision.get("auto_retry") and delay is not None else None
+        if not decision.get("auto_retry") and decision.get("reason"):
+            message = f"{message}；{decision['reason']}"
+        recovery.record_failure(
+            state_path, task_id=task_id, kind=kind, message=message,
+            retryable=bool(decision["retryable"]), auto_retry=bool(decision["auto_retry"]),
+            delay_s=delay, next_retry_at=next_at, exit_code=exit_code,
+            raw_status=str(summary.get("raw_status") or ""), stop_reason=str(summary.get("stop_reason") or ""),
+            now=now,
+        )
         claim_path = _claim_path(self.home, task_id)
-        with contextlib.suppress(TimeoutError):
+        with contextlib.suppress(TimeoutError, OSError):
             with _cross_process_file_lock(_claim_lock_path(self.home, task_id), timeout_s=0):
                 claim = _read_json(claim_path) or {}
-                attempts = int(claim.get("attempts") or 0)
-                if attempts >= int(cfg["max_retries"]):
-                    claim["retry_at"] = None
-                    claim["state"] = "failed"
-                    _atomic_write_json(claim_path, claim)
-                    return None
-                # Only failures that happened before the task ever started executing are retryable.
-                started = getattr(rec, "started_at", None)
-                if started is not None:
-                    claim["retry_at"] = None
-                    _atomic_write_json(claim_path, claim)
-                    return None
-                if "认证" in reason or "auth" in reason.lower():
-                    claim["retry_at"] = None
-                    _atomic_write_json(claim_path, claim)
-                    return None
-                delay = min(
-                    float(cfg["retry_backoff_max_s"]),
-                    float(cfg["retry_backoff_base_s"]) * (2 ** max(0, attempts - 1)),
-                )
-                retry_at = _now() + delay
-                claim["retry_at"] = retry_at
-                claim["state"] = "retry_scheduled"
-                claim["last_error"] = reason[:500]
+                claim["retry_at"] = next_at
+                claim["state"] = "retry_scheduled" if next_at else ("failed" if rec.status == "failed" else "exited")
+                claim["last_error"] = message[:500]
                 _atomic_write_json(claim_path, claim)
-                self._retry_after[task_id] = retry_at
-                return delay
-        return None
+        if next_at is not None:
+            self._retry_after[task_id] = next_at
+            self._log(f"task {task_id}: {kind}; auto retry scheduled in {delay}s "
+                      f"(attempt {retry_state['attempts'] + 1}/{cfg['max_retries']})")
+        else:
+            self._log(f"task {task_id}: {kind}; no auto retry ({decision['reason']})")
+        return float(delay) if next_at is not None else None
 
     def _run_due_retries(self, now: float) -> None:
         for task_id, due in list(self._retry_after.items()):
@@ -724,16 +739,25 @@ class WorkerDaemon:
             entry = self.service.store.get_entry(task_id)
             if not entry or not entry.get("state_path"):
                 continue
-            rec = TaskLifecycleStore(Path(entry["state_path"])).load()
+            state_path = Path(entry["state_path"])
+            rec = TaskLifecycleStore(state_path).load()
             # User may have stopped/paused/changed the task since scheduling.
             if rec.status not in ("paused", "failed"):
+                continue
+            if self.config["worker"].get("max_retries", 0) <= 0:
                 continue
             try:
                 self.queue.resume(task_id)
                 self._log(f"auto retry {task_id} attempt={claim.get('attempts')}")
             except Exception as exc:
+                from rill.service import recovery
+
+                claim["retry_at"] = None
                 claim["last_error"] = f"retry failed: {exc}"[:500]
                 _atomic_write_json(claim_path, claim)
+                state = recovery.load_retry_state(state_path)
+                state["next_retry_at"] = None
+                recovery.save_retry_state(state_path, state)
                 self._log(f"auto retry {task_id} rejected: {exc}")
 
     # ---- claiming ----------------------------------------------------------
