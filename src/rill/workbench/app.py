@@ -363,6 +363,10 @@ def create_workbench_app(
             task=payload.task,
             workdir=Path(payload.workdir),
             kind=payload.kind,
+            interaction_mode=payload.interaction_mode,
+            source_chat_id=payload.source_chat_id,
+            deliverable=payload.deliverable,
+            acceptance=payload.acceptance,
             title=payload.title,
             session_dir=Path(payload.session_dir) if payload.session_dir else None,
             out_dir=Path(payload.out_dir) if payload.out_dir else None,
@@ -399,6 +403,15 @@ def create_workbench_app(
             return svc.start_task(req)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.post("/api/v1/tasks/{task_id}/accept", dependencies=auth_dep)
+    def accept_delivery(task_id: str) -> dict[str, Any]:
+        try:
+            return svc.accept_delivery(task_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     @app.get("/api/v1/tasks/{task_id}", dependencies=auth_dep)
     def get_task(task_id: str) -> dict[str, Any]:

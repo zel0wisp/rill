@@ -8,6 +8,7 @@ and live `team.steer` control — without introducing any web/UI dependency.
 from __future__ import annotations
 
 import json
+import math
 import os
 import threading
 import time
@@ -18,7 +19,7 @@ from typing import Any, Callable
 from rill.campaign import CampaignConfig, run_campaign
 from rill.config.settings import resolve_config
 from rill.core.events import EventBus, EventSubscriber
-from rill.core.goal import GoalStore
+from rill.core.goal import GoalCriterion, GoalStore
 from rill.core.lifecycle import (
     InvalidTransitionError,
     TaskLifecycleStore,
@@ -155,6 +156,10 @@ class TaskRequest:
     stall_timeout_s: int = 600
     stuck_hard_stop: int = 4
     resume: bool = False
+    interaction_mode: str | None = None
+    source_chat_id: str | None = None
+    deliverable: str | None = None
+    acceptance: str = "human_review"
 
 
 class _ActiveHandle:
@@ -335,6 +340,7 @@ class RillService:
 
         spec = RunSpec(
             task=req.task,
+            followup_message=req.task if req.interaction_mode == "chat" else None,
             workdir=workdir,
             session_dir=session_dir,
             mode=mode,
@@ -395,7 +401,23 @@ class RillService:
         airgap = bool(req.airgap if req.airgap is not None else (bool(req.egress_allow) or cfg.get("airgap", False)))
         max_cost = self._resolve_budget_cap(req.max_total_cost, cfg_bundle, fallback=2.50, is_campaign=True)
 
+        automatic = req.interaction_mode == "autonomous"
+        if automatic and (not math.isfinite(max_cost) or req.max_waves < 1 or
+                          (req.max_wall_s is not None and req.max_wall_s < 90)):
+            raise ValueError("自动化任务需要有效的预算、至少一轮和至少 90 秒执行时间。")
+        criteria = None
+        if automatic:
+            path = (req.deliverable or "").strip()
+            if req.acceptance not in ("file_nonempty", "json_valid", "human_review"):
+                raise ValueError("Unknown acceptance check")
+            if req.acceptance != "human_review":
+                if not path or Path(path).is_absolute() or not (workdir / path).resolve().is_relative_to(workdir):
+                    raise ValueError("请指定工作区内的交付文件相对路径。")
+            criteria = [GoalCriterion("delivery", path or "User review", kind=req.acceptance, path=path or None)]
+
         ccfg = CampaignConfig(
+            require_acceptance=automatic,
+            goal_criteria=criteria,
             task=req.task,
             workdir=workdir,
             campaign_dir=campaign_dir,
@@ -445,6 +467,21 @@ class RillService:
         prevalidate_provider: bool = False,
     ) -> _PreparedTaskPlan:
         """Pure validation and planning step with zero disk, registry, or active-handle side effects."""
+        if req.interaction_mode not in (None, "chat", "autonomous"):
+            raise ValueError("Unknown interaction mode")
+        if req.interaction_mode and not req.task.strip():
+            raise ValueError("请输入消息或任务目标。")
+        if req.interaction_mode == "chat" and (req.kind != "run" or req.resume):
+            raise ValueError("Chat requires a new run. Continue an existing chat via messages.")
+        if req.interaction_mode == "autonomous":
+            if req.kind != "campaign":
+                raise ValueError("Autonomous tasks require kind=campaign")
+            if req.source_chat_id:
+                source = self.store.get_record(req.source_chat_id)
+                if source is None or source.kind != "run" or Path(source.workdir).resolve() != req.workdir.resolve():
+                    raise ValueError("请选择同一工作区内的源会话。")
+        elif req.source_chat_id:
+            raise ValueError("Only automated tasks can reference a chat")
         meta_subdir = "campaign_meta" if req.kind == "campaign" else "rill_meta"
         explicit_dir = req.out_dir if req.kind == "campaign" else req.session_dir
         is_resume = False
@@ -467,6 +504,8 @@ class RillService:
                     raise ValueError(
                         f"Task {existing.task_id!r} in {sess_dir} is currently active ({existing.status})."
                     )
+                if existing.interaction_mode != req.interaction_mode:
+                    raise ValueError("Cannot change interaction mode while resuming")
                 task_id = existing.task_id
                 is_resume = True
             elif has_checkpoint:
@@ -541,6 +580,8 @@ class RillService:
             rec = TaskRecord(
                 task_id=plan.task_id,
                 kind=plan.req.kind,
+                interaction_mode=plan.req.interaction_mode,
+                source_chat_id=plan.req.source_chat_id,
                 title=plan.title,
                 objective=plan.req.task,
                 workdir=str(Path(plan.req.workdir).resolve()),
@@ -700,6 +741,15 @@ class RillService:
                 cancelled=was_cancelled,
             )
 
+            if rec.interaction_mode == "chat" and final_st == "completed":
+                final_st, final_ev = "idle", "task.status_changed"
+            if rec.interaction_mode == "autonomous":
+                acceptance = ((res.get("outcome") or {}).get("acceptance") or {}).get("status")
+                if final_st == "completed" and acceptance != "passed":
+                    final_st, final_ev = "waiting_approval", "task.status_changed"
+                    stop_reason = "等待人工验收" if acceptance == "needs_human" else "交付检查未通过"
+                if final_st == "stopped" and not was_cancelled and raw_status in _LIMIT_STOPPED_RAW_STATUSES:
+                    final_st, final_ev = "paused", "task.status_changed"
             summary_patch: dict[str, Any] = {
                 "raw_status": raw_status,
                 "stop_reason": stop_reason,
@@ -834,6 +884,26 @@ class RillService:
         if h and h.thread is not None:
             h.thread.join(timeout=timeout_s)
         return self.store.get_record(task_id)
+
+    def accept_delivery(self, task_id: str) -> dict[str, Any]:
+        entry = self.store.get_entry(task_id)
+        if not entry:
+            raise KeyError(task_id)
+        lifecycle = TaskLifecycleStore(Path(entry["state_path"]))
+        rec = lifecycle.load()
+        acceptance = ((rec.summary.get("outcome") or {}).get("acceptance") or {}).get("status")
+        goal = rec.summary.get("goal_summary") or {}
+        if (rec.interaction_mode != "autonomous" or rec.status != "waiting_approval"
+                or acceptance != "needs_human" or rec.summary.get("raw_status") != "completed_by_model"
+                or goal.get("status") in ("needs_clarification", "proposed_revision", "blocked")):
+            raise InvalidTransitionError("该任务当前无需人工验收。")
+        rec, prev = lifecycle.transition("completed", reason="accepted by user",
+                                         summary_update={"accepted_by_user": True}, allow_noop=False)
+        self.store.sync_record(rec)
+        bus = self._get_event_bus(task_id)
+        bus.emit("task.status_changed", actor="user", payload={"from": prev, "to": rec.status})
+        bus.emit("task.completed", actor="user", payload={"accepted_by_user": True})
+        return {"status": rec.status, "task_id": task_id}
 
     def send_message(self, task_id: str, message: str) -> dict[str, Any]:
         """Send an interactive user message to a task (live-queued if running, or starts a follow-up turn)."""

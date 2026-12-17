@@ -83,7 +83,7 @@ async def stream_task_events(
             if not close_on_terminal or service.is_active(task_id):
                 return False
             rec = await asyncio.to_thread(service.store.get_record, task_id)
-            if rec is None or rec.status not in TERMINAL_STATUSES:
+            if rec is None or rec.status not in TERMINAL_STATUSES | {"idle", "paused", "waiting_approval"}:
                 pending = None
                 return False
             marker = (rec.status, await asyncio.to_thread(lambda: bus.last_seq))
@@ -107,7 +107,7 @@ async def stream_task_events(
                     finished = True
             # Blocked tasks only emit a status change. Exceptions may publish
             # task.failed before the status change, so both orders are valid.
-            return changed and (rec.status == "blocked" or finished)
+            return changed and (rec.status in {"blocked", "idle", "paused", "waiting_approval"} or finished)
 
         # 3. Live stream loop with cross-process sync and keepalive heartbeats
         wait_step = max(0.02, min(float(poll_s), float(heartbeat_s)))

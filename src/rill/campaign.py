@@ -84,6 +84,7 @@ class CampaignConfig:
     enable_verifier: bool = True
     enable_context_pruner: bool = True
     config_home: Path | None = None
+    require_acceptance: bool = False
 
 
 def _latest_activity_mtime(paths: list[Path]) -> float:
@@ -302,6 +303,16 @@ def _compose_wave_prompt(
     remaining_cost_usd: float,
     goal_anchor: str = "",
 ) -> str:
+    if cfg.require_acceptance:
+        return (
+            f"{goal_anchor or cfg.task}\n\n"
+            f"Work cycle {wave_num} of {cfg.max_waves}. Remaining time {remaining_wall_s:.0f}s, "
+            f"remaining budget USD {remaining_cost_usd:.4f}. "
+            "Work toward the approved objective. Respect its scope and ask for clarification when blocked. "
+            f"Include {CAMPAIGN_COMPLETE_MARKER} on its own line when the result is ready for review. "
+            "Otherwise summarize progress and remaining work for the next cycle.\n"
+            f"Previous handoff:\n{handoff_text[-12000:]}"
+        )
     wave_cap_str = (
         f"{cfg.wave_max_turns} turns / {cfg.wave_max_wall_s // 60} min"
         if (cfg.wave_max_turns is not None and cfg.wave_max_turns > 0)
@@ -613,6 +624,21 @@ def run_campaign(cfg: CampaignConfig) -> dict[str, Any]:
             final_status = "cancelled"
             stop_reason = "user_requested"
             break
+        if cfg.require_acceptance:
+            current = goal_store.load()
+            if current["status"] in ("blocked", "needs_clarification", "proposed_revision"):
+                final_status = current["status"]
+                stop_reason = current.get("status_reason") or final_status
+                break
+            if _is_campaign_complete(reply):
+                verification = evaluate_deliverables(
+                    Path(cfg.workdir), [c.to_acceptance_check() for c in cfg.goal_criteria or []]
+                )
+                if verification.status not in ("passed", "needs_human"):
+                    handoff_text += "\nDelivery check failed. Correct before finishing: " + str(verification.checks)
+                    if cfg.event_bus:
+                        cfg.event_bus.emit("goal.criterion_failed", payload=verification.to_dict())
+                    reply = ""
         if _is_campaign_complete(reply):
             final_status = "completed_by_model"
             stop_reason = f"model emitted {CAMPAIGN_COMPLETE_MARKER} on wave {wave_num}"

@@ -59,6 +59,8 @@ class TaskRegistryStore:
         entry = {
             "task_id": record.task_id,
             "kind": record.kind,
+            "interaction_mode": record.interaction_mode,
+            "source_chat_id": record.source_chat_id,
             "title": record.title,
             "objective": record.objective,
             "status": record.status,

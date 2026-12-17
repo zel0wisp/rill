@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any
 
 TASK_STATUSES: tuple[str, ...] = (
+    "idle",
     "pending",
     "running",
     "settling",
@@ -37,10 +38,11 @@ TASK_STATUSES: tuple[str, ...] = (
 TERMINAL_STATUSES: frozenset[str] = frozenset({"completed", "blocked", "failed", "stopped"})
 
 ALLOWED_TRANSITIONS: dict[str, frozenset[str]] = {
+    "idle": frozenset({"running", "stopped"}),
     "pending": frozenset({"running", "failed", "stopped"}),
-    "running": frozenset({"settling", "waiting_approval", "paused", "completed", "blocked", "failed", "stopped"}),
-    "settling": frozenset({"completed", "blocked", "failed", "stopped", "paused", "waiting_approval"}),
-    "waiting_approval": frozenset({"running", "paused", "blocked", "stopped", "failed"}),
+    "running": frozenset({"idle", "settling", "waiting_approval", "paused", "completed", "blocked", "failed", "stopped"}),
+    "settling": frozenset({"idle", "completed", "blocked", "failed", "stopped", "paused", "waiting_approval"}),
+    "waiting_approval": frozenset({"completed", "running", "paused", "blocked", "stopped", "failed"}),
     "paused": frozenset({"running", "stopped", "failed"}),
     "blocked": frozenset({"running", "paused", "stopped"}),
     "failed": frozenset({"running", "stopped"}),
@@ -76,6 +78,8 @@ class TaskRecord:
     ended_at: float | None = None
     transitions: list[dict[str, Any]] = field(default_factory=list)
     summary: dict[str, Any] = field(default_factory=dict)
+    interaction_mode: str | None = None
+    source_chat_id: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

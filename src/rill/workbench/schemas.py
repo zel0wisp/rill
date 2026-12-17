@@ -12,6 +12,10 @@ class CreateTaskPayload(BaseModel):
     task: str = Field(..., min_length=1, description="Authoritative initial user goal / task prompt")
     workdir: str = Field(..., min_length=1, description="Target workspace directory path")
     kind: Literal["run", "campaign"] = "run"
+    interaction_mode: Literal["chat", "autonomous"] | None = None
+    source_chat_id: str | None = None
+    deliverable: str | None = None
+    acceptance: Literal["file_nonempty", "json_valid", "human_review"] = "human_review"
     title: str = ""
     session_dir: str | None = None
     out_dir: str | None = None
