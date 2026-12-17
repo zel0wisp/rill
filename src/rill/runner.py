@@ -865,14 +865,15 @@ def _run_local(spec: RunSpec, *, staged_skills: list[dict[str, str]] | None = No
     }
 
 
-def _run_docker(spec: RunSpec) -> dict[str, Any]:
-    load_dotenv(spec.workdir)
+def _run_docker(spec: RunSpec, *, provider: ResolvedProvider | None = None) -> dict[str, Any]:
+    if provider is None:
+        load_dotenv(spec.workdir)
     workdir = Path(spec.workdir).resolve()
     workdir.mkdir(parents=True, exist_ok=True)
     sess_dir = Path(spec.session_dir).resolve() if spec.session_dir else (workdir / ".rill" / f"sess-{uuid.uuid4().hex[:8]}")
     sess_dir.mkdir(parents=True, exist_ok=True)
 
-    rp = _resolve_provider_bundle(spec)
+    rp = provider or _resolve_provider_bundle(spec)
     model, api_base, api_key_env, wire, pricing, stored_key = (
         rp.model, rp.api_base, rp.api_key_env, rp.wire, rp.pricing, rp.stored_key
     )
@@ -1088,11 +1089,13 @@ def _global_budget_ledger(spec: RunSpec) -> Any:
     return GlobalBudgetLedger.from_home(spec.config_home, task_id=spec.task_id or "")
 
 
-def _global_budget_exhausted_result(spec: RunSpec, summary: dict[str, Any]) -> dict[str, Any]:
-    reason = f"global {summary.get('exhausted_reason') or 'budget'} limit reached"
+def _global_budget_exhausted_result(
+    spec: RunSpec, summary: dict[str, Any], reason: str = "",
+) -> dict[str, Any]:
+    reason = reason or f"global {summary.get('exhausted_reason') or 'budget'} limit reached"
     return {
         "harness": f"Rill({spec.features.tag()})",
-        "sandbox": "local",
+        "sandbox": f"docker:{spec.docker_image}",
         "platform": os.name,
         "mode": spec.mode,
         "model": spec.model or "",
@@ -1113,30 +1116,54 @@ def _global_budget_exhausted_result(spec: RunSpec, summary: dict[str, Any]) -> d
 
 
 def run_agent(spec: RunSpec) -> dict[str, Any]:
-    if spec.sandbox == "docker":
-        gl = _global_budget_ledger(spec)
-        if gl is not None:
-            summary = gl.summary()
-            if summary.get("exhausted"):
+    if spec.sandbox != "docker":
+        return _run_local(spec)
+    gl = _global_budget_ledger(spec)
+    if gl is None:
+        return _run_docker(spec)
+
+    # The container has a private task ledger. Hold its maximum spend on the
+    # host until it reports back so parallel waves cannot reuse the same funds.
+    summary = gl.summary()
+    limits = [summary[p]["remaining_usd"] for p in ("day", "month")
+              if summary[p]["remaining_usd"] is not None]
+    provider = None
+    reservation_id = None
+    task_id = spec.task_id or str(spec.session_dir or "")
+    if limits:
+        load_dotenv(spec.workdir)
+        provider = _resolve_provider_bundle(spec)
+        free = provider.pricing_status == "free" and not spec.features.verifier
+        cap = spec.max_cost_usd
+        if cap is None and spec.features.enable_subagent:
+            cap = spec.features.max_total_cost_usd
+        if cap is not None:
+            limits.append(cap)
+        if not free:
+            amount = min(limits)
+            if amount <= 0 or round(amount, 6) <= 0:
                 return _global_budget_exhausted_result(spec, summary)
-        res = _run_docker(spec)
-        if gl is not None:
-            # Docker containers account internally; settle their reported cost on the host
-            # afterwards and record unknown/partial pricing honestly ("delayed" entry).
-            cost = res.get("cost_usd")
-            known = bool(res.get("cost_known", True)) and isinstance(cost, (int, float))
-            try:
-                gl.settle(
-                    str(res.get("budget_category") or "parent"),
-                    actual_usd=float(cost) if known else None,
-                    cost_known=known,
-                    model=str(res.get("model") or spec.model or ""),
-                    note="docker delayed settlement",
-                    task_id=spec.task_id or str(spec.session_dir or ""),
-                )
-                res = dict(res)
-                res["global_budget"] = gl.summary()
-            except Exception:
-                pass
-        return res
-    return _run_local(spec)
+            hold = gl.reserve(
+                "parent", estimated_usd=amount, model=provider.model, task_id=task_id,
+                cost_known=provider.pricing_status in ("complete", "free"), note="docker wave",
+            )
+            if not hold.ok:
+                return _global_budget_exhausted_result(spec, gl.summary(), hold.reason)
+            reservation_id = hold.reservation_id
+            spec = replace(spec, max_cost_usd=amount)
+
+    try:
+        res = _run_docker(spec, provider=provider)
+    except BaseException:
+        if reservation_id:
+            gl.release(reservation_id)
+        raise
+    cost = res.get("cost_usd")
+    known = bool(res.get("cost_known", True)) and isinstance(cost, (int, float))
+    settled = gl.settle(
+        str(res.get("budget_category") or "parent"), reservation_id=reservation_id,
+        actual_usd=float(cost) if known else None, cost_known=known,
+        model=str(res.get("model") or spec.model or ""), task_id=task_id,
+        note="docker delayed settlement",
+    )
+    return {**res, "global_budget": settled}
