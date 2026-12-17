@@ -784,6 +784,7 @@ class Agent:
         self.budget_ledger: Any = None
         self.budget_category: str = "parent"
         self.budget_actor: str = "parent"
+        self._budget_reservation: str | None = None
         self.tool_registry = ToolRegistry(
             short_timeout_s=int(self.cfg.get("bash_timeout_s") or 45),
             long_timeout_s=int(self.cfg.get("subagent_timeout_s") or 300),
@@ -1509,11 +1510,14 @@ class Agent:
         m["last_context_tokens"] = inp
         self.context_est = None
         m["model_latency_s"] = round(m["model_latency_s"] + float(resp.get("_latency_s") or 0), 1)
+        reservation_id = getattr(self, "_budget_reservation", None)
+        self._budget_reservation = None
         if self.budget_ledger is not None:
             self.budget_ledger.settle(
                 self.budget_category,
                 actual_usd=round(cost, 6) if has_cost else None,
                 cost_known=has_cost,
+                reservation_id=reservation_id,
                 actor=self.budget_actor,
                 model=priced,
                 input_tokens=inp,
@@ -1527,6 +1531,74 @@ class Agent:
                      cache_write_tokens=written,
                      output_tokens=out, reasoning_tokens=reasoning, cost_usd=round(cost, 6) if has_cost else None,
                      latency_s=round(float(resp.get("_latency_s") or 0), 1), incomplete=resp.get("incomplete_details"))
+
+    def _estimate_next_call_cost(self) -> tuple[float, bool]:
+        """Estimate the cost of the next model request for pre-call budget reservation.
+
+        Returns ``(estimated_usd, cost_known)``. Free models reserve $0 with a known
+        price; unpriceable models reserve $0 but report ``cost_known=False`` so active
+        global limits can refuse them.
+        """
+        pricing_status = str(self.cfg.get("pricing_status") or "")
+        if pricing_status == "free":
+            return 0.0, True
+        pr = self.cfg.get("pricing_per_token") if pricing_status != "partial" else None
+        if not isinstance(pr, dict) or not pr:
+            return 0.0, False
+        inp = int(self.meta.get("last_context_tokens") or 0)
+        if inp <= 0:
+            try:
+                inp = int(_compaction.estimate(self.items)) + 2048
+            except Exception:
+                inp = 4096
+        try:
+            out = min(4096, max(256, int(self.cfg.get("max_output_tokens") or 2048)))
+        except (TypeError, ValueError):
+            out = 2048
+        rate = pr.get("long") if pr.get("long") and inp > int(pr.get("long_above") or LONG_CONTEXT_ABOVE) else pr
+        est = inp * float(rate.get("input", 0.0)) + out * float(rate.get("output", 0.0))
+        return round(max(0.0, est), 6), True
+
+    def _reserve_budget_for_call(self, purpose: str = "turn") -> tuple[bool, str]:
+        """Atomically reserve budget before sending a paid request (per-task + global)."""
+        self._budget_reservation = None
+        ledger = self.budget_ledger
+        if ledger is None or not callable(getattr(ledger, "reserve", None)):
+            return True, ""
+        est, known = self._estimate_next_call_cost()
+        try:
+            res = ledger.reserve(
+                self.budget_category, estimated_usd=est, cost_known=known,
+                actor=self.budget_actor, model=str(self.cfg.get("model") or ""),
+                note=f"{purpose}:{self.meta.get('turn', 0)}",
+            )
+        except TypeError:
+            try:
+                res = ledger.reserve(self.budget_category, estimated_usd=est,
+                                     actor=self.budget_actor, note=purpose)
+            except Exception as exc:  # noqa: BLE001
+                return False, f"无法预留预算：{exc}"
+        except Exception as exc:  # noqa: BLE001
+            return False, f"无法预留预算：{exc}"
+        if not res.ok:
+            why = str(getattr(res, "reason", "") or "budget exhausted")
+            if "unknown_pricing" in why:
+                return False, f"无法在已配置全局预算时调用价格未知的模型：{why}"
+            if why.startswith("global_budget"):
+                return False, f"全局预算已达到上限，已阻止新的付费请求：{why}"
+            return False, f"预算上限已达到，已阻止新的付费请求：{why}"
+        self._budget_reservation = res.reservation_id
+        return True, ""
+
+    def _release_budget_reservation(self) -> None:
+        rid = getattr(self, "_budget_reservation", None)
+        self._budget_reservation = None
+        ledger = self.budget_ledger
+        if rid and ledger is not None and callable(getattr(ledger, "release", None)):
+            try:
+                ledger.release(rid)
+            except Exception:  # noqa: BLE001
+                pass
 
     def compaction_event(self, kind: str, **fields: Any) -> None:
         self.journal(kind, **fields)
@@ -1576,7 +1648,14 @@ class Agent:
                     extra.pop(key, None)
                 request.cfg = {**original_cfg, "max_output_tokens": cap, "mid_turn_steering": "off",
                                "parallel_tool_calls": True, "request_extra": extra}
-                resp = self.call_model()
+                ok_budget, budget_msg = self._reserve_budget_for_call("compaction")
+                if not ok_budget:
+                    raise ModelError(402, budget_msg)
+                try:
+                    resp = self.call_model()
+                except BaseException:
+                    self._release_budget_reservation()
+                    raise
                 self.account(resp)
                 self.meta["last_context_tokens"], self.context_est = last_context, context_est
                 _, calls, reply = self.provider.digest(resp, False)
@@ -2089,9 +2168,16 @@ class Agent:
                     pass
             self.observe("model_call", turn=m["turn"])
             checkpoint = _compaction.usage_checkpoint(self) if _compaction.settings(self.cfg)["enabled"] else None
+            ok_budget, budget_msg = self._reserve_budget_for_call("turn")
+            if not ok_budget:
+                if budget_msg.startswith(("预算上限已达到", "全局预算已达到上限")):
+                    self.last_stop_reason = "max_cost"
+                    return "stopped_max_cost", budget_msg
+                return "error", budget_msg
             try:
                 resp = self.call_model()
             except ModelError as exc:
+                self._release_budget_reservation()
                 # An effort validation error cannot be repaired by rewriting the conversation or dropping thinking.
                 if exc.status == 400 and re.search(r"\beffort\b|\breasoning_effort\b", exc.body, re.I):
                     return "error", self.failure_text(exc)
@@ -2152,7 +2238,11 @@ class Agent:
                                             f"(last request: {m['last_context_tokens']:,} tokens before this turn)")
                 return "error", self.failure_text(exc)
             except _auth.NeedLogin as exc:
+                self._release_budget_reservation()
                 return "error", f"{exc}"
+            except BaseException:
+                self._release_budget_reservation()
+                raise
             self.edited_pending = False      # the API accepted what we sent
             if resp.get("_steered"):
                 self.steered(list(resp["_steered"]))

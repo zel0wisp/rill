@@ -72,6 +72,9 @@ _LIMIT_STOP_REASONS: frozenset[str] = frozenset({
     "budget_exhausted",
 })
 
+# Autonomous cancellation reasons that mean "interrupted, resume later" rather than "stop".
+_PAUSING_CANCEL_REASONS: frozenset[str] = frozenset({"user_pause", "worker_shutdown"})
+
 _FAILED_STOP_REASONS: frozenset[str] = frozenset({
     "stuck_loop",
     "error",
@@ -289,6 +292,33 @@ class _PreparedTaskPlan:
     exec_cfg: RunSpec | CampaignConfig
     meta: dict[str, Any]
     title: str
+
+
+def _stage_label(rec: Any, recovery_view: dict[str, Any]) -> str:
+    """Human-readable current stage derived only from persisted lifecycle + checkpoint data."""
+    status = str(getattr(rec, "status", "unknown"))
+    checkpoint = recovery_view.get("checkpoint") or {}
+    waves = int(checkpoint.get("waves") or 0)
+    last_wave = int(checkpoint.get("last_completed_wave") or 0)
+    if status == "pending":
+        return "排队等待执行"
+    if status == "running":
+        if getattr(rec, "kind", "run") == "campaign":
+            return f"执行中 · 已完成 {last_wave} 个周期" if waves else "执行中 · 首个周期"
+        return "执行中"
+    if status == "settling":
+        return "收尾与验收检查"
+    if status == "waiting_approval":
+        return "等待用户验收"
+    if status == "paused":
+        category = recovery_view.get("category")
+        if recovery_view.get("auto_retry"):
+            return "异常暂停 · 等待自动重试"
+        return f"已暂停（{category}）"
+    if status == "stopped":
+        return "用户已停止"
+    labels = {"completed": "已完成", "failed": "失败", "blocked": "受阻"}
+    return labels.get(status, status)
 
 
 class RillService:
@@ -575,10 +605,10 @@ class RillService:
                 try:
                     data = json.loads(checkpoint.read_text(encoding="utf-8"))
                 except (OSError, ValueError) as exc:
-                    raise ValueError(f"--resume cannot read campaign checkpoint {checkpoint}.") from exc
+                    raise ValueError(f"--resume 失败：检查点损坏，无法恢复：{checkpoint} ({exc})") from exc
                 waves = data.get("waves") if isinstance(data, dict) else None
                 if not isinstance(waves, list) or not all(isinstance(w, dict) for w in waves):
-                    raise ValueError(f"--resume found invalid wave history in {checkpoint}.")
+                    raise ValueError(f"--resume 失败：检查点格式无效，无法恢复：{checkpoint}")
         else:
             task_id = new_task_id("camp" if req.kind == "campaign" else "run")
             sess_dir = Path(explicit_dir).resolve() if explicit_dir is not None else (self.store.tasks_root / task_id)
@@ -842,7 +872,7 @@ class RillService:
                     acknowledged_by=f"executor:{os.getpid()}",
                     reason=cancel_reason,
                 )
-                if rec.interaction_mode == "autonomous" and cancel_reason == "user_pause":
+                if rec.interaction_mode == "autonomous" and cancel_reason in _PAUSING_CANCEL_REASONS:
                     final_st, final_ev = "paused", "task.status_changed"
                 stop_reason = cancel_reason
                 summary_patch.update({
@@ -889,7 +919,7 @@ class RillService:
                     acknowledged_by=f"executor:{os.getpid()}",
                     reason=cancel_reason,
                 )
-                paused = rec.interaction_mode == "autonomous" and cancel_reason == "user_pause"
+                paused = rec.interaction_mode == "autonomous" and cancel_reason in _PAUSING_CANCEL_REASONS
                 rec, prev = handle.lifecycle.transition(
                     "paused" if paused else "stopped",
                     reason=cancel_reason,
@@ -1407,10 +1437,30 @@ class RillService:
         gpath = self.store.resolve_goal_path(task_id)
         goal_summary = GoalStore(gpath).summary() if (gpath and gpath.is_file()) else None
         events = self.store.get_events(task_id)
+        from rill.service.recovery import classify_task_outcome, load_retry_state
+
+        state_path = Path(self.store.get_entry(task_id)["state_path"])
+        recovery_view = classify_task_outcome(rec, load_retry_state(state_path))
+        summary = rec.summary or {}
+        elapsed_s = summary.get("elapsed_s")
+        if elapsed_s is None and rec.started_at:
+            import time as _time
+
+            elapsed_s = max(0.0, round((rec.ended_at or _time.time()) - rec.started_at, 3))
         return {
             "task": rec.to_dict(),
             "goal_summary": goal_summary,
             "events_count": len(events),
             "last_seq": events[-1].seq if events else 0,
             "dual_graph_summary": self.store.build_dual_graph(task_id)["summary"],
+            "recovery": recovery_view,
+            "checkpoint": recovery_view.get("checkpoint"),
+            # Task-detail view fields (all derived from persisted state; no mock data).
+            "stage": _stage_label(rec, recovery_view),
+            "elapsed_s": elapsed_s,
+            "used_budget_usd": summary.get("cost_usd"),
+            "cost_known": summary.get("cost_known", True),
+            "max_cost_usd": rec.max_cost_usd,
+            "attempts": recovery_view.get("attempts", 0),
+            "next_retry_at": recovery_view.get("next_retry_at"),
         }

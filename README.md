@@ -209,6 +209,76 @@ rill tasks resume <task_id>
 rill tasks stop <task_id>
 ```
 
+### Resident Worker (background queue)
+
+`AutomationQueue` can hand autonomous jobs to a resident worker daemon that keeps running after the Workbench tab or `rill ui` server closes. The daemon only decides *when* a job starts — each task still executes in its own detached `rill.service.worker` process with the limits pinned at enqueue time.
+
+```bash
+rill worker start                 # detached; prints pid, queue and worker status
+rill worker status [--json]       # online state, heartbeat, active tasks, queue length
+rill worker logs -n 100           # daemon log tail
+rill worker stop                  # graceful: waits for active tasks, then pauses with worker_shutdown
+rill worker restart
+```
+
+Settings live in `~/.rill/worker.json` (`rill worker config --set worker.max_concurrent_tasks=2`, `--set worker.max_concurrent_tasks_per_workspace=1`, `--set worker.auto_recover=false`, `--set worker.max_retries=3`). Budget limits (`budget.daily_limit_usd`, `budget.monthly_limit_usd`, `budget.timezone`) default to `null` (unlimited) and are never enabled on your behalf. Tasks interrupted mid-run are always paused for explicit review — the worker never silently replays an uncertain action. Multiple cooperating workers claim jobs through per-task OS-locked claims and a global queue lock, so a job is never executed twice.
+
+### Recovery rules
+
+- Provider failures are classified (`auth_failed`, `rate_limited`, `provider_unavailable`, `budget_exhausted`, `checkpoint_corrupt`, …). Only pre-start transient failures are retried automatically — bounded by `worker.max_retries` with exponential backoff and the server's `Retry-After`. A task that already started executing is **never** auto-replayed: it pauses for review so an uncertain external side effect is not repeated.
+- Explicit user stops and pauses are never auto-resumed. `waiting_approval` and `completed` tasks stay untouched across restarts.
+- Corrupt checkpoints raise an explicit error (`检查点损坏`) instead of silently resetting progress.
+- Recovery keeps the original goal, the latest goal revision, consumed budget, remaining time and acceptance criteria. `rill tasks show <id>` (and the Workbench task detail) now include a `recovery` view and checkpoint health.
+
+### Global budget (`rill budget`)
+
+Every run also books its cost (parent, team, sub-agents, campaign waves, compaction and retries) into a shared ledger at `$RILL_HOME/budget/global_ledger.json`. Limits are opt-in and default to `null` (unlimited):
+
+```bash
+rill budget set --daily 10 --monthly 100 --timezone Asia/Shanghai
+rill budget status [--json]     # today/month spend, reservations, remaining, resets
+rill budget entries --limit 20  # recent entries per task/category/model
+```
+
+Spend is grouped by calendar day and month in the configured IANA timezone (resets at local midnight and on the 1st). Before each paid model request the runtime atomically reserves the estimated cost across processes (per-task cap + global limits) and releases it on failure; exhausted budgets block new paid requests. Free models stay allowed at a zero limit. When a limit is active, models with unknown pricing are refused by default (`budget.unknown_pricing_policy=block`) or, with `allow`, run and record their reported/unknown cost honestly. Docker sandbox costs are settled on the host after each wave and marked as delayed entries. Restarting the worker or a task never resets consumed budget.
+
+### Scheduled tasks (`rill schedules`)
+
+Schedules are evaluated by the resident worker (start it with `rill worker start`) and create a fresh independent autonomous task instance for every firing:
+
+```bash
+rill schedules create --task "Write the daily report" --workdir ./repo \
+  --daily --time 09:00 --timezone Asia/Shanghai \
+  --provider qwen --per-run-cost 0.80 --total-budget 20 \
+  --acceptance json_valid --deliverable report.json
+
+# other triggers: --at 2026-12-20T09:00:00+08:00 | --every 30m | --weekly --weekdays mon,wed,fri --time 08:30 | --cron "*/15 9-18 * * 1-5"
+rill schedules list
+rill schedules show <id>            # next run, per-run vs cumulative budget, recent runs
+rill schedules update <id> --title "..." --per-run-cost 1.00
+rill schedules enable|disable <id>
+rill schedules run <id>             # run now (respects budget; --force overrides)
+rill schedules remove <id>
+```
+
+The daemon identifies each launch separately from the launcher PID, including Windows virtual environments. When it is online, reopening the Workbench leaves pending tasks in its queue. With automatic recovery disabled, opening the UI will not relaunch old jobs. Automatic retries retain their count across requeue and restart. Only explicit manual resume starts a new retry allowance.
+
+Scheduled and manual runs of the same schedule share the overlap guard, even with `--force`. Catch-up keeps the most recent 200 slots and `run_once` selects the latest due time. The lifetime total and open instances survive history trimming. Earlier costs already discarded by a previous version cannot be reconstructed from trimmed history. A damaged global ledger blocks new reservations until restored.
+
+Semantics: one schedule never overlaps itself (a due slot while an instance is unfinished is recorded as `skipped_overlap`); occurrences missed while the machine was off are skipped and recorded as `missed` (`--misfire-policy skip`, default), or only the latest missed slot runs with `run_once`; slots are claimed atomically under an OS lock, so two workers can never create duplicate instances; each instance links back via `summary.schedule_id / schedule_run_id / scheduled_for`; edits only affect future firings — existing instances keep their pinned request. `per_run_cost_usd` is the budget passed to each instance; `total_budget_usd` is a separate cumulative ceiling. DST gaps shift forward to the next valid local time, ambiguous local times use the first occurrence; day/month budget boundaries follow the configured IANA timezone.
+
+### Optional autostart (`rill worker autostart`)
+
+Off by default. User-level registration, no administrator rights required:
+
+```bash
+rill worker autostart status [--json]
+rill worker autostart enable [--dry-run]     # Windows Task Scheduler (ONLOGON, LIMITED) | macOS LaunchAgent | Linux systemd user unit
+rill worker autostart disable
+```
+
+Launchers contain only the interpreter path, `RILL_HOME`, `PYTHONPATH` and the daemon module name — never API keys. `--dry-run` prints the exact files and commands without touching the system. **Status:** the command builders are unit-tested for all three platforms; real registration has only been exercised on Windows in a controlled check, while macOS and Linux registration is covered by CI unit tests only and should be verified on those systems before relying on it.
+
 HTTP clients can opt into `interaction_mode=chat` with `kind=run` or `interaction_mode=autonomous` with `kind=campaign`. Omit the mode to retain legacy execution behavior. Automation controls are POST actions under `/api/v1/tasks/{task_id}/` named `pause`, `resume`, `accept` and `stop`.
 
 - **Inline Goal Governance**: When the agent proposes a goal revision, approve or reject it directly in the chat banner with an optional note.
@@ -216,6 +286,18 @@ HTTP clients can opt into `interaction_mode=chat` with `kind=run` or `interactio
 - **Exploration × Code Asset Dual-Graph**: Interactive pan/zoom graph linking exploration nodes (facts, hypotheses, findings, revisions) to workspace code assets, with SHA-256 freshness indicators, event `seq` playback scrubber, and confined read-only file preview.
 - **Activity, Team, Files & Raw Events Tabs**: Inspect structured timelines, send live steer directives to active teammates, preview workspace/session artifacts safely, and export raw JSONL event streams.
 - **Settings & Diagnostics**: Manage custom models (add, edit, rename, delete, restore built-ins, catalog discovery, live probe), switch Dark / Light / System themes and accent colors, review `rill doctor` diagnostics, and grant or revoke workspace trust.
+
+### Workbench Phase 3: Task Center, Schedules and Background Service
+
+- **Task Center / History** now filter (all / active / waiting approval / blocked / paused / completed / stopped / failed), search (title, objective, task id) and paginate **on the server** (`GET /api/v1/tasks?status=&group=&q=&limit=&offset=` returns `total/has_more`), so tasks beyond the latest 100 remain searchable and reachable. Legacy `count/tasks` fields are unchanged.
+- **Scheduled tasks page** (sidebar "定时任务"): lists each schedule's trigger, timezone, next run, per-run and cumulative budget, spend and unfinished instances; create (once / interval / daily / weekly / cron), edit (future firings only), enable/disable, run now, delete, and expand run history with links to the created task instances.
+- **Settings** adds three sections (existing model management kept):
+  - **Background service**: worker online state, PID, heartbeat, active tasks, queue length, max concurrency, today/month spend and remaining budget, auto recovery and autostart status; start/restart/stop, logs, concurrency and heartbeat config; autostart enable/disable with a dry-run preview (opt-in, launchers contain no secrets).
+  - **Budget & cost**: global daily/monthly limits, reset timezone, unknown-pricing policy, today/month settled/reserved/remaining, reset times and recent ledger entries. Saved to `worker.json` without resetting consumed spend.
+  - **Execution & recovery policy**: `auto_recover`, max retries, exponential backoff base/max, stale detection and shutdown grace settings with explanations.
+- **Task detail** now shows current stage, latest checkpoint health (waves / last completed wave), elapsed time, used vs. max budget, attempts, next retry, outcome category, latest abnormal reason and recovery history; pause/resume/stop controls remain available.
+
+HTTP API (same local token auth as before): `GET /api/v1/worker/status|logs|config|autostart`, `POST /api/v1/worker/start|stop|restart|autostart/enable|autostart/disable`, `PUT /api/v1/worker/config`, `GET|PUT /api/v1/budget`, `GET /api/v1/budget/entries`, `GET|POST /api/v1/schedules`, `GET|PUT|DELETE /api/v1/schedules/{id}`, `POST /api/v1/schedules/{id}/enable|disable|run`, `GET /api/v1/schedules/{id}/runs`.
 
 ### Chat Slash Commands
 

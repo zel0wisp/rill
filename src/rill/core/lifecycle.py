@@ -123,10 +123,10 @@ class TaskLifecycleStore:
         return json.loads(self.path.read_text(encoding="utf-8"))
 
     def _write(self, data: dict[str, Any]) -> None:
+        from rill.core.fs import write_json_atomic
+
         data["updated_at"] = round(time.time(), 3)
-        tmp = self.path.with_suffix(f".{os.getpid()}.{threading.get_ident()}.tmp")
-        tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-        os.replace(tmp, self.path)
+        write_json_atomic(self.path, data, indent=2)
 
     def load(self) -> TaskRecord:
         with self._lock:
@@ -222,10 +222,9 @@ def cancel_request_path_for(state_path: Path) -> Path:
 
 
 def _atomic_write_cancel(path: Path, payload: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(f".{os.getpid()}.{threading.get_ident()}.tmp")
-    tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    os.replace(tmp, path)
+    from rill.core.fs import write_json_atomic
+
+    write_json_atomic(path, payload, indent=2)
 
 
 def read_cancel_request(path: Path) -> dict[str, Any] | None:

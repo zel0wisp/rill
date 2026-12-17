@@ -148,6 +148,46 @@ class TrustWorkspacePayload(BaseModel):
     note: str = ""
 
 
+class WorkerConfigPayload(BaseModel):
+    """Partial nested patch for `<RILL_HOME>/worker.json`."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    worker: dict[str, Any] | None = None
+    recovery: dict[str, Any] | None = None
+    budget: dict[str, Any] | None = None
+
+
+class WorkerStopPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    force: bool = False
+    timeout_s: float | None = Field(default=None, gt=0)
+
+
+class AutostartActionPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    dry_run: bool = False
+
+
+class BudgetUpdatePayload(BaseModel):
+    """Explicit user update of global budget limits; omitted fields stay unchanged."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    daily_limit_usd: float | None = Field(default=None, ge=0)
+    monthly_limit_usd: float | None = Field(default=None, ge=0)
+    timezone: str | None = None
+    unknown_pricing_policy: Literal["block", "allow"] | None = None
+
+
+class SchedulePayload(BaseModel):
+    """Schedule create/update payload; field validation lives in `rill.service.scheduler`."""
+
+    model_config = ConfigDict(extra="allow")
+
+
 class ToggleExtensionPayload(BaseModel):
     model_config = ConfigDict(extra="forbid")
 

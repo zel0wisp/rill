@@ -1,5 +1,8 @@
 import type {
   AddModelInput,
+  BudgetEntry,
+  BudgetResponse,
+  BudgetSettings,
   CreateTaskInput,
   DoctorResponse,
   DualGraphDTO,
@@ -15,9 +18,16 @@ import type {
   RillEvent,
   SkillInfoPublic,
   TaskArtifact,
-  TaskListItem,
+  TaskListQuery,
+  TaskListResponse,
   TaskSnapshot,
   TeamMember,
+  WorkerAutostartResponse,
+  WorkerConfig,
+  WorkerStatus,
+  ScheduleDetail,
+  ScheduleInput,
+  ScheduleRun,
 } from "./types";
 
 const TOKEN_KEY = "rill_workbench_token";
@@ -173,11 +183,110 @@ export const api = {
     });
   },
 
-  listTasks: (status?: string, limit = 100) => {
-    const params = new URLSearchParams({ limit: String(limit) });
-    if (status) params.set("status", status);
-    return request<{ count: number; tasks: TaskListItem[] }>(`/api/v1/tasks?${params.toString()}`);
+  listTasks: (query: TaskListQuery = {}) => {
+    const params = new URLSearchParams({
+      limit: String(query.limit ?? 100),
+      offset: String(query.offset ?? 0),
+    });
+    if (query.status) params.set("status", query.status);
+    if (query.group && query.group !== "all") params.set("group", query.group);
+    if (query.kind) params.set("kind", query.kind);
+    if (query.interaction_mode) params.set("interaction_mode", query.interaction_mode);
+    if (query.q && query.q.trim()) params.set("q", query.q.trim());
+    return request<TaskListResponse>(`/api/v1/tasks?${params.toString()}`);
   },
+
+  // ---- Resident worker ----------------------------------------------------
+  workerStatus: () => request<WorkerStatus>("/api/v1/worker/status"),
+
+  workerStart: (dryRun = false) =>
+    request<{ ok: boolean; started?: boolean; pid?: number; already_running?: boolean; status?: WorkerStatus }>(
+      `/api/v1/worker/start${dryRun ? "?dry_run=true" : ""}`,
+      { method: "POST" },
+    ),
+
+  workerStop: (payload: { force?: boolean; timeout_s?: number } = {}) =>
+    request<{ ok: boolean; stopped: boolean; forced?: boolean; reason?: string; status?: WorkerStatus }>(
+      "/api/v1/worker/stop",
+      { method: "POST", body: JSON.stringify(payload) },
+    ),
+
+  workerRestart: (payload: { force?: boolean; timeout_s?: number } = {}) =>
+    request<{ ok: boolean }>("/api/v1/worker/restart", { method: "POST", body: JSON.stringify(payload) }),
+
+  workerLogs: (lines = 200) =>
+    request<{ path: string; lines: string[] }>(`/api/v1/worker/logs?lines=${lines}`),
+
+  workerConfig: () => request<{ config: WorkerConfig; path: string }>("/api/v1/worker/config"),
+
+  updateWorkerConfig: (patch: { worker?: Record<string, unknown>; recovery?: Record<string, unknown>; budget?: Record<string, unknown> }) =>
+    request<{ ok: boolean; config: WorkerConfig; restart_required: boolean }>("/api/v1/worker/config", {
+      method: "PUT",
+      body: JSON.stringify(patch),
+    }),
+
+  workerAutostart: () => request<WorkerAutostartResponse>("/api/v1/worker/autostart"),
+
+  enableAutostart: (dryRun = false) =>
+    request<{ ok: boolean; [key: string]: unknown }>("/api/v1/worker/autostart/enable", {
+      method: "POST",
+      body: JSON.stringify({ dry_run: dryRun }),
+    }),
+
+  disableAutostart: (dryRun = false) =>
+    request<{ ok: boolean; [key: string]: unknown }>("/api/v1/worker/autostart/disable", {
+      method: "POST",
+      body: JSON.stringify({ dry_run: dryRun }),
+    }),
+
+  // ---- Global budget ------------------------------------------------------
+  budget: () => request<BudgetResponse>("/api/v1/budget"),
+
+  updateBudget: (patch: Partial<BudgetSettings>) =>
+    request<{ ok: boolean; summary: BudgetResponse["summary"]; settings: BudgetSettings }>("/api/v1/budget", {
+      method: "PUT",
+      body: JSON.stringify(patch),
+    }),
+
+  budgetEntries: (limit = 200, day?: string) => {
+    const params = new URLSearchParams({ limit: String(limit) });
+    if (day) params.set("day", day);
+    return request<{ entries: BudgetEntry[]; summary: BudgetResponse["summary"] }>(
+      `/api/v1/budget/entries?${params.toString()}`,
+    );
+  },
+
+  // ---- Scheduled tasks ----------------------------------------------------
+  listSchedules: () => request<{ count: number; schedules: ScheduleDetail[] }>("/api/v1/schedules"),
+
+  createSchedule: (payload: ScheduleInput) =>
+    request<ScheduleDetail>("/api/v1/schedules", { method: "POST", body: JSON.stringify(payload) }),
+
+  getSchedule: (id: string) => request<ScheduleDetail>(`/api/v1/schedules/${encodeURIComponent(id)}`),
+
+  updateSchedule: (id: string, patch: Partial<ScheduleInput>) =>
+    request<ScheduleDetail>(`/api/v1/schedules/${encodeURIComponent(id)}`, {
+      method: "PUT",
+      body: JSON.stringify(patch),
+    }),
+
+  deleteSchedule: (id: string) =>
+    request<{ ok: boolean; removed: string }>(`/api/v1/schedules/${encodeURIComponent(id)}`, { method: "DELETE" }),
+
+  setScheduleEnabled: (id: string, enabled: boolean) =>
+    request<ScheduleDetail>(`/api/v1/schedules/${encodeURIComponent(id)}/${enabled ? "enable" : "disable"}`, {
+      method: "POST",
+    }),
+
+  runSchedule: (id: string, force = false) =>
+    request<ScheduleRun>(`/api/v1/schedules/${encodeURIComponent(id)}/run${force ? "?force=true" : ""}`, {
+      method: "POST",
+    }),
+
+  scheduleRuns: (id: string) =>
+    request<{ schedule_id: string; runs_count: number; runs: ScheduleRun[] }>(
+      `/api/v1/schedules/${encodeURIComponent(id)}/runs`,
+    ),
 
   createTask: (payload: CreateTaskInput) =>
     request<{ task_id: string; status: string; session_dir: string }>("/api/v1/tasks", {

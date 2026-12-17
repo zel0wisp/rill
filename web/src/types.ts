@@ -440,7 +440,7 @@ export interface AddModelInput {
   set_as_default?: boolean;
 }
 
-export type PageId = "automation" | "new" | "tasks" | "usage";
+export type PageId = "automation" | "new" | "tasks" | "usage" | "schedules";
 export type TaskTabId = "chat" | "activity" | "graph" | "team" | "files" | "raw";
 
 export interface UiPrefs {
@@ -449,4 +449,260 @@ export interface UiPrefs {
   fontSize: number;
   compact: boolean;
   motion: boolean;
+}
+
+// ---------------------------------------------------------------------------
+// Phase 3: resident worker, global budget, schedules, autostart
+// ---------------------------------------------------------------------------
+
+export interface TaskCheckpointInfo {
+  path: string;
+  exists: boolean;
+  valid: boolean;
+  error: string | null;
+  last_completed_wave: number | null;
+  waves: number;
+  updated_at: number | null;
+}
+
+export interface RecoveryHistoryEntry {
+  ts?: number;
+  at?: number;
+  kind?: string;
+  message?: string;
+  exit_code?: number | null;
+  [key: string]: unknown;
+}
+
+export interface TaskRecoveryView {
+  category: string;
+  label: string;
+  retryable: boolean;
+  auto_retry: boolean;
+  attempts: number;
+  next_retry_at: number | null;
+  last_failure: { kind?: string; message?: string; ts?: number; exit_code?: number | null } | null;
+  history_count: number;
+  history: RecoveryHistoryEntry[];
+  checkpoint?: TaskCheckpointInfo;
+}
+
+export interface TaskSnapshot {
+  task: TaskRecord;
+  goal_summary: GoalSummary | null;
+  events_count: number;
+  last_seq: number;
+  dual_graph_summary: DualGraphSummary;
+  recovery?: TaskRecoveryView;
+  checkpoint?: TaskCheckpointInfo | null;
+  stage?: string;
+  elapsed_s?: number | null;
+  used_budget_usd?: number | null;
+  cost_known?: boolean;
+  max_cost_usd?: number | null;
+  attempts?: number;
+  next_retry_at?: number | null;
+}
+
+export interface TaskListQuery {
+  status?: string;
+  group?: "all" | "automation" | "history";
+  kind?: "run" | "campaign";
+  interaction_mode?: "chat" | "autonomous";
+  q?: string;
+  limit?: number;
+  offset?: number;
+}
+
+export interface TaskListResponse {
+  count: number;
+  total: number;
+  limit: number;
+  offset: number;
+  has_more: boolean;
+  tasks: TaskListItem[];
+}
+
+export interface BudgetPeriodSummary {
+  key: string;
+  limit_usd: number | null;
+  settled_usd: number;
+  reserved_usd: number;
+  committed_usd: number;
+  remaining_usd: number | null;
+  exhausted: boolean;
+  cost_known: boolean;
+  unknown_pricing_calls: number;
+  entries_count: number;
+}
+
+export interface GlobalBudgetSummary {
+  timezone: string;
+  now: number;
+  day_key: string;
+  month_key: string;
+  day_resets_at: number;
+  month_resets_at: number;
+  daily_limit_usd: number | null;
+  monthly_limit_usd: number | null;
+  unknown_pricing_policy: string;
+  day: BudgetPeriodSummary;
+  month: BudgetPeriodSummary;
+  today_spent_usd: number;
+  month_spent_usd: number;
+  today_remaining_usd: number | null;
+  month_remaining_usd: number | null;
+  unknown_pricing_calls_today: number;
+  reservations_count: number;
+  entries_count: number;
+  exhausted: boolean;
+  exhausted_reason: string | null;
+}
+
+export interface BudgetSettings {
+  daily_limit_usd: number | null;
+  monthly_limit_usd: number | null;
+  timezone: string;
+  unknown_pricing_policy: "block" | "allow";
+}
+
+export interface BudgetEntry {
+  ts?: number;
+  task_id?: string;
+  kind?: string;
+  amount_usd?: number;
+  day?: string;
+  month?: string;
+  [key: string]: unknown;
+}
+
+export interface BudgetResponse {
+  summary: GlobalBudgetSummary;
+  settings: BudgetSettings;
+}
+
+export interface WorkerConfig {
+  worker: Record<string, number | boolean>;
+  recovery: Record<string, boolean>;
+  budget: BudgetSettings;
+}
+
+export interface AutostartStatus {
+  platform: string;
+  supported: boolean;
+  installed: boolean;
+  enabled: boolean;
+  method?: string | null;
+  target?: string | null;
+  detail?: string;
+  admin_required?: boolean;
+}
+
+export interface WorkerStatus {
+  online: boolean;
+  accepting: boolean;
+  state: string;
+  worker_id: string | null;
+  pid: number | null;
+  started_at: number | null;
+  heartbeat_at: number | null;
+  heartbeat_age_s: number | null;
+  stale_after_s: number;
+  active_tasks: string[];
+  active_count: number;
+  queue_length: number;
+  pending_tasks: string[];
+  max_concurrent_tasks: number;
+  max_concurrent_tasks_per_workspace: number;
+  auto_recover: boolean;
+  max_retries: number;
+  home: string;
+  log_path: string;
+  config_path: string;
+  config?: WorkerConfig;
+  budget?: GlobalBudgetSummary | null;
+  autostart?: AutostartStatus | null;
+}
+
+export interface WorkerAutostartResponse {
+  status: AutostartStatus;
+  plan: {
+    platform: string;
+    supported: boolean;
+    method: string | null;
+    target: string | null;
+    admin_required: boolean | null;
+    files: string[];
+  };
+}
+
+export interface ScheduleRun {
+  run_id: string;
+  scheduled_for: number;
+  trigger: "scheduled" | "manual" | string;
+  status: string;
+  task_id?: string | null;
+  error?: string | null;
+  cost_usd?: number | null;
+  started_at?: number;
+  finished_at?: number | null;
+  [key: string]: unknown;
+}
+
+export interface ScheduleDetail {
+  schedule_id: string;
+  title: string;
+  task: string;
+  workdir: string;
+  kind: "once" | "interval" | "daily" | "weekly" | "cron";
+  timezone: string;
+  enabled: boolean;
+  misfire_policy: string;
+  overlap_policy: string;
+  per_run_cost_usd: number;
+  total_budget_usd: number | null;
+  at?: number;
+  every_s?: number;
+  time?: string;
+  weekdays?: number[];
+  cron?: string;
+  enabled_field?: boolean;
+  created_at: number;
+  updated_at: number;
+  last_run_at?: number | null;
+  last_task_id?: string | null;
+  spent_usd: number;
+  remaining_budget_usd: number | null;
+  unfinished_runs: number;
+  next_run_at: number | null;
+  runs: ScheduleRun[];
+  runs_count: number;
+  [key: string]: unknown;
+}
+
+export interface ScheduleInput {
+  title?: string;
+  task: string;
+  workdir: string;
+  kind?: ScheduleDetail["kind"];
+  at?: string | number;
+  every_s?: number | string;
+  time?: string;
+  weekdays?: string[] | number[];
+  cron?: string;
+  timezone?: string;
+  enabled?: boolean;
+  misfire_policy?: "skip" | "run_once";
+  per_run_cost_usd: number;
+  total_budget_usd?: number | null;
+  provider?: string;
+  profile?: string;
+  sandbox?: string;
+  airgap?: boolean;
+  acceptance?: "file_nonempty" | "json_valid" | "human_review";
+  deliverable?: string | null;
+  max_waves?: number;
+  wave_max_wall_s?: number;
+  stall_timeout_s?: number;
+  stuck_hard_stop?: number;
 }

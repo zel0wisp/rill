@@ -209,6 +209,76 @@ rill tasks resume <task_id>
 rill tasks stop <task_id>
 ```
 
+### 常驻 Worker（后台任务队列）
+
+`AutomationQueue` 可以把自动化任务交给常驻 Worker 进程；关闭浏览器的 Workbench 标签页或退出 `rill ui` 后，任务仍会继续执行。Worker 只决定任务何时开始——每个任务仍在独立的 `rill.service.worker` 进程中运行，并沿用入队时固定的目标、预算与上限。
+
+```bash
+rill worker start                 # 后台启动，输出 PID、队列与 Worker 状态
+rill worker status [--json]       # 在线状态、心跳、运行中任务、队列长度
+rill worker logs -n 100           # 查看 Worker 日志尾部
+rill worker stop                  # 优雅停止：等待运行中任务，超时后以 worker_shutdown 暂停
+rill worker restart
+```
+
+配置保存在 `~/.rill/worker.json`（例如 `rill worker config --set worker.max_concurrent_tasks=2`、`--set worker.max_concurrent_tasks_per_workspace=1`、`--set worker.auto_recover=false`、`--set worker.max_retries=3`）。全局预算上限（`budget.daily_limit_usd`、`budget.monthly_limit_usd`、`budget.timezone`）默认为 `null`（不限制），Rill 不会替用户设定消费额度。执行中断的任务一律进入暂停状态等待用户核对，绝不自动重放结果不确定的操作。多个协作 Worker 通过任务级 OS 锁的领取记录与全局队列锁竞争任务，同一个任务不会被重复执行。
+
+### 异常恢复规则
+
+- 模型失败按类型归类（`auth_failed`、`rate_limited`、`provider_unavailable`、`budget_exhausted`、`checkpoint_corrupt` 等）。只有尚未开始执行的暂时性失败才会自动重试——受 `worker.max_retries` 限制，采用指数退避并遵循服务端 `Retry-After`。已经进入执行阶段的任务**绝不**自动重放：一律暂停等待用户核对，避免重复不确定的外部副作用。
+- 用户主动停止、暂停的任务永不自动恢复；等待审批（`waiting_approval`）与已完成（`completed`）任务在重启后保持原状，不会重复执行。
+- 检查点损坏会明确报错（`检查点损坏`），不会静默重置进度。
+- 恢复沿用原目标、最新目标版本、已消费预算、剩余时间与验收条件。`rill tasks show <id>`（以及 Workbench 任务详情）新增 `recovery` 恢复视图与检查点健康信息。
+
+### 全局预算（`rill budget`）
+
+每次运行的费用（父 Agent、Team、子 Agent、Campaign 波次、压缩与重试）都会统一记入 `$RILL_HOME/budget/global_ledger.json`。上限默认关闭（`null`，不限制），需用户显式设置：
+
+```bash
+rill budget set --daily 10 --monthly 100 --timezone Asia/Shanghai
+rill budget status [--json]     # 今日/本月消费、预留、剩余、重置时间
+rill budget entries --limit 20  # 按任务/类别/模型查看最近记账
+```
+
+费用按配置的 IANA 时区的自然日/自然月统计（本地午夜与每月 1 日重置）。每次发起付费模型请求前，运行时会在跨进程文件锁下原子地预留预计费用（单任务上限 + 全局日/月上限），请求失败时释放；预算耗尽后拒绝新的付费请求。零预算仅允许免费模型。配置了全局上限时，价格未知的模型默认被拒绝（`budget.unknown_pricing_policy=block`），设为 `allow` 则放行并如实记录服务端回报或未知费用。Docker 沙箱费用在每波结束后回到宿主机结算并标记为延迟记账。重启 Worker 或任务不会重置已消费预算。
+
+### 定时任务（`rill schedules`）
+
+定时任务由常驻 Worker 评估触发（先执行 `rill worker start`），每次触发都会创建一个全新的独立自动化任务实例：
+
+```bash
+rill schedules create --task "生成每日报告" --workdir ./repo \
+  --daily --time 09:00 --timezone Asia/Shanghai \
+  --provider qwen --per-run-cost 0.80 --total-budget 20 \
+  --acceptance json_valid --deliverable report.json
+
+# 其他触发方式：--at 2026-12-20T09:00:00+08:00 | --every 30m | --weekly --weekdays mon,wed,fri --time 08:30 | --cron "*/15 9-18 * * 1-5"
+rill schedules list
+rill schedules show <id>            # 下次执行、单次与累计预算、近期执行历史
+rill schedules update <id> --title "..." --per-run-cost 1.00
+rill schedules enable|disable <id>
+rill schedules run <id>             # 立即执行（受预算约束，--force 可强制）
+rill schedules remove <id>
+```
+
+常驻服务通过启动标识确认进程，兼容 Windows 虚拟环境的启动器。服务在线时，重新打开 Workbench 会把排队任务留给服务统一调度。关闭自动恢复后，打开界面不会重新启动旧任务。自动重试保留已用次数，重启后沿用原重试时间，手动恢复才重新计算重试次数。
+
+手动运行和定时运行共享防重叠检查，使用 `--force` 也不能同时启动同一计划的两个实例。停机补跑保留最近 200 个时间点，`run_once` 选择最近一次到期时间。清理历史时保留累计费用和未结束实例。旧版本已删除的历史费用无法从截断后的记录还原。全局账本损坏时，恢复账本后才能继续预留预算。
+
+语义：同一定时任务禁止重叠（上一次实例未完成时，到达的槽位记为 `skipped_overlap`）；关机期间错过的执行默认跳过并记为 `missed`（`--misfire-policy skip`），`run_once` 只补跑最近一次；槽位在 OS 文件锁下原子领取，两个 Worker 不会为同一槽位创建重复实例；每个实例通过 `summary.schedule_id / schedule_run_id / scheduled_for` 关联回定时任务；修改计划只影响之后的触发，已创建的实例保持其固定请求不变。`per_run_cost_usd` 是传给每个实例的运行预算，`total_budget_usd` 是独立的累计上限。夏令时跳过的本地时间顺延到下一个有效时间，重复的本地时间取第一次出现；日/月预算边界遵循配置的 IANA 时区。
+
+### 可选开机自启（`rill worker autostart`）
+
+默认关闭；用户级注册，无需管理员权限：
+
+```bash
+rill worker autostart status [--json]
+rill worker autostart enable [--dry-run]     # Windows 任务计划程序（ONLOGON，LIMITED）| macOS LaunchAgent | Linux systemd 用户单元
+rill worker autostart disable
+```
+
+启动脚本只包含解释器路径、`RILL_HOME`、`PYTHONPATH` 与模块名，不写入任何 API Key。`--dry-run` 仅打印将要写入的文件与执行的命令，不改动系统。**状态说明：** 三个平台的命令生成逻辑均有单元测试；真实注册目前只在 Windows 上做过受控验证，macOS 与 Linux 的真实注册仅由 CI 单元测试覆盖，实际依赖前请先在对应系统验证。
+
 HTTP 客户端可使用 `interaction_mode=chat` 搭配 `kind=run`，或使用 `interaction_mode=autonomous` 搭配 `kind=campaign`。省略交互模式时保留原执行方式。任务控制接口为 `/api/v1/tasks/{task_id}/` 下的 `pause`、`resume`、`accept` 和 `stop`，均使用 POST。
 
 - **目标修订内联审批**：当 Agent 提议修改目标时，主会话会弹出审批横幅，支持附带备注一键批准或拒绝。
@@ -216,6 +286,18 @@ HTTP 客户端可使用 `interaction_mode=chat` 搭配 `kind=run`，或使用 `i
 - **探索 × 代码资产双图**：支持拖拽缩放的双层关系图，将探索节点（事实、假设、发现、修订）关联到源码资产，内置 SHA-256 新鲜度提示、事件序号（`seq`）时间轴回放及受限只读源码预览。
 - **活动记录、团队协作、文件产物与原始事件流**：支持按时间线审计操作、向团队成员发送实时纠偏指令、安全预览工作区与会话产物、导出完整 JSONL 事件流。
 - **设置与环境诊断**：可视化管理自定义模型（新增、编辑、重命名、删除、恢复内置、拉取目录、连通性测速）、切换深色 / 浅色 / 跟随系统主题与配色、查看 `rill doctor` 诊断结果、授权或撤销工作区信任。
+
+### 工作台 Phase 3：任务中心、定时任务与后台服务
+
+- **任务中心 / 历史会话**：筛选（全部/运行中/待审批/受阻/已暂停/已完成/已停止/失败）、标题/目标/任务 ID 搜索与分页全部在服务端完成（`GET /api/v1/tasks?status=&group=&q=&limit=&offset=`，返回 `total/has_more`），超过 100 条任务时仍能精确筛选与翻页，不再只拉取最近 100 条后在浏览器里过滤。旧的 `count/tasks` 字段保持不变。
+- **定时任务页**（侧栏「定时任务」）：列出每个计划的触发规则、时区、下次执行时间、单次与累计预算、已用金额、进行中实例；支持新建（单次 / 间隔 / 每日 / 每周 / Cron）、编辑（仅影响之后的触发）、启用/停用、立即执行、删除，以及展开查看执行历史并跳转到对应任务实例。
+- **设置**新增三个分区（原有模型管理保留）：
+  - **后台服务**：常驻 Worker 在线状态、PID、最近心跳、活跃任务、队列长度、最大并发、今日/本月消费与剩余额度、自动恢复与开机自启状态；启动/重启/停止、日志查看、并发与心跳配置；开机自启启用/停用（含 dry-run 预演，默认关闭，启动器不含任何密钥）。
+  - **预算与费用**：全局每日/每月上限、重置时区、价格未知模型策略、今日/本月已用/预占/剩余与重置时间、最近账本流水。修改立即写入 `worker.json`，不会重置已消费金额。
+  - **执行与恢复策略**：`auto_recover`、重试次数、指数退避基数/上限、失联判定、优雅停止等待等配置及说明。
+- **任务详情**新增：当前阶段、最新检查点状态（周期数与最后完成周期）、已用时间、已用预算/上限、重试次数、下次重试时间、执行状态分类（暂停 / 异常 / 预算耗尽 / 等待审批 等）、最近异常原因与恢复历史；暂停/继续/停止按钮保持可用。
+
+对应 HTTP API（均需与原有接口相同的本地令牌鉴权）：`GET /api/v1/worker/status|logs|config|autostart`、`POST /api/v1/worker/start|stop|restart|autostart/enable|autostart/disable`、`PUT /api/v1/worker/config`、`GET|PUT /api/v1/budget`、`GET /api/v1/budget/entries`、`GET|POST /api/v1/schedules`、`GET|PUT|DELETE /api/v1/schedules/{id}`、`POST /api/v1/schedules/{id}/enable|disable|run`、`GET /api/v1/schedules/{id}/runs`。
 
 ### 主会话斜杠指令
 

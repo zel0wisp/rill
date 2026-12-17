@@ -546,11 +546,19 @@ def _run_local(spec: RunSpec, *, staged_skills: list[dict[str, str]] | None = No
     unified_cap = spec.max_cost_usd if spec.max_cost_usd is not None else (
         spec.features.max_total_cost_usd if spec.features.enable_subagent else None
     )
-    budget_ledger = BudgetLedger(
+    task_budget_ledger = BudgetLedger(
         sess_dir / "rill_meta" / "budget_ledger.json",
         max_total_cost_usd=unified_cap,
         hard_limit=True,
     )
+    budget_ledger: Any = task_budget_ledger
+    global_ledger = _global_budget_ledger(spec)
+    if global_ledger is not None:
+        from rill.core.budget import CompositeBudgetLedger
+
+        budget_ledger = CompositeBudgetLedger(
+            task_budget_ledger, global_ledger, task_id=spec.task_id or str(sess_dir),
+        )
     agent.budget_ledger = budget_ledger
     goal_store: GoalStore | None = None
     if spec.enable_goal_tool or spec.goal_path is not None:
@@ -1071,7 +1079,64 @@ def _run_docker(spec: RunSpec) -> dict[str, Any]:
     }
 
 
+def _global_budget_ledger(spec: RunSpec) -> Any:
+    """Return the shared global ledger for this run when a RILL_HOME is configured."""
+    if spec.config_home is None:
+        return None
+    from rill.core.budget import GlobalBudgetLedger
+
+    return GlobalBudgetLedger.from_home(spec.config_home, task_id=spec.task_id or "")
+
+
+def _global_budget_exhausted_result(spec: RunSpec, summary: dict[str, Any]) -> dict[str, Any]:
+    reason = f"global {summary.get('exhausted_reason') or 'budget'} limit reached"
+    return {
+        "harness": f"Rill({spec.features.tag()})",
+        "sandbox": "local",
+        "platform": os.name,
+        "mode": spec.mode,
+        "model": spec.model or "",
+        "exit_code": 1,
+        "status": "stopped_max_cost",
+        "stop_reason": "budget_exhausted",
+        "elapsed_s": 0.0,
+        "turns": 0,
+        "tool_calls": 0,
+        "cost_usd": 0.0,
+        "cost_known": True,
+        "budget_summary": {"settled_usd": 0.0, "cost_known": True, "global": summary},
+        "outcome": {"stop_reason": "budget_exhausted", "model_claim": "unclaimed",
+                    "acceptance": {"status": "not_applicable", "checks": []}},
+        "reply": f"[budget] {reason}; no new request was sent.",
+        "session_dir": str(spec.session_dir or ""),
+    }
+
+
 def run_agent(spec: RunSpec) -> dict[str, Any]:
     if spec.sandbox == "docker":
-        return _run_docker(spec)
+        gl = _global_budget_ledger(spec)
+        if gl is not None:
+            summary = gl.summary()
+            if summary.get("exhausted"):
+                return _global_budget_exhausted_result(spec, summary)
+        res = _run_docker(spec)
+        if gl is not None:
+            # Docker containers account internally; settle their reported cost on the host
+            # afterwards and record unknown/partial pricing honestly ("delayed" entry).
+            cost = res.get("cost_usd")
+            known = bool(res.get("cost_known", True)) and isinstance(cost, (int, float))
+            try:
+                gl.settle(
+                    str(res.get("budget_category") or "parent"),
+                    actual_usd=float(cost) if known else None,
+                    cost_known=known,
+                    model=str(res.get("model") or spec.model or ""),
+                    note="docker delayed settlement",
+                    task_id=spec.task_id or str(spec.session_dir or ""),
+                )
+                res = dict(res)
+                res["global_budget"] = gl.summary()
+            except Exception:
+                pass
+        return res
     return _run_local(spec)

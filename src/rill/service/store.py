@@ -17,20 +17,16 @@ from rill.core.lifecycle import TaskLifecycleStore, TaskRecord
 
 
 def _atomic_write_json(path: Path, data: Any) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(f".{os.getpid()}.{threading.get_ident()}.tmp")
-    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    os.replace(tmp, path)
+    from rill.core.fs import write_json_atomic
+
+    write_json_atomic(path, data, indent=2)
 
 
 def _read_json_safe(path: Path) -> dict[str, Any]:
-    if not path.is_file():
-        return {}
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
-    except (OSError, json.JSONDecodeError):
-        return {}
+    from rill.core.fs import read_json_retry
+
+    data = read_json_retry(path, default={})
+    return data if isinstance(data, dict) else {}
 
 
 class TaskRegistryStore:
@@ -121,8 +117,29 @@ class TaskRegistryStore:
             return dict(entry) if isinstance(entry, dict) else None
 
     def list_tasks(self, *, status: str | None = None, limit: int = 50) -> list[dict[str, Any]]:
+        return self.query_tasks(status=status, limit=limit)["tasks"]
+
+    def query_tasks(
+        self,
+        *,
+        status: str | None = None,
+        kind: str | None = None,
+        interaction_mode: str | None = None,
+        group: str | None = None,
+        q: str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        """Server-side filter and paginate registered tasks (newest first).
+
+        ``status="active"`` matches any in-flight status (pending/running/settling).
+        ``group="automation"`` maps to autonomous/campaign work, ``group="history"`` to plain runs.
+        ``q`` is a case-insensitive substring match over task id, title, objective, workdir, model and reason.
+        """
         with self._lock:
             entries = list(self._load_index_locked()["tasks"].values())
+        active = {"pending", "running", "settling"}
+        needle = (q or "").strip().lower()
         rows: list[dict[str, Any]] = []
         for entry in entries:
             if not isinstance(entry, dict):
@@ -138,15 +155,50 @@ class TaskRegistryStore:
                     merged["status_reason"] = rec.status_reason
                     merged["updated_at"] = rec.updated_at
                     merged["summary"] = rec.summary
+                    if rec.interaction_mode:
+                        merged["interaction_mode"] = rec.interaction_mode
+                    if rec.kind:
+                        merged["kind"] = rec.kind
                 except Exception:
                     merged = dict(entry)
             else:
                 merged = dict(entry)
-            if status and merged.get("status") != status:
+            st = merged.get("status")
+            if status:
+                if status == "active":
+                    if st not in active:
+                        continue
+                elif st != status:
+                    continue
+            if kind and merged.get("kind") != kind:
                 continue
+            if interaction_mode and merged.get("interaction_mode") != interaction_mode:
+                continue
+            if group == "automation" and merged.get("kind") != "campaign":
+                continue
+            if group == "history" and merged.get("kind") == "campaign":
+                continue
+            if needle:
+                hay = " ".join(str(merged.get(k) or "") for k in (
+                    "task_id", "title", "objective", "workdir", "model_id", "provider_alias", "status_reason",
+                    "profile",
+                )).lower()
+                if needle not in hay:
+                    continue
             rows.append(merged)
         rows.sort(key=lambda r: float(r.get("updated_at") or r.get("created_at") or 0.0), reverse=True)
-        return rows[: max(1, int(limit))]
+        total = len(rows)
+        off = max(0, int(offset))
+        lim = max(1, int(limit))
+        page = rows[off: off + lim]
+        return {
+            "count": len(page),
+            "total": total,
+            "limit": lim,
+            "offset": off,
+            "has_more": off + len(page) < total,
+            "tasks": page,
+        }
 
     def get_record(self, task_id: str) -> TaskRecord | None:
         entry = self.get_entry(task_id)
