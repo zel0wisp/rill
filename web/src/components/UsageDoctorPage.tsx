@@ -7,7 +7,7 @@ interface UsageDoctorPageProps {
   tasks: TaskListItem[];
   doctor: DoctorResponse | null;
   onRefreshDoctor: (workspace?: string) => Promise<void>;
-  onGrantTrust: (workspace: string, note: string) => Promise<void>;
+  onGrantTrust: (workspace: string, note: string, scopes: string[]) => Promise<void>;
   onRevokeTrust: (workspace: string) => Promise<void>;
   onSelectTask: (taskId: string) => void;
 }
@@ -22,6 +22,7 @@ export function UsageDoctorPage({
 }: UsageDoctorPageProps) {
   const [wsInput, setWsInput] = useState(doctor?.workspace || ".");
   const [trustNote, setTrustNote] = useState("");
+  const [trustScopes, setTrustScopes] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
 
   const totalCost = tasks.reduce((sum, t) => sum + (Number(t.summary?.cost_usd) || 0), 0);
@@ -30,11 +31,12 @@ export function UsageDoctorPage({
 
   const handleTrust = async (e: FormEvent) => {
     e.preventDefault();
-    if (!wsInput.trim()) return;
+    if (!wsInput.trim() || trustScopes.length === 0) return;
     setBusy(true);
     try {
-      await onGrantTrust(wsInput.trim(), trustNote.trim());
+      await onGrantTrust(wsInput.trim(), trustNote.trim(), trustScopes);
       setTrustNote("");
+      setTrustScopes([]);
       await onRefreshDoctor(wsInput.trim());
     } finally {
       setBusy(false);
@@ -143,7 +145,25 @@ export function UsageDoctorPage({
           </label>
         </div>
         <div className="row wrap">
-          <button type="submit" className="btn-success" disabled={busy}>
+          {(["config", "models", "skills", "mcp", "plugins"] as const).map((scope) => (
+            <label key={scope} className="row" style={{ gap: 6, cursor: "pointer" }}>
+              <input
+                type="checkbox"
+                checked={trustScopes.includes(scope)}
+                onChange={() =>
+                  setTrustScopes((current) =>
+                    current.includes(scope)
+                      ? current.filter((item) => item !== scope)
+                      : [...current, scope],
+                  )
+                }
+              />
+              <span>{scope}</span>
+            </label>
+          ))}
+        </div>
+        <div className="row wrap">
+          <button type="submit" className="btn-success" disabled={busy || trustScopes.length === 0}>
             <Shield size={14} />
             <span>授予工作区信任</span>
           </button>

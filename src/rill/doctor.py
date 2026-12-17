@@ -12,6 +12,8 @@ from typing import Any
 from rill._version import __version__
 from rill.config.models import ModelRegistry
 from rill.config.settings import resolve_config
+from rill.extensions.plugins import PluginRegistry
+from rill.extensions.skills import SkillRegistry
 from rill.runtime.win_shell import resolve_shell
 
 
@@ -114,10 +116,39 @@ def run_doctor(*, workspace: Path | None = None, home: Path | None = None) -> di
         "detail": f"mcp={mcp_note}, ui={ui_note}",
     })
 
+    # Extensions (Skills & Declarative Plugins v1)
+    plug_reg = PluginRegistry(home=home, workspace=workspace)
+    skill_reg = SkillRegistry(home=home, workspace=workspace)
+    plugins_list = plug_reg.list_plugins(include_untrusted=True)
+    skills_list = skill_reg.list_skills(include_untrusted=True)
+    active_plugins = sum(1 for p in plugins_list if p.active)
+    untrusted_plugins = [p.name for p in plugins_list if not p.trusted]
+    active_skills = sum(1 for s in skills_list if s.active)
+    untrusted_skills = [s.name for s in skills_list if not s.trusted]
+    ext_detail = (
+        f"skills={active_skills}/{len(skills_list)} active, "
+        f"plugins={active_plugins}/{len(plugins_list)} active"
+    )
+    if untrusted_skills or untrusted_plugins:
+        ext_detail += f" (untrusted workspace items: {len(untrusted_skills)} skills, {len(untrusted_plugins)} plugins)"
+    checks.append({
+        "name": "extensions",
+        "ok": True,
+        "detail": ext_detail,
+    })
+
     return {
         "version": __version__,
         "ok": all(c["ok"] for c in checks if c["name"] in ("python", "shell", "models")),
         "checks": checks,
+        "extensions": {
+            "skills_total": len(skills_list),
+            "skills_active": active_skills,
+            "skills_untrusted": untrusted_skills,
+            "plugins_total": len(plugins_list),
+            "plugins_active": active_plugins,
+            "plugins_untrusted": untrusted_plugins,
+        },
         "models": model_rows,
         "config": cfg_bundle,
         "extras": extras,

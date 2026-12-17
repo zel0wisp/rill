@@ -259,6 +259,7 @@ def spawn_subagent_task(
 
     prev_depth = os.environ.get("RILL_DEPTH")
     os.environ["RILL_DEPTH"] = str(current_depth + 1)
+    extensions_enabled = os.environ.get("RILL_ENABLE_EXTENSIONS", "1") != "0"
     try:
         spec = RunSpec(
             task=child_prompt,
@@ -271,6 +272,12 @@ def spawn_subagent_task(
             max_turns=max_turns,
             bash_timeout_s=45,
             sandbox="local",
+            enable_extensions=extensions_enabled,
+            extensions_prompt=(
+                os.environ.get("RILL_EXTENSIONS_PROMPT") or None
+                if extensions_enabled
+                else None
+            ),
             features=FeatureConfig(
                 cognitive_state=True,
                 coverage_ledger=False,

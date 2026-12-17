@@ -25,11 +25,17 @@ Sensitive workspace keys (`sandbox`, `docker_image`, `airgap`, `default_model`, 
 # Trust a reviewed workspace (all scopes or specific scopes)
 rill config trust --workspace ./my-repo --scope config --scope models
 
-# Revoke trust at any time
+# Grants are additive: this keeps config/models and adds skills
+rill config trust --workspace ./my-repo --scope skills
+
+# Revoke one scope, or all trust at any time
+rill config untrust --workspace ./my-repo --scope skills
 rill config untrust --workspace ./my-repo
 ```
 
 Trust records are stored locally in `~/.rill/trust.json` (never inside the repository).
+The Workbench extension page only grants explicitly selected `skills`/`plugins` scopes,
+never `config`, `models`, or `mcp`; see [Extensions](EXTENSIONS.md).
 
 ## 3. Custom Model Registry (`rill models`)
 

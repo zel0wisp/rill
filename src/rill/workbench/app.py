@@ -32,6 +32,8 @@ from rill.config.settings import (
 from rill.core.goal import GoalStore
 from rill.core.lifecycle import InvalidTransitionError
 from rill.doctor import run_doctor
+from rill.extensions.plugins import ExtensionConflictError, PluginRegistry
+from rill.extensions.skills import SkillRegistry
 from rill.service.manager import RillService, TaskRequest
 from rill.service.worker import AutomationQueue
 from rill.workbench import DEFAULT_CORS_ORIGINS
@@ -43,9 +45,11 @@ from rill.workbench.schemas import (
     CreateTaskPayload,
     GoalDecisionPayload,
     GoalRevisePayload,
+    InstallExtensionPayload,
     SendMessagePayload,
     StopTaskPayload,
     TeamSteerPayload,
+    ToggleExtensionPayload,
     TrustWorkspacePayload,
     UpdateConfigPayload,
 )
@@ -214,6 +218,17 @@ def create_workbench_app(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return {"ok": True, "key": key, "value": val, "user_config": updated}
 
+    @app.get("/api/v1/trust", dependencies=auth_dep)
+    def list_trust(workspace: str | None = Query(default=None)) -> dict[str, Any]:
+        trust = TrustStore(rill_home / "trust.json")
+        if workspace:
+            ws = Path(workspace).expanduser().resolve()
+            return {
+                "workspace": str(ws),
+                "scopes": trust.scopes_for(ws),
+            }
+        return {"workspaces": trust.list_trusted()}
+
     @app.post("/api/v1/trust", dependencies=auth_dep)
     def grant_trust(payload: TrustWorkspacePayload) -> dict[str, Any]:
         scopes = payload.scopes if payload.scopes is not None else list(TRUST_SCOPES)
@@ -224,9 +239,20 @@ def create_workbench_app(
         return {"ok": True, "trusted": rec}
 
     @app.delete("/api/v1/trust", dependencies=auth_dep)
-    def revoke_trust(workspace: str = Query(..., min_length=1)) -> dict[str, Any]:
-        existed = TrustStore(rill_home / "trust.json").revoke(Path(workspace))
-        return {"ok": True, "revoked": existed, "workspace": str(Path(workspace).resolve())}
+    def revoke_trust(
+        workspace: str = Query(..., min_length=1),
+        scope: str | None = Query(default=None),
+    ) -> dict[str, Any]:
+        if scope is not None and scope not in TRUST_SCOPES:
+            raise HTTPException(status_code=400, detail=f"Unknown trust scope: {scope!r}")
+        trust = TrustStore(rill_home / "trust.json")
+        existed = trust.revoke(Path(workspace), scopes=[scope] if scope else None)
+        return {
+            "ok": True,
+            "revoked": existed,
+            "workspace": str(Path(workspace).resolve()),
+            "remaining_scopes": trust.scopes_for(Path(workspace)),
+        }
 
     # ------------------------------------------------------------------
     # Model Registry (never leaks raw API keys)
@@ -402,6 +428,7 @@ def create_workbench_app(
             stall_timeout_s=payload.stall_timeout_s,
             stuck_hard_stop=payload.stuck_hard_stop,
             resume=payload.resume,
+            enable_extensions=payload.enable_extensions,
         )
         try:
             if req.interaction_mode == "autonomous":
@@ -647,6 +674,168 @@ def create_workbench_app(
             "truncated": truncated,
             "content": content,
         }
+
+    # ------------------------------------------------------------------
+    # Extensions: Skills & Declarative Plugins (v1)
+    # ------------------------------------------------------------------
+
+    def _ext_ws_path(workspace: str | None) -> Path:
+        # Never treat the server's startup directory as the task workspace.
+        if workspace is None or not str(workspace).strip():
+            raise HTTPException(status_code=400, detail="workspace is required for extension operations")
+        return Path(workspace).expanduser().resolve()
+
+    @app.get("/api/v1/extensions", dependencies=auth_dep)
+    def list_extensions(workspace: str = Query(..., min_length=1)) -> dict[str, Any]:
+        ws = _ext_ws_path(workspace)
+        plug_reg = PluginRegistry(home=rill_home, workspace=ws)
+        skill_reg = SkillRegistry(home=rill_home, workspace=ws)
+        trust = TrustStore(rill_home / "trust.json")
+        plugin_entries = plug_reg.list_plugin_entries()
+        effective_plugins = [p for p in plugin_entries if p.effective]
+        skill_entries = skill_reg.list_skill_entries(plugins=effective_plugins)
+        mcp_declared = sum(len(p.mcp_server_names) for p in effective_plugins)
+        mcp_enabled = sum(len(p.mcp_server_names) for p in effective_plugins if p.active)
+        return {
+            "workspace": str(ws),
+            "trusted_scopes": [s for s in ("skills", "plugins") if trust.is_trusted(ws, s)],
+            "trusted_skills": trust.is_trusted(ws, "skills"),
+            "trusted_plugins": trust.is_trusted(ws, "plugins"),
+            "trusted_mcp": trust.is_trusted(ws, "mcp"),
+            "mcp": {
+                "declared_count": mcp_declared,
+                "enabled_count": mcp_enabled,
+                "callable_count": 0,
+                "runtime_available": False,
+            },
+            "skills": [s.to_public_dict() for s in skill_entries if s.effective],
+            "skill_entries": [s.to_public_dict() for s in skill_entries],
+            "plugins": [p.to_public_dict() for p in effective_plugins],
+            "plugin_entries": [p.to_public_dict() for p in plugin_entries],
+            "rule_report": plug_reg.rules_report(effective_plugins),
+        }
+
+    @app.post("/api/v1/extensions/trust", dependencies=auth_dep)
+    def grant_extension_trust(payload: TrustWorkspacePayload) -> dict[str, Any]:
+        scopes = payload.scopes or []
+        if not scopes:
+            raise HTTPException(status_code=400, detail="Select at least one extension trust scope.")
+        bad = [scope for scope in scopes if scope not in ("skills", "plugins")]
+        if bad:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Extension trust only accepts skills/plugins scopes, got: {bad}",
+            )
+        rec = TrustStore(rill_home / "trust.json").grant(
+            _ext_ws_path(payload.workspace), scopes=scopes, note=payload.note
+        )
+        return {"ok": True, "trusted": rec}
+
+    @app.delete("/api/v1/extensions/trust", dependencies=auth_dep)
+    def revoke_extension_trust(
+        workspace: str = Query(..., min_length=1),
+        scope: str = Query(...),
+    ) -> dict[str, Any]:
+        if scope not in ("skills", "plugins"):
+            raise HTTPException(status_code=400, detail="Extension trust only accepts skills/plugins scopes.")
+        ws = _ext_ws_path(workspace)
+        trust = TrustStore(rill_home / "trust.json")
+        revoked = trust.revoke(ws, scopes=[scope])
+        return {"ok": True, "revoked": revoked, "workspace": str(ws), "scopes": trust.scopes_for(ws)}
+
+    @app.get("/api/v1/extensions/skills/{name}", dependencies=auth_dep)
+    def get_skill_detail(name: str, workspace: str = Query(..., min_length=1)) -> dict[str, Any]:
+        ws = _ext_ws_path(workspace)
+        sk = SkillRegistry(home=rill_home, workspace=ws).get(name, include_untrusted=True)
+        if sk is None:
+            raise HTTPException(status_code=404, detail=f"Unknown skill: {name!r}")
+        return {"skill": sk.to_public_dict(include_body=True)}
+
+    @app.post("/api/v1/extensions/skills/{name}/toggle", dependencies=auth_dep)
+    def toggle_skill(
+        name: str,
+        payload: ToggleExtensionPayload,
+        workspace: str = Query(..., min_length=1),
+        source: str | None = Query(default=None),
+    ) -> dict[str, Any]:
+        ws = _ext_ws_path(workspace)
+        try:
+            updated = SkillRegistry(home=rill_home, workspace=ws).set_enabled(
+                name, enabled=payload.enabled, source=source
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return {"ok": True, "skill": updated.to_public_dict()}
+
+    @app.post("/api/v1/extensions/skills/install", dependencies=auth_dep)
+    def install_skill(
+        payload: InstallExtensionPayload,
+        workspace: str = Query(..., min_length=1),
+    ) -> dict[str, Any]:
+        ws = _ext_ws_path(workspace)
+        try:
+            installed = SkillRegistry(home=rill_home, workspace=ws).install_from_dir(
+                Path(payload.source_path), overwrite=payload.overwrite
+            )
+        except ExtensionConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"ok": True, "skill": installed.to_public_dict()}
+
+    @app.delete("/api/v1/extensions/skills/{name}", dependencies=auth_dep)
+    def remove_skill(name: str, workspace: str = Query(..., min_length=1)) -> dict[str, Any]:
+        ws = _ext_ws_path(workspace)
+        try:
+            removed = SkillRegistry(home=rill_home, workspace=ws).remove(name)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if not removed:
+            raise HTTPException(status_code=404, detail=f"User skill {name!r} not found.")
+        return {"ok": True, "removed": name}
+
+    @app.post("/api/v1/extensions/plugins/{name}/toggle", dependencies=auth_dep)
+    def toggle_plugin(
+        name: str,
+        payload: ToggleExtensionPayload,
+        workspace: str = Query(..., min_length=1),
+        source: str | None = Query(default=None),
+    ) -> dict[str, Any]:
+        ws = _ext_ws_path(workspace)
+        try:
+            updated = PluginRegistry(home=rill_home, workspace=ws).set_enabled(
+                name, enabled=payload.enabled, source=source
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return {"ok": True, "plugin": updated.to_public_dict()}
+
+    @app.post("/api/v1/extensions/plugins/install", dependencies=auth_dep)
+    def install_plugin(
+        payload: InstallExtensionPayload,
+        workspace: str = Query(..., min_length=1),
+    ) -> dict[str, Any]:
+        ws = _ext_ws_path(workspace)
+        try:
+            installed = PluginRegistry(home=rill_home, workspace=ws).install_from_dir(
+                Path(payload.source_path), overwrite=payload.overwrite
+            )
+        except ExtensionConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"ok": True, "plugin": installed.to_public_dict()}
+
+    @app.delete("/api/v1/extensions/plugins/{name}", dependencies=auth_dep)
+    def remove_plugin(name: str, workspace: str = Query(..., min_length=1)) -> dict[str, Any]:
+        ws = _ext_ws_path(workspace)
+        try:
+            removed = PluginRegistry(home=rill_home, workspace=ws).remove(name)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if not removed:
+            raise HTTPException(status_code=404, detail=f"User plugin {name!r} not found.")
+        return {"ok": True, "removed": name}
 
     # ------------------------------------------------------------------
     # Optional Static Frontend Mount (populated in PR #4)

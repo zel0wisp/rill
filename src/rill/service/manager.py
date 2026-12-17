@@ -162,6 +162,7 @@ class TaskRequest:
     deliverable: str | None = None
     acceptance: str = "human_review"
     delivery_checks: list[dict[str, Any]] | None = None
+    enable_extensions: bool = True
 
 
 def _delivery_criteria(req: TaskRequest, workdir: Path) -> list[GoalCriterion]:
@@ -422,6 +423,7 @@ class RillService:
             settlement_max_turns=req.settlement_max_turns,
             memory_path=req.memory_path,
             profile=profile_name,
+            enable_extensions=req.enable_extensions,
             task_id=task_id,
             event_bus=event_bus,
             cancel_event=cancel_event,
@@ -495,6 +497,7 @@ class RillService:
             settlement_enabled=bool(req.settlement_enabled if req.settlement_enabled is not None else True),
             settlement_max_turns=req.settlement_max_turns,
             profile=profile_name,
+            enable_extensions=req.enable_extensions,
             memory_path=req.memory_path,
             task_id=task_id,
             event_bus=event_bus,

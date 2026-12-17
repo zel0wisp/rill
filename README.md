@@ -241,6 +241,8 @@ Inside the Workbench chat composer, type `/` to access quick actions:
 | `rill tasks list \| show \| events \| graph \| goal \| steer \| stop` | Inspect tracked tasks, stream structured events (`--since`, `--type`, `--sse`), export Dual-Graph JSON, approve/reject/revise goals, steer teammates, or stop a running task across processes |
 | `rill models list \| show \| add \| remove \| default \| test` | Manage built-in and custom OpenAI/Anthropic-compatible endpoints, set the default model, and test live connectivity |
 | `rill config init \| show \| set \| trust \| untrust` | Initialize `~/.rill/`, inspect resolved settings with per-key provenance, set global defaults, and manage workspace trust |
+| `rill skills list \| show \| enable \| disable \| install \| remove` | Discover, inspect, toggle, and install `SKILL.md` extensions (workspace skills require `trust --scope skills`; `--source` selects a conflicting source and `--global` applies a toggle to all workspaces) |
+| `rill plugins list \| show \| enable \| disable \| install \| remove` | Manage declarative plugin packs (`plugin.json` bundling `skills`, `rules`, and `mcp_servers` declarations; workspace plugins require `trust --scope plugins`; conflicts keep every source visible) |
 | `rill memory [--file PATH] query \| list \| show \| record \| supersede \| evidence \| freshness \| export-graph` | Query, record, supersede, verify SHA-256 freshness, and export revisable exploration memory (`$RILL_MEMORY_FILE`) |
 | `rill report <summary_path> [checks]` | Offline read-only 3-state verification of saved run/campaign results (`--workspace`, `--require-file`, `--require-json`, `--sha256`, `--journal`, `--metrics`) |
 | `rill doctor [--workspace PATH] [--json]` | Diagnose Python, shell, Git, Docker, model readiness, trust notices, and optional extras |
@@ -277,11 +279,28 @@ Opening an untrusted repository will **never** silently override your sandbox, d
 # Authorize a reviewed workspace
 rill config trust --workspace ./my-repo --scope config --scope models
 
-# Revoke trust at any time
+# Adding a scope preserves existing grants
+rill config trust --workspace ./my-repo --scope skills
+
+# Revoke one scope, or all trust at any time
+rill config untrust --workspace ./my-repo --scope skills
 rill config untrust --workspace ./my-repo
 ```
 
 Trust records are stored locally in `~/.rill/trust.json` and API keys passed via `--api-key` are written only to `~/.rill/credentials.json` (never inside your repository).
+
+### Skills & Declarative Plugins (v1)
+
+- **Precedence**: User-global Skills beat same-name workspace Skills even when the workspace is trusted; workspace beats plugin bundles. Every shadowed version stays visible as a conflict record, and the effective version is shown in CLI/Workbench.
+- **Explicit trust**: The Workbench extension page grants only the `skills` and/or `plugins` scopes the user selects; it never implicitly grants `config`, `models`, or `mcp`. Grants are additive and can be revoked per scope.
+- **Safe installs**: A same-name install is a 409 conflict unless replacement is explicitly confirmed. Copies happen in a temporary sibling directory with SHA-256 integrity verification and only then replace the old version; failures keep the original.
+- **Scoped toggles**: Enable/disable state is keyed by workspace, source, and owning plugin; legacy `extensions.json` name lists migrate smoothly. Toggling in one workspace never changes another workspace or the global source.
+- **Skill lookup**: The model can use the read-only [skills tool](docs/EXTENSIONS.md#native-skill-lookup) to list active skills, search their names and descriptions, and read a selected file in pages. Search includes entries omitted from the prompt.
+- **Progressive budgets**: Startup prompts contain only a compact catalog (never `SKILL.md` bodies). When descriptions exceed the configurable budget, a full catalog is written to `rill_meta/extensions/SKILLS.md` and referenced; no Skill is silently dropped. Docker copies complete Skill trees (`references/`, `templates/`, `scripts/`) so relative paths stay identical.
+- **Rules are constraints**: Only `kind: constraint` rules enter the always-on prompt; `kind: guidance` belongs in on-demand Skills. Injection sources, lengths, and truncation are reported in `rill_meta/extensions/prompt_report.json`.
+- **MCP boundary**: This release exposes declarative MCP metadata only; `declared`, `enabled`, and `callable` are distinct and `callable` remains false until an MCP runtime exists.
+
+See [Skills & Declarative Plugins](docs/EXTENSIONS.md) for the full contract.
 
 ### Budget & Pricing Guardrails
 
@@ -294,6 +313,7 @@ Trust records are stored locally in `~/.rill/trust.json` and API keys passed via
 ## Documentation
 
 - [Configuration, Custom Models & Workspace Trust](docs/CONFIGURATION.md)
+- [Skills & Declarative Plugins (v1)](docs/EXTENSIONS.md)
 - [Offline Result Verification (`rill report`)](docs/REPORTING.md)
 - [Empirical Benchmarks Summary](docs/BENCHMARKS.md)
 
