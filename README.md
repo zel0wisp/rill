@@ -209,6 +209,20 @@ rill tasks resume <task_id>
 rill tasks stop <task_id>
 ```
 
+### Resident Worker (background queue)
+
+`AutomationQueue` can hand autonomous jobs to a resident worker daemon that keeps running after the Workbench tab or `rill ui` server closes. The daemon only decides *when* a job starts — each task still executes in its own detached `rill.service.worker` process with the limits pinned at enqueue time.
+
+```bash
+rill worker start                 # detached; prints pid, queue and worker status
+rill worker status [--json]       # online state, heartbeat, active tasks, queue length
+rill worker logs -n 100           # daemon log tail
+rill worker stop                  # graceful: waits for active tasks, then pauses with worker_shutdown
+rill worker restart
+```
+
+Settings live in `~/.rill/worker.json` (`rill worker config --set worker.max_concurrent_tasks=2`, `--set worker.max_concurrent_tasks_per_workspace=1`, `--set worker.auto_recover=false`, `--set worker.max_retries=3`). Budget limits (`budget.daily_limit_usd`, `budget.monthly_limit_usd`, `budget.timezone`) default to `null` (unlimited) and are never enabled on your behalf. Tasks interrupted mid-run are always paused for explicit review — the worker never silently replays an uncertain action. Multiple cooperating workers claim jobs through per-task OS-locked claims and a global queue lock, so a job is never executed twice.
+
 HTTP clients can opt into `interaction_mode=chat` with `kind=run` or `interaction_mode=autonomous` with `kind=campaign`. Omit the mode to retain legacy execution behavior. Automation controls are POST actions under `/api/v1/tasks/{task_id}/` named `pause`, `resume`, `accept` and `stop`.
 
 - **Inline Goal Governance**: When the agent proposes a goal revision, approve or reject it directly in the chat banner with an optional note.

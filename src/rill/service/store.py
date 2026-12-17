@@ -17,20 +17,16 @@ from rill.core.lifecycle import TaskLifecycleStore, TaskRecord
 
 
 def _atomic_write_json(path: Path, data: Any) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(f".{os.getpid()}.{threading.get_ident()}.tmp")
-    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    os.replace(tmp, path)
+    from rill.core.fs import write_json_atomic
+
+    write_json_atomic(path, data, indent=2)
 
 
 def _read_json_safe(path: Path) -> dict[str, Any]:
-    if not path.is_file():
-        return {}
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
-    except (OSError, json.JSONDecodeError):
-        return {}
+    from rill.core.fs import read_json_retry
+
+    data = read_json_retry(path, default={})
+    return data if isinstance(data, dict) else {}
 
 
 class TaskRegistryStore:

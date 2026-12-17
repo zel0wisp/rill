@@ -386,6 +386,142 @@ def _cmd_report(args: argparse.Namespace) -> int:
     return reporting_main(argv)
 
 
+def _format_worker_status(st: dict[str, Any]) -> str:
+    lines = [
+        f"状态: {st.get('state')}  在线: {'是' if st.get('online') else '否'}",
+        f"Worker ID: {st.get('worker_id') or '-'}  PID: {st.get('pid') or '-'}",
+        f"最近心跳: {st.get('heartbeat_at') or '-'} (距今 {st.get('heartbeat_age_s')}s, 超时阈值 {st.get('stale_after_s')}s)",
+        f"运行中任务: {st.get('active_count')} / 最大并发: {st.get('max_concurrent_tasks')}  "
+        f"(同一工作区最多 {st.get('max_concurrent_tasks_per_workspace')})",
+        f"队列中等待: {st.get('queue_length')}",
+        f"自动恢复: {'开启' if st.get('auto_recover') else '关闭'}  最大重试: {st.get('max_retries')}",
+        f"主目录: {st.get('home')}",
+        f"日志: {st.get('log_path')}",
+    ]
+    budget = st.get("budget")
+    if isinstance(budget, dict):
+        lines.append(
+            "今日费用: " + (f"${budget.get('day', {}).get('settled_usd', 0):.4f}" if isinstance(budget.get("day"), dict) else "-")
+            + "  本月费用: " + (f"${budget.get('month', {}).get('settled_usd', 0):.4f}" if isinstance(budget.get("month"), dict) else "-")
+            + f"  时区: {budget.get('timezone')}"
+        )
+    auto = st.get("autostart")
+    if isinstance(auto, dict):
+        lines.append(f"开机自启: {'已启用' if auto.get('enabled') else '未启用'} ({auto.get('platform') or '-'})")
+    for item in st.get("active_tasks") or []:
+        lines.append(f"  - {item.get('task_id')} pid={item.get('pid')} 已运行 {item.get('elapsed_s')}s 工作区={item.get('workspace')}")
+    return "\n".join(lines)
+
+
+def _worker_patch_from_args(args: argparse.Namespace) -> dict[str, Any]:
+    patch: dict[str, Any] = {}
+    if getattr(args, "max_concurrent", None) is not None:
+        patch["max_concurrent_tasks"] = args.max_concurrent
+    if getattr(args, "max_per_workspace", None) is not None:
+        patch["max_concurrent_tasks_per_workspace"] = args.max_per_workspace
+    if getattr(args, "max_retries", None) is not None:
+        patch["max_retries"] = args.max_retries
+    auto = getattr(args, "auto_recover", None)
+    if auto is not None:
+        patch["auto_recover"] = auto == "on"
+    return patch
+
+
+def _cmd_worker(args: argparse.Namespace) -> int:
+    from rill.config.settings import get_rill_home
+    from rill.service import daemon as worker_daemon
+    from rill.service.worker_config import load_worker_config, update_worker_config
+
+    home = get_rill_home()
+    action = args.worker_cmd
+    try:
+        if action in ("start", "restart"):
+            patch = _worker_patch_from_args(args)
+            if patch:
+                update_worker_config(home, {"worker": patch})
+            cfg = load_worker_config(home)
+            if action == "start":
+                res = worker_daemon.start_worker(home, config=cfg, foreground=bool(getattr(args, "foreground", False)))
+            else:
+                res = worker_daemon.restart_worker(home, config=cfg)
+            if getattr(args, "json", False):
+                print(json.dumps(res, indent=2, ensure_ascii=False))
+            elif res.get("ok"):
+                st = res.get("status") or (res.get("start") or {}).get("status") or {}
+                if res.get("already_running"):
+                    print("常驻 Worker 已在运行。")
+                elif res.get("foreground"):
+                    print("常驻 Worker 前台进程已退出。")
+                else:
+                    print("常驻 Worker 已启动。")
+                if isinstance(st, dict) and st:
+                    print(_format_worker_status(st))
+                elif res.get("dry_run"):
+                    print(" ".join(res.get("command") or []))
+            else:
+                print(f"启动失败: {res.get('error')}", file=sys.stderr)
+                tail = res.get("log_tail")
+                if tail:
+                    print(tail, file=sys.stderr)
+                return 1
+            return 0
+        if action == "stop":
+            res = worker_daemon.stop_worker(home, timeout_s=getattr(args, "timeout", None), force=bool(getattr(args, "force", False)))
+            if getattr(args, "json", False):
+                print(json.dumps(res, indent=2, ensure_ascii=False))
+            elif not res.get("stopped"):
+                print("常驻 Worker 未在运行。")
+            elif res.get("forced"):
+                print("常驻 Worker 已强制停止。")
+            else:
+                print("常驻 Worker 已优雅停止。")
+            return 0
+        if action == "status":
+            st = worker_daemon.worker_status(home)
+            if getattr(args, "json", False):
+                print(json.dumps(st, indent=2, ensure_ascii=False))
+            else:
+                print(_format_worker_status(st))
+            return 0 if st.get("online") else 1
+        if action == "logs":
+            lines = worker_daemon.read_worker_log(home, lines=int(getattr(args, "lines", 100)))
+            if getattr(args, "json", False):
+                print(json.dumps({"count": len(lines), "lines": lines}, indent=2, ensure_ascii=False))
+            else:
+                print("\n".join(lines) if lines else "暂无 Worker 日志。")
+            return 0
+        if action == "config":
+            cfg = load_worker_config(home)
+            if getattr(args, "set", None):
+                patch = {}
+                for item in args.set:
+                    if "=" not in item:
+                        raise ValueError(f"无效设置 {item!r}，格式为 worker.key=value 或 budget.key=value")
+                    dotted, raw = item.split("=", 1)
+                    section, _, key = dotted.partition(".")
+                    if not key:
+                        raise ValueError(f"无效设置 {item!r}")
+                    value: Any = raw
+                    low = raw.strip().lower()
+                    if low in ("true", "false"):
+                        value = low == "true"
+                    elif low in ("null", "none", ""):
+                        value = None
+                    else:
+                        try:
+                            value = int(raw) if raw.strip().lstrip("-").isdigit() else float(raw)
+                        except ValueError:
+                            value = raw
+                    patch.setdefault(section, {})[key] = value
+                cfg = update_worker_config(home, patch)
+            print(json.dumps(cfg, indent=2, ensure_ascii=False))
+            return 0
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    return 1
+
+
 def _cmd_ui(args: argparse.Namespace) -> int:
     try:
         import fastapi  # noqa: F401
@@ -613,6 +749,30 @@ def main(argv: list[str] | None = None) -> int:
     pt_sp.add_argument("task_id")
     pt_sp.add_argument("--reason", default="user_requested")
     p_tsk.set_defaults(func=_cmd_tasks)
+
+    # ---- rill worker ----
+    p_wrk = sub.add_parser("worker", help="Manage the resident background worker daemon and its queue")
+    wrk_sub = p_wrk.add_subparsers(dest="worker_cmd", required=True)
+    for name in ("start", "restart"):
+        pw = wrk_sub.add_parser(name, help=f"{name.title()} the resident worker (detached unless --foreground)")
+        pw.add_argument("--foreground", action="store_true", help="Run in the current process (start only)")
+        pw.add_argument("--max-concurrent", type=int, default=None, help="Persist worker.max_concurrent_tasks")
+        pw.add_argument("--max-per-workspace", type=int, default=None, help="Persist worker.max_concurrent_tasks_per_workspace")
+        pw.add_argument("--max-retries", type=int, default=None, help="Persist worker.max_retries")
+        pw.add_argument("--auto-recover", choices=["on", "off"], default=None, help="Persist worker.auto_recover")
+        pw.add_argument("--json", action="store_true")
+    pw_stop = wrk_sub.add_parser("stop", help="Gracefully stop the resident worker (waits for active tasks)")
+    pw_stop.add_argument("--force", action="store_true", help="Terminate the daemon immediately (children keep running)")
+    pw_stop.add_argument("--timeout", type=float, default=None, help="Seconds to wait before forcing")
+    pw_stop.add_argument("--json", action="store_true")
+    pw_status = wrk_sub.add_parser("status", help="Show resident worker status, queue and budget")
+    pw_status.add_argument("--json", action="store_true")
+    pw_logs = wrk_sub.add_parser("logs", help="Show the tail of the resident worker log")
+    pw_logs.add_argument("-n", "--lines", type=int, default=100)
+    pw_logs.add_argument("--json", action="store_true")
+    pw_cfg = wrk_sub.add_parser("config", help="Show or update worker/budget settings in <RILL_HOME>/worker.json")
+    pw_cfg.add_argument("--set", action="append", default=[], metavar="SECTION.KEY=VALUE")
+    p_wrk.set_defaults(func=_cmd_worker)
 
     # ---- rill ui ----
     p_ui = sub.add_parser("ui", help="Launch local Rill Workbench HTTP/SSE server (optional [ui] extra)")

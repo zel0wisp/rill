@@ -74,9 +74,9 @@ class BudgetLedger:
         return json.loads(self.path.read_text(encoding="utf-8"))
 
     def _write(self, data: dict[str, Any]) -> None:
-        tmp = self.path.with_suffix(f".{os.getpid()}.{threading.get_ident()}.tmp")
-        tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
-        os.replace(tmp, self.path)
+        from rill.core.fs import write_json_atomic
+
+        write_json_atomic(self.path, data, indent=2)
 
     def reserve(
         self,

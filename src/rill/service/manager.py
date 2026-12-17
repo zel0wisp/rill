@@ -72,6 +72,9 @@ _LIMIT_STOP_REASONS: frozenset[str] = frozenset({
     "budget_exhausted",
 })
 
+# Autonomous cancellation reasons that mean "interrupted, resume later" rather than "stop".
+_PAUSING_CANCEL_REASONS: frozenset[str] = frozenset({"user_pause", "worker_shutdown"})
+
 _FAILED_STOP_REASONS: frozenset[str] = frozenset({
     "stuck_loop",
     "error",
@@ -839,7 +842,7 @@ class RillService:
                     acknowledged_by=f"executor:{os.getpid()}",
                     reason=cancel_reason,
                 )
-                if rec.interaction_mode == "autonomous" and cancel_reason == "user_pause":
+                if rec.interaction_mode == "autonomous" and cancel_reason in _PAUSING_CANCEL_REASONS:
                     final_st, final_ev = "paused", "task.status_changed"
                 stop_reason = cancel_reason
                 summary_patch.update({
@@ -886,7 +889,7 @@ class RillService:
                     acknowledged_by=f"executor:{os.getpid()}",
                     reason=cancel_reason,
                 )
-                paused = rec.interaction_mode == "autonomous" and cancel_reason == "user_pause"
+                paused = rec.interaction_mode == "autonomous" and cancel_reason in _PAUSING_CANCEL_REASONS
                 rec, prev = handle.lifecycle.transition(
                     "paused" if paused else "stopped",
                     reason=cancel_reason,

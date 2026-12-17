@@ -209,6 +209,20 @@ rill tasks resume <task_id>
 rill tasks stop <task_id>
 ```
 
+### 常驻 Worker（后台任务队列）
+
+`AutomationQueue` 可以把自动化任务交给常驻 Worker 进程；关闭浏览器的 Workbench 标签页或退出 `rill ui` 后，任务仍会继续执行。Worker 只决定任务何时开始——每个任务仍在独立的 `rill.service.worker` 进程中运行，并沿用入队时固定的目标、预算与上限。
+
+```bash
+rill worker start                 # 后台启动，输出 PID、队列与 Worker 状态
+rill worker status [--json]       # 在线状态、心跳、运行中任务、队列长度
+rill worker logs -n 100           # 查看 Worker 日志尾部
+rill worker stop                  # 优雅停止：等待运行中任务，超时后以 worker_shutdown 暂停
+rill worker restart
+```
+
+配置保存在 `~/.rill/worker.json`（例如 `rill worker config --set worker.max_concurrent_tasks=2`、`--set worker.max_concurrent_tasks_per_workspace=1`、`--set worker.auto_recover=false`、`--set worker.max_retries=3`）。全局预算上限（`budget.daily_limit_usd`、`budget.monthly_limit_usd`、`budget.timezone`）默认为 `null`（不限制），Rill 不会替用户设定消费额度。执行中断的任务一律进入暂停状态等待用户核对，绝不自动重放结果不确定的操作。多个协作 Worker 通过任务级 OS 锁的领取记录与全局队列锁竞争任务，同一个任务不会被重复执行。
+
 HTTP 客户端可使用 `interaction_mode=chat` 搭配 `kind=run`，或使用 `interaction_mode=autonomous` 搭配 `kind=campaign`。省略交互模式时保留原执行方式。任务控制接口为 `/api/v1/tasks/{task_id}/` 下的 `pause`、`resume`、`accept` 和 `stop`，均使用 POST。
 
 - **目标修订内联审批**：当 Agent 提议修改目标时，主会话会弹出审批横幅，支持附带备注一键批准或拒绝。

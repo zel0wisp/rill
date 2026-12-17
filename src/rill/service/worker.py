@@ -43,6 +43,18 @@ class AutomationQueue:
         if target == "failed":
             bus.emit("task.failed", payload={"reason": reason})
 
+    def worker_online(self) -> bool:
+        """True when a resident worker daemon owns this RILL_HOME and accepts jobs."""
+        from rill.service.daemon import worker_is_online
+
+        return worker_is_online(self.service.store.home)
+
+    def _dispatch(self, task_id: str) -> dict:
+        """Hand a pending job to the resident worker when one is online, else launch it now."""
+        if self.worker_online():
+            return {"task_id": task_id, "status": "pending", "queued": True, "worker": True}
+        return self._launch(task_id)
+
     def _launch(self, task_id: str) -> dict:
         home = self.service.store.home.resolve()
         options = {}
@@ -93,7 +105,7 @@ class AutomationQueue:
         except OSError:
             self._transition(plan.task_id, "pending", "failed", "Could not persist job")
             raise
-        return self._launch(plan.task_id)
+        return self._dispatch(plan.task_id)
 
     def _plan(self, task_id: str):
         data = json.loads(self._path(task_id).read_text(encoding="utf-8"))
@@ -146,7 +158,7 @@ class AutomationQueue:
                 self._transition(task_id, rec.status, "pending", "Resume requested")
         except TimeoutError as exc:
             raise InvalidTransitionError("后台任务正在运行或收尾，请稍后重试。") from exc
-        return self._launch(task_id)
+        return self._dispatch(task_id)
 
     def recover(self) -> list[str]:
         """Restart only unclaimed jobs. Never replay an interrupted action silently."""
