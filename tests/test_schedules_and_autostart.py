@@ -538,3 +538,16 @@ def test_worker_autostart_cli_dry_run_and_status(tmp_path: Path, monkeypatch, ca
     assert cli_main(["worker", "autostart", "disable", "--dry-run", "--json"]) == 0
     off = json.loads(capsys.readouterr().out)
     assert off["dry_run"] is True
+
+def test_schedule_validates_delivery_before_dispatch(tmp_path: Path) -> None:
+    store = ScheduleStore(tmp_path / "home")
+    data = _sched_data(tmp_path, kind="daily", time="09:00")
+    for invalid in [[{}], [{"kind": "json_schema", "path": "out.json"}], [{"kind": "file_nonempty"}]]:
+        with pytest.raises(ValueError):
+            store.create({**data, "delivery_checks": invalid})
+    assert not store.list_schedules()
+    checks = [{"kind": "json_schema", "path": "out.json", "required_keys": ["items"]}]
+    saved = store.create({**data, "delivery_checks": checks})
+    with pytest.raises(ValueError):
+        store.update(saved["schedule_id"], {"acceptance": "json_valid", "deliverable": "out.json"})
+    assert store.list_schedules()[0]["delivery_checks"] == checks

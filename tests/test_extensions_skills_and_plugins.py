@@ -294,6 +294,8 @@ def test_worker_launch_preserves_pythonpath_and_logs_stderr(tmp_path: Path, monk
     captured: dict[str, object] = {}
 
     class _FakeProc:
+        pid = os.getpid()
+
         def wait(self) -> int:
             return 0
 

@@ -91,6 +91,16 @@ const EMPTY_FORM: FormState = {
   deliverable: "",
 };
 
+// datetime-local needs the schedule's wall clock, regardless of the browser's zone.
+function scheduleTime(epoch: number, timezone: string): string {
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone: timezone, year: "numeric", month: "2-digit", day: "2-digit",
+    hour: "2-digit", minute: "2-digit", hourCycle: "h23",
+  }).formatToParts(new Date(epoch * 1000));
+  const v = Object.fromEntries(parts.map(({ type, value }) => [type, value]));
+  return `${v.year}-${v.month}-${v.day}T${v.hour}:${v.minute}`;
+}
+
 function formFromSchedule(s: ScheduleDetail): FormState {
   const weekdays = (s.weekdays || []).map((n) => ["mon", "tue", "wed", "thu", "fri", "sat", "sun"][n] || "mon");
   return {
@@ -98,7 +108,7 @@ function formFromSchedule(s: ScheduleDetail): FormState {
     task: s.task || "",
     workdir: s.workdir || ".",
     kind: s.kind,
-    at: s.at ? new Date(s.at * 1000).toISOString().slice(0, 16) : "",
+    at: s.at != null ? scheduleTime(s.at, s.timezone) : "",
     every: s.every_s ? `${s.every_s}s` : "30m",
     time: s.time || "09:00",
     weekdays: weekdays.length ? weekdays : ["mon"],
@@ -125,7 +135,7 @@ function formToPayload(f: FormState): ScheduleInput {
     total_budget_usd: f.total_budget_usd.trim() === "" ? null : Number(f.total_budget_usd),
     provider: f.provider.trim() || undefined,
     acceptance: f.acceptance,
-    deliverable: f.deliverable.trim() || null,
+    deliverable: f.acceptance === "human_review" ? null : f.deliverable.trim() || null,
   };
   if (f.kind === "once") payload.at = f.at.trim();
   if (f.kind === "interval") payload.every_s = f.every.trim();
@@ -138,7 +148,7 @@ function formToPayload(f: FormState): ScheduleInput {
 function describeTrigger(s: ScheduleDetail): string {
   switch (s.kind) {
     case "once":
-      return `单次 · ${s.at ? formatDateTime(s.at) : "-"}`;
+      return `单次 · ${s.at != null ? scheduleTime(s.at, s.timezone).replace("T", " ") : "-"}`;
     case "interval":
       return `每 ${s.every_s ?? "?"} 秒`;
     case "daily":
@@ -232,6 +242,12 @@ export function SchedulesPage({ models, onSelectTask, onToast }: SchedulesPagePr
       } else if (editing) {
         // Only send fields relevant to the current trigger kind; the backend keeps
         // already-created task instances unchanged.
+        const saved = schedules.find((s) => s.schedule_id === editing);
+        if (saved?.kind === "once" && saved.at != null && form.kind === "once" &&
+            saved.timezone === payload.timezone && form.at === scheduleTime(saved.at, saved.timezone)) {
+          // Keep seconds and the original DST fold when only editing other fields.
+          delete payload.at;
+        }
         await api.updateSchedule(editing, payload);
         onToast("已更新定时任务（仅影响之后的触发）");
       }
@@ -444,7 +460,7 @@ export function SchedulesPage({ models, onSelectTask, onToast }: SchedulesPagePr
               </div>
 
               <div className="row wrap" style={{ marginTop: 8 }}>
-                <span className="tag">下次执行：{s.enabled && s.next_run_at ? formatDateTime(s.next_run_at) : "—"}</span>
+                <span className="tag">下次执行：{s.enabled && s.next_run_at ? scheduleTime(s.next_run_at, s.timezone).replace("T", " ") : "—"}</span>
                 <span className="tag">单次预算：{formatCost(s.per_run_cost_usd, true)}</span>
                 <span className="tag">累计预算：{s.total_budget_usd === null ? "不限" : formatCost(s.total_budget_usd, true)}</span>
                 <span className="tag">已用：{formatCost(s.spent_usd, true)}</span>

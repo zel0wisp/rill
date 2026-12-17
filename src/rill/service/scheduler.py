@@ -319,26 +319,6 @@ def _validate_money(name: str, value: Any, *, allow_none: bool = False) -> float
     return float(value)
 
 
-def _validate_checks(checks: Any) -> list[dict[str, Any]] | None:
-    if checks is None:
-        return None
-    if not isinstance(checks, list) or not checks:
-        raise ValueError("delivery_checks 至少包含一项验收条件。")
-    from rill.service.manager import _delivery_criteria
-    from rill.service.manager import TaskRequest
-    # Reuse the service validation on a placeholder workspace (paths are checked at task creation).
-    fields = set()
-    for check in checks:
-        if not isinstance(check, dict):
-            raise ValueError("delivery_checks 每项必须是对象。")
-        fields.update(check.keys())
-        if check.get("kind") not in ("file_nonempty", "json_valid", "json_schema", "junit_passed", "human_review"):
-            kind = check.get("kind")
-            if kind is not None:
-                raise ValueError(f"未知验收类型 {kind!r}")
-    return [dict(c) for c in checks]
-
-
 def normalize_schedule(data: dict[str, Any], *, schedule_id: str | None = None, home: Path | None = None,
                        now: float | None = None, existing: dict[str, Any] | None = None) -> dict[str, Any]:
     """Validate and normalise a schedule definition."""
@@ -453,8 +433,14 @@ def normalize_schedule(data: dict[str, Any], *, schedule_id: str | None = None, 
         raise ValueError("acceptance 必须是 file_nonempty / json_valid / human_review。")
     if out["acceptance"] != "human_review" and not out["deliverable"]:
         raise ValueError("非 human_review 验收需要 deliverable 路径。")
-    if out["delivery_checks"] is not None:
-        out["delivery_checks"] = _validate_checks(out["delivery_checks"])
+    # Validate on save as well as at dispatch, so invalid schedules cannot silently miss a run.
+    from rill.service.manager import TaskRequest, _delivery_criteria
+
+    request = TaskRequest(
+        task=task, workdir=Path(workdir), acceptance=out["acceptance"],
+        deliverable=out["deliverable"], delivery_checks=out["delivery_checks"],
+    )
+    _delivery_criteria(request, request.workdir)
     for key in ("enable_goal_tool", "enable_team_tool", "settlement_enabled"):
         if out[key] is not None:
             out[key] = _validate_bool(key, out[key])
