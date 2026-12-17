@@ -76,6 +76,11 @@ export interface GoalSummary {
 }
 
 export interface TaskSummary {
+  automation_limits?: {
+    max_wall_s: number | null;
+    max_waves: number | null;
+    wave_max_turns: number | null;
+  };
   outcome?: { acceptance?: {
     status: string;
     summary?: string;
@@ -402,9 +407,9 @@ export interface CreateTaskInput {
   source_chat_id?: string;
   deliverable?: string;
   acceptance?: "file_nonempty" | "json_valid" | "human_review";
-  max_waves?: number;
-  wave_max_turns?: number;
-  max_wall_s?: number;
+  max_waves?: number | "unlimited";
+  wave_max_turns?: number | null;
+  max_wall_s?: number | "unlimited";
   task: string;
   workdir: string;
   kind: "run" | "campaign";
@@ -416,7 +421,7 @@ export interface CreateTaskInput {
   sandbox?: "local" | "docker";
   airgap?: boolean;
   max_turns?: number | null;
-  max_total_cost?: number | null;
+  max_total_cost?: number | "unlimited" | null;
   enable_goal_tool?: boolean;
   enable_team_tool?: boolean;
   settlement_enabled?: boolean;

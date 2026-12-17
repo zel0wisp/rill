@@ -279,6 +279,10 @@ rill worker autostart disable
 
 Launchers contain only the interpreter path, `RILL_HOME`, `PYTHONPATH` and the daemon module name — never API keys. `--dry-run` prints the exact files and commands without touching the system. **Status:** the command builders are unit-tested for all three platforms; real registration has only been exercised on Windows in a controlled check, while macOS and Linux registration is covered by CI unit tests only and should be verified on those systems before relying on it.
 
+In **New automation**, select **不限** independently for total time, number of cycles, turns per cycle, or task cost. Re-enabling a limit restores the number in the form. A zero budget still requires a free model. Without a task cost limit, paid calls can continue to incur charges. Global daily/monthly budgets, individual tool limits, per-cycle timeouts, stall detection and delivery checks still apply.
+
+For autonomous tasks, the API accepts the explicit string `"unlimited"` for `max_wall_s`, `max_waves` and `max_total_cost`. Use `null` for unlimited `wave_max_turns`. Omitting fields preserves the existing defaults. Pausing and resuming preserves the selected limits.
+
 HTTP clients can opt into `interaction_mode=chat` with `kind=run` or `interaction_mode=autonomous` with `kind=campaign`. Omit the mode to retain legacy execution behavior. Automation controls are POST actions under `/api/v1/tasks/{task_id}/` named `pause`, `resume`, `accept` and `stop`.
 
 - **Inline Goal Governance**: When the agent proposes a goal revision, approve or reject it directly in the chat banner with an optional note.

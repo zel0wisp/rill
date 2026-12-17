@@ -67,6 +67,7 @@ export function TaskDetailPage({
   onToast,
 }: TaskDetailPageProps) {
   const { task } = snapshot;
+  const limits = task.summary?.automation_limits;
   const automatic = task.interaction_mode === "autonomous";
   const review = automatic && task.status === "waiting_approval" &&
     task.summary?.outcome?.acceptance?.status === "needs_human" &&
@@ -112,7 +113,7 @@ export function TaskDetailPage({
           <strong>当前目标</strong>
           <div className="row wrap">
             <span>{events.filter(e => e.type === "wave.finished").length} 个周期已结束</span>
-            <span>预算 {formatCost(task.max_cost_usd, true)}</span>
+            <span>预算 {task.max_cost_usd == null ? "不限" : formatCost(task.max_cost_usd, true)}</span>
             {review && <button className="btn-primary" onClick={() => void onAccept()}>确认验收</button>}
           </div>
         </div>
@@ -211,10 +212,23 @@ export function TaskDetailPage({
                 {formatCost(task.summary?.cost_usd, task.summary?.cost_known ?? true)}
               </div>
               <small>
-                预算上限：{task.max_cost_usd !== null && task.max_cost_usd !== undefined ? `$${task.max_cost_usd}` : "未限"}
+                预算上限：{task.max_cost_usd !== null && task.max_cost_usd !== undefined ? `$${task.max_cost_usd}` : "不限"}
               </small>
               <hr />
               <div style={{ display: "flex", flexDirection: "column", gap: 8, fontSize: 13 }}>
+                {limits && <>
+                  <div className="spread">
+                    <span className="muted">最长运行时间</span>
+                    <span>{limits.max_wall_s == null ? "不限" : limits.max_wall_s % 60 === 0
+                      ? `${limits.max_wall_s / 60} 分钟` : `${limits.max_wall_s} 秒`}</span>
+                  </div>
+                  <div className="spread">
+                    <span className="muted">最多执行周期</span><span>{limits.max_waves ?? "不限"}</span>
+                  </div>
+                  <div className="spread">
+                    <span className="muted">每周期轮次</span><span>{limits.wave_max_turns ?? "不限"}</span>
+                  </div>
+                </>}
                 <div className="spread">
                   <span className="muted">模型</span>
                   <strong className="mono">{task.provider_alias || task.model_id || "default"}</strong>

@@ -43,8 +43,8 @@ class CreateTaskPayload(BaseModel):
     extra_mounts: list[str] = Field(default_factory=list)
     shell: str | None = None
     max_turns: int | None = None
-    max_wall_s: int | None = None
-    max_total_cost: float | None = None
+    max_wall_s: int | Literal["unlimited"] | None = None
+    max_total_cost: float | Literal["unlimited"] | None = None
     max_subagents: int = 8
     enable_subagent: bool = False
     enable_goal_tool: bool | None = None
@@ -56,7 +56,7 @@ class CreateTaskPayload(BaseModel):
     # Campaign-specific
     wave_max_wall_s: int = 3600
     wave_max_turns: int | None = None
-    max_waves: int = 24
+    max_waves: int | Literal["unlimited"] = 24
     stall_timeout_s: int = 600
     stuck_hard_stop: int = 4
     resume: bool = False
