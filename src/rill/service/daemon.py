@@ -363,6 +363,7 @@ class WorkerDaemon:
 
         self.home = Path(home) if home is not None else get_rill_home()
         self.config = config or load_worker_config(self.home)
+        self.launch_id = os.environ.pop("RILL_WORKER_LAUNCH_ID", None)
         self.worker_id = f"wrk-{uuid.uuid4().hex[:10]}"
         self.secondary = bool(secondary)
         self.root = worker_root(self.home)
@@ -407,6 +408,7 @@ class WorkerDaemon:
         active = [self._child_status(tid, child, now) for tid, child in self.children.items()]
         payload = {
             "worker_id": self.worker_id,
+            "launch_id": self.launch_id,
             "pid": os.getpid(),
             "state": state or ("stopping" if self.stopping else "running"),
             "started_at": self.started_at,
@@ -633,11 +635,20 @@ class WorkerDaemon:
                         store.sync_record(lc.load())
                         self._log(f"task {tid} was interrupted in {rec.status}; marked paused")
                         self._mark_claim_exited(tid, exit_code=None, error="worker_interrupted")
+            elif (rec.status in ("failed", "paused") and rec.started_at is None
+                  and claim and claim.get("state") == "retry_scheduled"
+                  and self.config["worker"]["auto_recover"]):
+                from rill.service.recovery import load_retry_state
+
+                retry = load_retry_state(lc.path)
+                due = retry.get("next_retry_at")
+                if due is not None and 0 < retry["attempts"] <= self.config["worker"]["max_retries"]:
+                    self._retry_after[tid] = float(due)
             elif rec.status == "pending" and not self.config["worker"]["auto_recover"]:
                 # auto_recover=False: do not relaunch jobs left queued by an earlier daemon.
                 if path.stat().st_mtime < self.started_at - 0.001:
                     with contextlib.suppress(Exception):
-                        lc.transition("pending", "paused", expected="pending",
+                        lc.transition("paused", expected="pending",
                                       reason="自动恢复已关闭；等待用户手动恢复。",
                                       summary_update={"recovery_reason": "auto_recover_disabled"})
                         store.sync_record(lc.load())
@@ -784,12 +795,12 @@ class WorkerDaemon:
             state_path = Path(entry["state_path"])
             rec = TaskLifecycleStore(state_path).load()
             # User may have stopped/paused/changed the task since scheduling.
-            if rec.status not in ("paused", "failed"):
+            if rec.status not in ("paused", "failed") or rec.started_at is not None:
                 continue
-            if self.config["worker"].get("max_retries", 0) <= 0:
+            if not self.config["worker"]["auto_recover"] or self.config["worker"].get("max_retries", 0) <= 0:
                 continue
             try:
-                self.queue.resume(task_id)
+                self.queue.resume(task_id, automatic=True)
                 self._log(f"auto retry {task_id} attempt={claim.get('attempts')}")
             except Exception as exc:
                 from rill.service import recovery
@@ -950,7 +961,9 @@ def start_worker(
         }
     if foreground:
         return {"ok": True, "foreground": True, "exit_code": WorkerDaemon(base, config=cfg).run()}
-    env = dict(os.environ, RILL_HOME=str(Path(base).resolve()))
+    # A Windows venv launcher may be the parent of the interpreter writing the heartbeat.
+    launch_id = uuid.uuid4().hex
+    env = dict(os.environ, RILL_HOME=str(Path(base).resolve()), RILL_WORKER_LAUNCH_ID=launch_id)
     env["PYTHONPATH"] = _src_root()
     options: dict[str, Any] = {}
     if os.name == "nt":
@@ -973,8 +986,8 @@ def start_worker(
             tail = "\n".join(read_worker_log(base, lines=8))
             return {"ok": False, "error": f"worker exited early with code {proc.returncode}", "log_tail": tail}
         st = read_worker_status(base)
-        if st and st.get("pid") == proc.pid and worker_is_online(base):
-            return {"ok": True, "started": True, "pid": proc.pid, "status": worker_status(base)}
+        if st and st.get("launch_id") == launch_id and worker_is_online(base):
+            return {"ok": True, "started": True, "pid": st["pid"], "status": worker_status(base)}
         time.sleep(0.05)
     return {"ok": False, "error": "worker did not report a heartbeat in time", "pid": proc.pid}
 

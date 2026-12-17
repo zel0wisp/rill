@@ -18,6 +18,7 @@ import re
 import threading
 import time
 import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import date, datetime, time as dtime, timedelta, timezone
 from pathlib import Path
@@ -484,6 +485,13 @@ class ScheduleStore:
             raise KeyError(f"Unknown schedule_id: {schedule_id!r}")
         return self.root / f"{schedule_id}.json"
 
+    @contextmanager
+    def dispatch_lock(self, schedule_id: str):
+        """Serialize check + enqueue + history with other schedulers and manual runs."""
+        path = self._path(schedule_id).with_suffix(".dispatch.lock")
+        with self._tlock, _cross_process_file_lock(path):
+            yield
+
     def _runs_path(self, schedule_id: str) -> Path:
         return self.runs_root / f"{schedule_id}.json"
 
@@ -528,7 +536,7 @@ class ScheduleStore:
 
     def update(self, schedule_id: str, patch: dict[str, Any], *, now: float | None = None) -> dict[str, Any]:
         ts = float(now) if now is not None else time.time()
-        with self._tlock, _cross_process_file_lock(self.lock_path):
+        with self.dispatch_lock(schedule_id), _cross_process_file_lock(self.lock_path):
             existing = self.get(schedule_id)
             clean = {k: v for k, v in patch.items()
                      if k not in ("schedule_id", "created_at", "fired", "last_checked_at", "last_run_at", "last_task_id")}
@@ -544,7 +552,7 @@ class ScheduleStore:
 
     def set_enabled(self, schedule_id: str, enabled: bool, *, now: float | None = None) -> dict[str, Any]:
         ts = float(now) if now is not None else time.time()
-        with self._tlock, _cross_process_file_lock(self.lock_path):
+        with self.dispatch_lock(schedule_id), _cross_process_file_lock(self.lock_path):
             sched = self.get(schedule_id)
             sched["enabled"] = bool(enabled)
             sched["updated_at"] = ts
@@ -554,7 +562,7 @@ class ScheduleStore:
             return sched
 
     def delete(self, schedule_id: str) -> bool:
-        with self._tlock, _cross_process_file_lock(self.lock_path):
+        with self.dispatch_lock(schedule_id), _cross_process_file_lock(self.lock_path):
             path = self._path(schedule_id)
             existed = path.is_file()
             if existed:
@@ -564,17 +572,32 @@ class ScheduleStore:
                 rp.unlink()
             return existed
 
+    def history(self, schedule_id: str) -> tuple[list[dict[str, Any]], float]:
+        path = self._runs_path(schedule_id)
+        if not path.exists():
+            return [], 0.0
+        data = read_json_retry(path, default=None)
+        rows = data.get("runs") if isinstance(data, dict) else data
+        if not isinstance(rows, list) or not all(isinstance(r, dict) for r in rows):
+            raise ValueError(f"Cannot read schedule history: {path}")
+        archived = data.get("archived_spent_usd", 0.0) if isinstance(data, dict) else 0.0
+        return rows, float(archived)
+
     def load_runs(self, schedule_id: str) -> list[dict[str, Any]]:
-        data = read_json_retry(self._runs_path(schedule_id), default=None)
-        if isinstance(data, dict) and isinstance(data.get("runs"), list):
-            return [r for r in data["runs"] if isinstance(r, dict)]
-        if isinstance(data, list):
-            return [r for r in data if isinstance(r, dict)]
-        return []
+        return self.history(schedule_id)[0]
 
     def save_runs(self, schedule_id: str, runs: list[dict[str, Any]]) -> None:
-        self.runs_root.mkdir(parents=True, exist_ok=True)
-        write_json_atomic(self._runs_path(schedule_id), {"runs": runs[-_MAX_RUNS:]}, indent=2)
+        # A bounded UI history must not truncate the lifetime budget or a still-open instance.
+        _, archived = self.history(schedule_id)
+        retained = []
+        for run in runs[:-_MAX_RUNS]:
+            if run.get("task_id") and run.get("status") in UNFINISHED_RUN_STATUSES:
+                retained.append(run)
+            else:
+                archived += float(run.get("cost_usd") or 0)
+        write_json_atomic(self._runs_path(schedule_id), {
+            "runs": retained + runs[-_MAX_RUNS:], "archived_spent_usd": round(archived, 6),
+        }, indent=2)
 
     def append_run(self, schedule_id: str, run: dict[str, Any]) -> None:
         with self._tlock, _cross_process_file_lock(self.lock_path):
@@ -640,13 +663,13 @@ class Scheduler:
 
             s = GlobalBudgetLedger.from_home(self.home).summary()
             return bool(s.get("exhausted")), str(s.get("exhausted_reason") or "")
-        except Exception:
-            return False, ""
+        except (OSError, ValueError) as exc:
+            return True, f"无法读取全局预算: {exc}"
 
-    def _refresh_runs(self, sched: dict[str, Any], runs: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], float, int]:
+    def _refresh_runs(self, sched: dict[str, Any]) -> tuple[list[dict[str, Any]], float, int]:
         """Sync run status/cost from task records; returns (runs, spent_usd, unfinished_count)."""
         changed = False
-        spent = 0.0
+        runs, spent = self.store.history(sched["schedule_id"])
         unfinished = 0
         for run in runs:
             tid = run.get("task_id")
@@ -779,7 +802,9 @@ class Scheduler:
         with self._tlock:
             for sched in self.store.list_schedules():
                 try:
-                    created.extend(self._tick_one(sched, ts))
+                    sid = sched["schedule_id"]
+                    with self.store.dispatch_lock(sid):
+                        created.extend(self._tick_one(self.store.get(sid), ts))
                 except KeyError:
                     continue
                 except Exception as exc:  # noqa: BLE001 - one bad schedule must not stop others
@@ -788,12 +813,47 @@ class Scheduler:
                     append_worker_log(self.home, f"schedule {sched.get('schedule_id')} tick error: {exc}")
         return created
 
+    @staticmethod
+    def _due_slots(sched: dict[str, Any], cursor: float, now: float) -> list[float]:
+        """Keep the most recent history window, even after long downtime."""
+        if sched["kind"] == "interval":
+            step = int(sched["every_s"])
+            cursor = max(cursor, now - step * _MAX_RUNS)
+        if sched["kind"] == "cron" and now - cursor > _MAX_RUNS * 60:
+            # Cron is minute-based. Walk backwards by calendar date to avoid replaying
+            # every elapsed minute and to preserve local gap/fold resolution.
+            minute, hour, dom, month, dow = parse_cron(sched["cron"])
+            tz = get_tz(sched["timezone"])
+            day = datetime.fromtimestamp(now, tz).date()
+            first = datetime.fromtimestamp(cursor, tz).date()
+            recent = []
+            while day >= first:
+                if day.month in month.values and _cron_day_matches(day, dom, dow):
+                    for hh in sorted(hour.values, reverse=True):
+                        for mm in sorted(minute.values, reverse=True):
+                            ts = resolve_local_epoch(day.year, day.month, day.day, hh, mm, tz)
+                            if cursor + 1e-6 < ts <= now + 1e-6 and (not recent or ts < recent[-1]):
+                                recent.append(ts)
+                                if len(recent) == _MAX_RUNS:
+                                    return recent[::-1]
+                day -= timedelta(days=1)
+            return recent[::-1]
+        if sched["kind"] in ("daily", "weekly"):
+            cursor = max(cursor, now - (_MAX_RUNS + 1) * 7 * 86400)
+        due = []
+        while cursor < now:
+            nxt = next_occurrence(sched, cursor)
+            if nxt is None or nxt <= cursor or nxt > now + 1e-6:
+                break
+            due.append(nxt)
+            cursor = nxt
+        return due[-_MAX_RUNS:]
+
     def _tick_one(self, sched: dict[str, Any], now: float) -> list[dict[str, Any]]:
         sid = sched["schedule_id"]
         if not sched.get("enabled", True):
             return []
         grace = self._misfire_grace_s()
-        runs, spent, unfinished = self._refresh_runs(sched, self.store.load_runs(sid))
         last_checked = sched.get("last_checked_at")
         cursor = float(last_checked) if isinstance(last_checked, (int, float)) else float(sched.get("created_at") or now)
         fired_int = set(int(x) for x in (sched.get("fired") or []))
@@ -804,17 +864,7 @@ class Scheduler:
                 due.append(at)
         else:
             cursor = max(cursor, float(sched.get("created_at") or cursor) - 1e-6)
-            guard = 0
-            while guard < 500:
-                guard += 1
-                try:
-                    nxt = next_occurrence(sched, cursor)
-                except ValueError:
-                    break
-                if nxt is None or nxt > now + 1e-6:
-                    break
-                due.append(nxt)
-                cursor = nxt
+            due = self._due_slots(sched, cursor, now)
         if not due:
             self._update_last_checked(sid, now)
             return []
@@ -824,16 +874,16 @@ class Scheduler:
         recent = [slot for slot in fresh if now - slot <= grace]
         policy = str(sched.get("misfire_policy") or "skip")
         to_fire: list[float] = list(recent)
-        if missed and policy == "run_once":
-            latest = max(missed)
-            to_fire = [latest]
-            missed = [s for s in missed if s != latest]
+        if fresh and policy == "run_once":
+            to_fire = fresh[-1:]
+            missed = fresh[:-1]
         out: list[dict[str, Any]] = []
-        for slot in missed:
-            run = self._make_run(scheduled_for=slot, trigger="scheduled", status="missed",
-                                 reason="错过的执行已跳过（misfire_policy=skip / 仅补跑最新一次）")
-            if self._claim_slot(sid, slot):
-                self.store.append_run(sid, run)
+        if missed:
+            # dispatch_lock serializes this batch against ticks, manual runs and edits.
+            history = self.store.load_runs(sid)
+            history.extend(self._make_run(scheduled_for=slot, trigger="scheduled", status="missed",
+                                          reason="已跳过较早的执行时间") for slot in missed)
+            self.store.save_runs(sid, history)
         for slot in sorted(to_fire):
             if not self._claim_slot(sid, slot):
                 continue  # another scheduler already took this slot
@@ -842,7 +892,7 @@ class Scheduler:
                 current = self.store.get(sid)
             except KeyError:
                 break
-            runs_now, spent_now, unfinished_now = self._refresh_runs(current, self.store.load_runs(sid))
+            runs_now, spent_now, unfinished_now = self._refresh_runs(current)
             if unfinished_now > 0:
                 self.store.append_run(sid, self._make_run(
                     scheduled_for=slot, trigger="scheduled", status="skipped_overlap",
@@ -901,26 +951,30 @@ class Scheduler:
     # ---- manual run --------------------------------------------------------
     def manual_run(self, schedule_id: str, *, force: bool = False, now: float | None = None) -> dict[str, Any]:
         ts = float(now) if now is not None else float(self._now())
-        sched = self.store.get(schedule_id)
-        runs, spent, _unfinished = self._refresh_runs(sched, self.store.load_runs(schedule_id))
-        per_run = float(sched["per_run_cost_usd"])
-        total = sched.get("total_budget_usd")
-        if not force:
-            exhausted, why = self._global_budget_exhausted()
-            if exhausted:
-                raise ValueError(f"全局预算已耗尽（{why}），无法立即执行；等待额度重置或使用 --force 仅记录。")
-            if total is not None and spent + per_run > float(total) + 1e-9:
-                raise ValueError(
-                    f"累计预算不足（已用 ${spent:.4f} + 本次 ${per_run:.4f} > 上限 ${float(total):.4f}）。")
-        run = self._execute_fire(sched, scheduled_for=ts, trigger="manual")
+        with self.store.dispatch_lock(schedule_id):
+            sched = self.store.get(schedule_id)
+            _, spent, unfinished = self._refresh_runs(sched)
+            if unfinished:
+                raise ValueError("上一次执行尚未完成，不能重复启动同一计划。")
+            per_run = float(sched["per_run_cost_usd"])
+            total = sched.get("total_budget_usd")
+            if not force:
+                exhausted, why = self._global_budget_exhausted()
+                if exhausted:
+                    raise ValueError(f"全局预算已耗尽（{why}），无法立即执行；等待额度重置或使用 --force 仅记录。")
+                if total is not None and spent + per_run > float(total) + 1e-9:
+                    raise ValueError(
+                        f"累计预算不足（已用 ${spent:.4f} + 本次 ${per_run:.4f} > 上限 ${float(total):.4f}）。")
+            run = self._execute_fire(sched, scheduled_for=ts, trigger="manual")
         if run.get("status") == "failed":
             raise ValueError(f"创建任务实例失败：{run.get('error')}")
         return run
 
     def details(self, schedule_id: str, *, now: float | None = None) -> dict[str, Any]:
         ts = float(now) if now is not None else float(self._now())
-        sched = self.store.get(schedule_id)
-        runs, spent, unfinished = self._refresh_runs(sched, self.store.load_runs(schedule_id))
+        with self.store.dispatch_lock(schedule_id):
+            sched = self.store.get(schedule_id)
+            runs, spent, unfinished = self._refresh_runs(sched)
         cursor = ts
         next_at: float | None = None
         try:
