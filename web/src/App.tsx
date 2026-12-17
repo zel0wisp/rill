@@ -548,6 +548,14 @@ export function App() {
                 teamMembers={teamMembers}
                 artifacts={artifacts}
                 onSwitchTab={setTaskTab}
+                onControl={async action => {
+                  try {
+                    await api.controlAutomation(selectedTaskId, action);
+                    toast(action === "pause" ? "已请求暂停，正在保存进度" : "已重新排队，沿用原预算");
+                    await refreshTaskDetail(selectedTaskId);
+                    await refreshGlobal();
+                  } catch (err) { handleApiError(err); }
+                }}
                 onConvert={() => startAutomation(true)}
                 onAccept={async () => {
                   try {

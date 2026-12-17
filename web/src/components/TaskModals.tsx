@@ -261,7 +261,7 @@ export function CreateTaskModal({
           ) : null}
 
           <div className="spread" style={{ marginTop: 6 }}>
-            <small>{automation ? "按目标持续执行，遇到阻塞或达到上限时停下。请确认工作区与预算。" : "处理当前请求后等待下一条消息。"}</small>
+            <small>{automation ? "关闭网页或服务后仍会在后台运行。请确认工作区、执行环境与预算。" : "处理当前请求后等待下一条消息。"}</small>
             <div className="row">
               <button type="button" className="btn-edge" onClick={onClose}>
                 取消

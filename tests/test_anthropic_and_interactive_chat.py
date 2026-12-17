@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import os
 import socket
 import threading
 import time
@@ -26,7 +27,7 @@ from rill.service import RillService, TaskRequest
 
 
 @contextlib.contextmanager
-def _mock_anthropic_server() -> Iterator[tuple[str, list[dict[str, Any]]]]:
+def _mock_anthropic_server(*, complete_after: int | None = None) -> Iterator[tuple[str, list[dict[str, Any]]]]:
     """Run a local mock Anthropic Messages API server supporting both JSON probes and SSE streams."""
     recorded_requests: list[dict[str, Any]] = []
     turn_counter = [0]
@@ -92,6 +93,8 @@ def _mock_anthropic_server() -> Iterator[tuple[str, list[dict[str, Any]]]]:
             else:
                 chunks = ["收到你的追问！", f"当前上下文共包含 {msg_count} 条历史消息，", "我们可以继续对话。"]
 
+            if complete_after and n >= complete_after:
+                chunks.append("\n[CAMPAIGN_COMPLETE]")
             events = [
                 ("message_start", {
                     "type": "message_start",
@@ -292,6 +295,33 @@ def test_anthropic_sdk_end_to_end_probe_and_multi_turn_workbench_chat(tmp_path: 
             # Strict monotonic seq across reopened conversation
             seqs = [e["seq"] for e in evs2]
             assert seqs == list(range(1, len(evs2) + 1))
+
+
+def test_external_automation_reaches_review_after_workbench_disconnect(tmp_path: Path) -> None:
+    pytest.importorskip("fastapi")
+    from rill.workbench import create_workbench_app
+
+    home, ws = tmp_path / "home", tmp_path / "reports"
+    ws.mkdir()
+    with _mock_anthropic_server(complete_after=1) as (endpoint, calls):
+        ModelRegistry(home=home, workspace=ws).add_model(
+            alias="offline", model="claude-sonnet-4-6", api_base=endpoint + "/v1",
+            protocol="anthropic", api_key_value="offline-fixture", free=True,
+        )
+        with _live_workbench(create_workbench_app(home=home)) as base:
+            created = requests.post(f"{base}/api/v1/tasks", json={
+                "interaction_mode": "autonomous", "kind": "campaign",
+                "task": "Draft a greeting", "workdir": str(ws), "sandbox": "local",
+                "profile": "neutral", "provider": "offline", "max_total_cost": 0, "max_waves": 1,
+            }, timeout=10)
+            assert created.status_code == 201, created.text
+            tid = created.json()["task_id"]
+        service = RillService(home=home)
+        rec = service.wait_task(tid, timeout_s=60)
+        assert rec.status == "waiting_approval", rec.status_reason
+        assert rec.summary["executor_pid"] != os.getpid()
+        assert len(calls) == 1
+        assert service.accept_delivery(tid)["status"] == "completed"
 
 
 def test_chat_rejects_unavailable_inbox_without_recording_message(tmp_path: Path) -> None:

@@ -200,6 +200,16 @@ def _cmd_tasks(args: argparse.Namespace) -> int:
             res = svc.steer_team_member(args.task_id, args.member, args.message)
             print(json.dumps(res, indent=2, ensure_ascii=False))
             return 0
+        if action in ("recover", "resume", "pause"):
+            from rill.service.worker import AutomationQueue
+            if action == "recover":
+                res = {"relaunched": AutomationQueue(svc).recover()}
+            elif action == "resume":
+                res = AutomationQueue(svc).resume(args.task_id)
+            else:
+                res = svc.pause_task(args.task_id)
+            print(json.dumps(res, indent=2, ensure_ascii=False))
+            return 0
         if action == "stop":
             res = svc.stop_task(args.task_id, reason=args.reason or "user_requested")
             print(json.dumps(res, indent=2, ensure_ascii=False))
@@ -395,7 +405,9 @@ def _cmd_ui(args: argparse.Namespace) -> int:
         )
         return 2
     static_dir = Path(args.static_dir) if getattr(args, "static_dir", None) else None
+    from rill.service.worker import AutomationQueue
     app = create_workbench_app(auth_token=token, static_dir=static_dir)
+    AutomationQueue(RillService()).recover()
     print(f"Starting Rill Workbench API at http://{args.host}:{args.port} (docs: /docs, health: /api/v1/health)")
     uvicorn.run(app, host=args.host, port=int(args.port), log_level=str(getattr(args, "log_level", "info")))
     return 0
@@ -588,6 +600,10 @@ def main(argv: list[str] | None = None) -> int:
     pt_st.add_argument("member")
     pt_st.add_argument("message")
 
+    tsk_sub.add_parser("recover", help="Recover queued automations and pause interrupted workers")
+    for command in ("pause", "resume"):
+        control = tsk_sub.add_parser(command, help=f"{command.title()} a Workbench automation")
+        control.add_argument("task_id")
     pt_sp = tsk_sub.add_parser("stop", help="Stop a running or paused task cleanly")
     pt_sp.add_argument("task_id")
     pt_sp.add_argument("--reason", default="user_requested")
