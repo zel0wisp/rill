@@ -788,7 +788,7 @@ def _cmd_ui(args: argparse.Namespace) -> int:
     static_dir = Path(args.static_dir) if getattr(args, "static_dir", None) else None
     from rill.service.worker import AutomationQueue
     app = create_workbench_app(auth_token=token, static_dir=static_dir)
-    AutomationQueue(RillService()).recover()
+    AutomationQueue(RillService()).recover(automatic=True)
     print(f"Starting Rill Workbench API at http://{args.host}:{args.port} (docs: /docs, health: /api/v1/health)")
     uvicorn.run(app, host=args.host, port=int(args.port), log_level=str(getattr(args, "log_level", "info")))
     return 0

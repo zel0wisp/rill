@@ -37,14 +37,19 @@ from rill.service.worker import AutomationQueue
 from rill.workbench import DEFAULT_CORS_ORIGINS
 from rill.workbench.schemas import (
     AddModelPayload,
+    AutostartActionPayload,
+    BudgetUpdatePayload,
     ModelTestPayload,
     ProviderCheckPayload,
     UpdateModelPayload,
     CreateTaskPayload,
     GoalDecisionPayload,
     GoalRevisePayload,
+    SchedulePayload,
     SendMessagePayload,
     StopTaskPayload,
+    WorkerConfigPayload,
+    WorkerStopPayload,
     TeamSteerPayload,
     TrustWorkspacePayload,
     UpdateConfigPayload,
@@ -126,6 +131,10 @@ def create_workbench_app(
     svc = service or RillService(home=home)
     queue = AutomationQueue(svc)
     rill_home = svc.store.home
+    from rill.service.scheduler import ScheduleStore, Scheduler
+
+    sched_store = ScheduleStore(rill_home)
+    scheduler = Scheduler(rill_home, service=svc, queue=queue, store=sched_store)
     expected_token = (auth_token or "").strip() or None
     origins = list(cors_origins) if cors_origins is not None else list(DEFAULT_CORS_ORIGINS)
 
@@ -354,10 +363,23 @@ def create_workbench_app(
     @app.get("/api/v1/tasks", dependencies=auth_dep)
     def list_tasks(
         task_status: str | None = Query(default=None, alias="status"),
+        group: str | None = Query(default=None, pattern="^(all|automation|history)$"),
+        kind: str | None = Query(default=None, pattern="^(run|campaign)$"),
+        interaction_mode: str | None = Query(default=None, pattern="^(chat|autonomous)$"),
+        q: str | None = Query(default=None, max_length=200),
         limit: int = Query(default=50, ge=1, le=500),
+        offset: int = Query(default=0, ge=0),
     ) -> dict[str, Any]:
-        rows = svc.store.list_tasks(status=task_status, limit=limit)
-        return {"count": len(rows), "tasks": rows}
+        """Server-side filtered, paginated task list (fields `count/tasks` kept for compatibility)."""
+        return svc.store.query_tasks(
+            status=task_status,
+            group=None if group in (None, "all") else group,
+            kind=kind,
+            interaction_mode=interaction_mode,
+            q=q,
+            limit=limit,
+            offset=offset,
+        )
 
     @app.post("/api/v1/tasks", status_code=status.HTTP_201_CREATED, dependencies=auth_dep)
     def create_task(payload: CreateTaskPayload) -> dict[str, Any]:
@@ -647,6 +669,230 @@ def create_workbench_app(
             "truncated": truncated,
             "content": content,
         }
+
+    # ------------------------------------------------------------------
+    # Resident worker, global budget, autostart and scheduled tasks
+    # ------------------------------------------------------------------
+
+    @app.get("/api/v1/worker/status", dependencies=auth_dep)
+    def get_worker_status() -> dict[str, Any]:
+        from rill.service.daemon import worker_status
+
+        return worker_status(rill_home)
+
+    @app.post("/api/v1/worker/start", dependencies=auth_dep)
+    def post_worker_start(dry_run: bool = Query(default=False)) -> dict[str, Any]:
+        from rill.service.daemon import start_worker
+
+        try:
+            res = start_worker(rill_home, dry_run=dry_run)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if not res.get("ok"):
+            raise HTTPException(status_code=409, detail=res.get("error") or "Worker 启动失败")
+        return res
+
+    @app.post("/api/v1/worker/stop", dependencies=auth_dep)
+    def post_worker_stop(payload: WorkerStopPayload | None = None) -> dict[str, Any]:
+        from rill.service.daemon import stop_worker
+
+        body = payload or WorkerStopPayload()
+        res = stop_worker(rill_home, timeout_s=body.timeout_s, force=body.force)
+        return res
+
+    @app.post("/api/v1/worker/restart", dependencies=auth_dep)
+    def post_worker_restart(payload: WorkerStopPayload | None = None) -> dict[str, Any]:
+        from rill.service.daemon import restart_worker
+
+        body = payload or WorkerStopPayload()
+        res = restart_worker(rill_home, stop_timeout_s=body.timeout_s)
+        if not res.get("ok"):
+            raise HTTPException(status_code=409, detail=(res.get("start") or {}).get("error") or "Worker 重启失败")
+        return res
+
+    @app.get("/api/v1/worker/logs", dependencies=auth_dep)
+    def get_worker_logs(lines: int = Query(default=200, ge=1, le=2000)) -> dict[str, Any]:
+        from rill.service.daemon import read_worker_log, worker_log_path
+
+        return {"path": str(worker_log_path(rill_home)), "lines": read_worker_log(rill_home, lines=lines)}
+
+    @app.get("/api/v1/worker/config", dependencies=auth_dep)
+    def get_worker_config() -> dict[str, Any]:
+        from rill.service.worker_config import load_worker_config, worker_config_path
+
+        try:
+            cfg = load_worker_config(rill_home)
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return {"config": cfg, "path": str(worker_config_path(rill_home))}
+
+    @app.put("/api/v1/worker/config", dependencies=auth_dep)
+    def put_worker_config(payload: WorkerConfigPayload) -> dict[str, Any]:
+        from rill.service.worker_config import load_worker_config, update_worker_config
+
+        patch = {k: v for k, v in payload.model_dump(exclude_unset=True).items() if v is not None}
+        if not patch:
+            raise HTTPException(status_code=400, detail="没有提供要更新的配置项。")
+        try:
+            cfg = update_worker_config(rill_home, patch, base=load_worker_config(rill_home))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"ok": True, "config": cfg, "restart_required": True}
+
+    @app.get("/api/v1/worker/autostart", dependencies=auth_dep)
+    def get_worker_autostart() -> dict[str, Any]:
+        from rill.service.autostart import admin_required, autostart_plan, autostart_status
+
+        plan = autostart_plan(rill_home)
+        plan_files = plan.get("files") or {}
+        try:
+            status_view = autostart_status(rill_home)
+        except Exception as exc:  # noqa: BLE001 - read-only status must not break the page
+            status_view = {"supported": plan.get("supported", False), "installed": False, "enabled": False,
+                           "detail": f"状态查询失败：{exc}"}
+        return {
+            "status": status_view,
+            "plan": {
+                "platform": plan.get("platform"),
+                "supported": plan.get("supported"),
+                "method": plan.get("method"),
+                "target": plan.get("target"),
+                "admin_required": admin_required(plan.get("platform")),
+                "files": list(plan_files.keys()) if isinstance(plan_files, dict) else list(plan_files),
+            },
+        }
+
+    @app.post("/api/v1/worker/autostart/enable", dependencies=auth_dep)
+    def post_worker_autostart_enable(payload: AutostartActionPayload | None = None) -> dict[str, Any]:
+        from rill.service.autostart import enable_autostart
+
+        body = payload or AutostartActionPayload()
+        try:
+            return enable_autostart(rill_home, dry_run=body.dry_run)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/v1/worker/autostart/disable", dependencies=auth_dep)
+    def post_worker_autostart_disable(payload: AutostartActionPayload | None = None) -> dict[str, Any]:
+        from rill.service.autostart import disable_autostart
+
+        body = payload or AutostartActionPayload()
+        try:
+            return disable_autostart(rill_home, dry_run=body.dry_run)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/v1/budget", dependencies=auth_dep)
+    def get_budget() -> dict[str, Any]:
+        from rill.core.budget import GlobalBudgetLedger
+        from rill.service.worker_config import load_worker_config
+
+        ledger = GlobalBudgetLedger.from_home(rill_home)
+        try:
+            settings = load_worker_config(rill_home)["budget"]
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return {"summary": ledger.summary(), "settings": settings}
+
+    @app.put("/api/v1/budget", dependencies=auth_dep)
+    def put_budget(payload: BudgetUpdatePayload) -> dict[str, Any]:
+        from rill.core.budget import GlobalBudgetLedger
+        from rill.service.worker_config import load_worker_config, update_worker_config
+
+        patch = payload.model_dump(exclude_unset=True)
+        if not patch:
+            raise HTTPException(status_code=400, detail="没有提供要更新的预算配置项。")
+        try:
+            cfg = update_worker_config(rill_home, {"budget": patch}, base=load_worker_config(rill_home))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"ok": True, "summary": GlobalBudgetLedger.from_home(rill_home).summary(), "settings": cfg["budget"]}
+
+    @app.get("/api/v1/budget/entries", dependencies=auth_dep)
+    def get_budget_entries(
+        limit: int = Query(default=200, ge=1, le=1000),
+        day: str | None = Query(default=None, pattern="^\\d{4}-\\d{2}-\\d{2}$"),
+    ) -> dict[str, Any]:
+        from rill.core.budget import GlobalBudgetLedger
+
+        ledger = GlobalBudgetLedger.from_home(rill_home)
+        return {"entries": ledger.entries(limit=limit, day=day), "summary": ledger.summary()}
+
+    @app.get("/api/v1/schedules", dependencies=auth_dep)
+    def list_schedules() -> dict[str, Any]:
+        rows = [scheduler.details(s["schedule_id"]) for s in sched_store.list_schedules()]
+        return {"count": len(rows), "schedules": rows}
+
+    @app.post("/api/v1/schedules", status_code=status.HTTP_201_CREATED, dependencies=auth_dep)
+    def create_schedule(payload: SchedulePayload) -> dict[str, Any]:
+        data = payload.model_dump(exclude_unset=True)
+        try:
+            sched = sched_store.create(data)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return scheduler.details(sched["schedule_id"])
+
+    @app.get("/api/v1/schedules/{schedule_id}", dependencies=auth_dep)
+    def get_schedule(schedule_id: str) -> dict[str, Any]:
+        try:
+            return scheduler.details(schedule_id)
+        except (KeyError, ValueError) as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.put("/api/v1/schedules/{schedule_id}", dependencies=auth_dep)
+    def update_schedule(schedule_id: str, payload: SchedulePayload) -> dict[str, Any]:
+        patch = payload.model_dump(exclude_unset=True)
+        patch.pop("schedule_id", None)
+        try:
+            sched_store.update(schedule_id, patch)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return scheduler.details(schedule_id)
+
+    @app.delete("/api/v1/schedules/{schedule_id}", dependencies=auth_dep)
+    def delete_schedule(schedule_id: str) -> dict[str, Any]:
+        try:
+            existed = sched_store.delete(schedule_id)
+        except (KeyError, ValueError) as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        if not existed:
+            raise HTTPException(status_code=404, detail=f"Unknown schedule_id: {schedule_id!r}")
+        return {"ok": True, "removed": schedule_id}
+
+    @app.post("/api/v1/schedules/{schedule_id}/enable", dependencies=auth_dep)
+    def enable_schedule(schedule_id: str) -> dict[str, Any]:
+        try:
+            sched_store.set_enabled(schedule_id, True)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return scheduler.details(schedule_id)
+
+    @app.post("/api/v1/schedules/{schedule_id}/disable", dependencies=auth_dep)
+    def disable_schedule(schedule_id: str) -> dict[str, Any]:
+        try:
+            sched_store.set_enabled(schedule_id, False)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return scheduler.details(schedule_id)
+
+    @app.post("/api/v1/schedules/{schedule_id}/run", dependencies=auth_dep)
+    def run_schedule_now(schedule_id: str, force: bool = Query(default=False)) -> dict[str, Any]:
+        try:
+            return scheduler.manual_run(schedule_id, force=force)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @app.get("/api/v1/schedules/{schedule_id}/runs", dependencies=auth_dep)
+    def get_schedule_runs(schedule_id: str) -> dict[str, Any]:
+        try:
+            details = scheduler.details(schedule_id)
+        except (KeyError, ValueError) as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return {"schedule_id": schedule_id, "runs_count": details["runs_count"], "runs": details["runs"]}
 
     # ------------------------------------------------------------------
     # Optional Static Frontend Mount (populated in PR #4)

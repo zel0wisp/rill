@@ -412,9 +412,20 @@ def test_autostart_plans_for_every_platform_never_embed_secrets(tmp_path: Path, 
     assert unsupported["supported"] is False
 
 
-def test_autostart_enable_disable_status_use_injected_runner_and_isolated_home(tmp_path: Path) -> None:
+def test_autostart_enable_disable_status_use_injected_runner_and_isolated_home(tmp_path: Path, monkeypatch) -> None:
     home = tmp_path / "Rill home with spaces 中文"
     home.mkdir()
+    # Keep macOS/Linux registration targets inside tmp_path so the test never writes into the real user profile.
+    orig_paths = autostart._paths
+
+    def isolated_paths(base: Path) -> dict:
+        base = Path(base)
+        out = orig_paths(base)
+        out["mac_plist"] = base / "Library" / "LaunchAgents" / f"{autostart.LAUNCH_LABEL}.plist"
+        out["linux_unit"] = base / ".config" / "systemd" / "user" / autostart.UNIT_NAME
+        return out
+
+    monkeypatch.setattr(autostart, "_paths", isolated_paths)
     # Windows
     runner = _FakeRunner(0)
     res = autostart.enable_autostart(home, system="Windows", runner=runner)

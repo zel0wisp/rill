@@ -293,6 +293,33 @@ class _PreparedTaskPlan:
     title: str
 
 
+def _stage_label(rec: Any, recovery_view: dict[str, Any]) -> str:
+    """Human-readable current stage derived only from persisted lifecycle + checkpoint data."""
+    status = str(getattr(rec, "status", "unknown"))
+    checkpoint = recovery_view.get("checkpoint") or {}
+    waves = int(checkpoint.get("waves") or 0)
+    last_wave = int(checkpoint.get("last_completed_wave") or 0)
+    if status == "pending":
+        return "排队等待执行"
+    if status == "running":
+        if getattr(rec, "kind", "run") == "campaign":
+            return f"执行中 · 已完成 {last_wave} 个周期" if waves else "执行中 · 首个周期"
+        return "执行中"
+    if status == "settling":
+        return "收尾与验收检查"
+    if status == "waiting_approval":
+        return "等待用户验收"
+    if status == "paused":
+        category = recovery_view.get("category")
+        if recovery_view.get("auto_retry"):
+            return "异常暂停 · 等待自动重试"
+        return f"已暂停（{category}）"
+    if status == "stopped":
+        return "用户已停止"
+    labels = {"completed": "已完成", "failed": "失败", "blocked": "受阻"}
+    return labels.get(status, status)
+
+
 class RillService:
     """Application facade shared by CLI (`rill run/campaign/tasks`) and Workbench UI."""
 
@@ -1411,6 +1438,12 @@ class RillService:
 
         state_path = Path(self.store.get_entry(task_id)["state_path"])
         recovery_view = classify_task_outcome(rec, load_retry_state(state_path))
+        summary = rec.summary or {}
+        elapsed_s = summary.get("elapsed_s")
+        if elapsed_s is None and rec.started_at:
+            import time as _time
+
+            elapsed_s = max(0.0, round((rec.ended_at or _time.time()) - rec.started_at, 3))
         return {
             "task": rec.to_dict(),
             "goal_summary": goal_summary,
@@ -1419,4 +1452,12 @@ class RillService:
             "dual_graph_summary": self.store.build_dual_graph(task_id)["summary"],
             "recovery": recovery_view,
             "checkpoint": recovery_view.get("checkpoint"),
+            # Task-detail view fields (all derived from persisted state; no mock data).
+            "stage": _stage_label(rec, recovery_view),
+            "elapsed_s": elapsed_s,
+            "used_budget_usd": summary.get("cost_usd"),
+            "cost_known": summary.get("cost_known", True),
+            "max_cost_usd": rec.max_cost_usd,
+            "attempts": recovery_view.get("attempts", 0),
+            "next_retry_at": recovery_view.get("next_retry_at"),
         }
