@@ -181,9 +181,25 @@ rill campaign \
 
 ## Workbench Web UI (`rill ui`)
 
-The local Workbench connects to Rill's HTTP + SSE backend (`/api/v1/*`) and provides:
+### Choose a conversation or an automation
 
-- **Interactive Multi-Turn Chat**: Start a conversation from the home screen (press Enter to launch immediately, or expand Advanced Settings for sandbox, profile, mode, campaign, and budget options). Send follow-up messages after a turn completes — or queue messages mid-run — while retaining full conversation context.
+**New chat** handles the current request, including any tool calls it needs, then returns to `idle`. Send another message to continue with the saved transcript. If the agent cannot accept a message, the composer keeps the draft.
+
+**New automation** starts an independent job. Check the workspace, model, sandbox, time, cycles and USD limit before starting. A job may also be created from an existing chat. Edit the proposed handoff before confirming. It includes the original objective, up to four recent user updates and an excerpt of the latest reply. The original chat stays available.
+
+Use **Task center** to follow progress, pause, resume or stop. With manual review, inspect the latest result and accept it explicitly. A nonempty file or valid JSON check verifies only that condition, not the correctness of its contents. Failed checks feed back into subsequent cycles within the authorized limits.
+
+The local worker continues after the tab or web server closes. Restart `rill ui` or run `rill tasks recover` to relaunch pending jobs. An interrupted worker is marked paused. Check the workspace before resuming because a partially completed operation may have changed files. Recovery uses completed cycle checkpoints and the original limits. An exhausted budget requires a new authorization through a new task. No operating system startup service is installed.
+
+```bash
+rill tasks list
+rill tasks pause <task_id>
+rill tasks resume <task_id>
+rill tasks stop <task_id>
+```
+
+HTTP clients can opt into `interaction_mode=chat` with `kind=run` or `interaction_mode=autonomous` with `kind=campaign`. Omit the mode to retain legacy execution behavior. Automation controls are POST actions under `/api/v1/tasks/{task_id}/` named `pause`, `resume`, `accept` and `stop`.
+
 - **Inline Goal Governance**: When the agent proposes a goal revision, approve or reject it directly in the chat banner with an optional note.
 - **Grouped Work Progress & Usage Popover**: Collapsible step-by-step tool activity alongside live token, cost, turn, and budget utilization indicators.
 - **Exploration × Code Asset Dual-Graph**: Interactive pan/zoom graph linking exploration nodes (facts, hypotheses, findings, revisions) to workspace code assets, with SHA-256 freshness indicators, event `seq` playback scrubber, and confined read-only file preview.
