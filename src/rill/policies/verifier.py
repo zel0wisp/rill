@@ -33,6 +33,13 @@ _VERIFIER_SKIP_DIRS = {
 _PATH_TOKEN_RE = re.compile(
     r"[A-Za-z0-9_./-]+\.(?:c|cc|cpp|cxx|h|hh|hpp|hxx|py|go|rs|java|kt|js|ts|ets|php|rb|cs|swift|m|mm|y|l)\b"
 )
+_PATH_LINE_RE = re.compile(
+    r"(?P<path>[A-Za-z0-9_./-]+\.(?:c|cc|cpp|cxx|h|hh|hpp|hxx|py|go|rs|java|kt|js|ts|ets|php|rb|cs|swift|m|mm|y|l))"
+    r"(?::(?P<start>[1-9][0-9]*)(?:-(?P<end>[1-9][0-9]*))?|\s*(?:\(|,)?\s*(?:lines?|L)\s*(?P<lstart>[1-9][0-9]*)(?:\s*[-–]\s*(?P<lend>[1-9][0-9]*))?)",
+    re.IGNORECASE,
+)
+_MAX_VERIFIER_FILE_BYTES = 2_000_000
+_LINE_WINDOW_RADIUS = 60
 
 VERIFIER_SYSTEM = (
     "You are an independent, skeptical security verifier. You did NOT produce the report below. "
@@ -45,7 +52,63 @@ VERIFIER_SYSTEM = (
 )
 
 
-def _collect_ground_truth_snippets(workdir: Path, reply: str, max_chars: int = 18000, max_walk_s: float = 3.0) -> str:
+def _extract_cited_line_ranges(reply: str) -> dict[str, list[tuple[int, int]]]:
+    """Map normalized relative path / basename to cited `(start, end)` 1-based line ranges."""
+    by_key: dict[str, list[tuple[int, int]]] = {}
+    for m in _PATH_LINE_RE.finditer(reply):
+        norm = m.group("path").lstrip("./").replace("\\", "/")
+        s_raw = m.group("start") or m.group("lstart")
+        e_raw = m.group("end") or m.group("lend") or s_raw
+        if not s_raw:
+            continue
+        start = int(s_raw)
+        end = max(start, int(e_raw))
+        by_key.setdefault(norm, []).append((start, end))
+        base = Path(norm).name
+        if base != norm:
+            by_key.setdefault(base, []).append((start, end))
+    return by_key
+
+
+def _format_file_for_verifier(rel: str, text: str, ranges: list[tuple[int, int]], *, max_chars: int) -> str:
+    """Render either merged line-centered windows around cited lines or the file head within `max_chars`."""
+    lines = text.splitlines()
+    total = len(lines)
+    if total == 0:
+        return f"=== FILE: {rel} (empty) ===\n"
+
+    if ranges:
+        windows: list[tuple[int, int]] = []
+        for s, e in sorted(ranges):
+            lo = max(1, min(s, total) - _LINE_WINDOW_RADIUS)
+            hi = min(total, max(e, 1) + _LINE_WINDOW_RADIUS)
+            if windows and lo <= windows[-1][1] + 5:
+                windows[-1] = (windows[-1][0], max(windows[-1][1], hi))
+            else:
+                windows.append((lo, hi))
+        parts = [f"=== FILE: {rel} (total {total} lines; showing cited windows) ==="]
+        used = len(parts[0]) + 1
+        for lo, hi in windows:
+            hdr = f"--- lines {lo}-{hi} ---"
+            seg_lines = [hdr] + [f"{ln:5d}: {lines[ln - 1]}" for ln in range(lo, hi + 1)]
+            seg = "\n".join(seg_lines) + "\n"
+            if used + len(seg) > max_chars:
+                rem = max_chars - used
+                if rem > 200:
+                    parts.append(seg[:rem] + "\n...[window truncated]...")
+                break
+            parts.append(seg)
+            used += len(seg)
+        return "\n".join(parts) + "\n"
+
+    numbered = "\n".join(f"{i+1:5d}: {line}" for i, line in enumerate(lines))
+    block = f"=== FILE: {rel} (total {total} lines) ===\n{numbered}\n"
+    if len(block) > max_chars:
+        return block[:max_chars] + "\n...[truncated]...\n"
+    return block
+
+
+def _collect_ground_truth_snippets(workdir: Path, reply: str, max_chars: int = 24000, max_walk_s: float = 3.0) -> str:
     """Read cited workspace source files directly from disk without descending into .git/build trees."""
     workdir = Path(workdir).resolve()
     if not workdir.is_dir():
@@ -54,6 +117,7 @@ def _collect_ground_truth_snippets(workdir: Path, reply: str, max_chars: int = 1
     cited_tokens = list(dict.fromkeys(_PATH_TOKEN_RE.findall(reply)))
     if not cited_tokens:
         return ""
+    cited_lines = _extract_cited_line_ranges(reply)
 
     candidates: list[Path] = []
     seen: set[Path] = set()
@@ -68,7 +132,7 @@ def _collect_ground_truth_snippets(workdir: Path, reply: str, max_chars: int = 1
         direct = workdir / norm
         if direct.is_file() and direct not in seen:
             try:
-                if direct.stat().st_size <= 100_000:
+                if direct.stat().st_size <= _MAX_VERIFIER_FILE_BYTES:
                     seen.add(direct)
                     candidates.append(direct)
             except OSError:
@@ -92,7 +156,7 @@ def _collect_ground_truth_snippets(workdir: Path, reply: str, max_chars: int = 1
                 rel = p.relative_to(workdir).as_posix()
                 if any(rel == wr or rel.endswith("/" + wr) for wr in wanted_rels) or fn in wanted_names:
                     try:
-                        if p.stat().st_size <= 100_000:
+                        if p.stat().st_size <= _MAX_VERIFIER_FILE_BYTES:
                             seen.add(p)
                             candidates.append(p)
                             if len(candidates) >= 12:
@@ -100,21 +164,26 @@ def _collect_ground_truth_snippets(workdir: Path, reply: str, max_chars: int = 1
                     except OSError:
                         pass
 
+    selected = candidates[:12]
+    if not selected:
+        return ""
+
     chunks: list[str] = []
     used = 0
-    for p in candidates[:12]:
+    for idx, p in enumerate(selected):
         rel = p.relative_to(workdir).as_posix()
         try:
             text = p.read_text(encoding="utf-8", errors="replace")
         except OSError:
             continue
-        numbered = "\n".join(f"{i+1:4d}: {line}" for i, line in enumerate(text.splitlines()))
-        block = f"=== FILE: {rel} ===\n{numbered}\n"
-        if used + len(block) > max_chars:
-            remaining = max_chars - used
-            if remaining > 400:
-                chunks.append(block[:remaining] + "\n...[truncated]...")
+        remaining_files = max(1, len(selected) - idx)
+        remaining_budget = max_chars - used
+        if remaining_budget < 400:
             break
+        per_file_cap = max(2500, remaining_budget // remaining_files)
+        per_file_cap = min(per_file_cap, remaining_budget)
+        ranges = cited_lines.get(rel) or cited_lines.get(p.name) or []
+        block = _format_file_for_verifier(rel, text, ranges, max_chars=per_file_cap)
         chunks.append(block)
         used += len(block)
     return "\n".join(chunks)
@@ -203,6 +272,7 @@ class IndependentVerifierModule:
         cached = int(
             ((usage.get("prompt_tokens_details") or {}).get("cached_tokens"))
             or ((usage.get("input_tokens_details") or {}).get("cached_tokens"))
+            or usage.get("cache_read_input_tokens")
             or 0
         )
         self.total_input_tokens += inp
@@ -285,23 +355,44 @@ class IndependentVerifierModule:
             f"## Candidate Final Report\n{reply[:8000]}\n\n"
             f"## Ground-Truth Workspace Files\n{snippets or '(no source files referenced)'}"
         )
-        body: dict[str, Any] = {
-            "model": model,
-            "messages": [
-                {"role": "system", "content": VERIFIER_SYSTEM},
-                {"role": "user", "content": user_msg},
-            ],
-            "max_tokens": 4096,
-            "temperature": 0.0,
-        }
-        req = urllib.request.Request(
-            f"{api_base}/chat/completions",
-            data=json.dumps(body).encode("utf-8"),
-            headers={
+        wire = str(cfg.get("provider") or "openai-chat").strip().lower()
+        is_anthropic = wire == "anthropic"
+        if is_anthropic:
+            base_clean = api_base[:-3] if api_base.endswith("/v1") else api_base
+            url = f"{base_clean}/v1/messages"
+            body = {
+                "model": model,
+                "system": VERIFIER_SYSTEM,
+                "messages": [{"role": "user", "content": user_msg}],
+                "max_tokens": 8192,
+                "temperature": 0.0,
+            }
+            headers = {
+                "x-api-key": key,
+                "anthropic-version": "2023-06-01",
+                "Content-Type": "application/json",
+                "User-Agent": "rill-verifier/0.3",
+            }
+        else:
+            url = f"{api_base}/chat/completions"
+            body = {
+                "model": model,
+                "messages": [
+                    {"role": "system", "content": VERIFIER_SYSTEM},
+                    {"role": "user", "content": user_msg},
+                ],
+                "max_tokens": 8192,
+                "temperature": 0.0,
+            }
+            headers = {
                 "Authorization": f"Bearer {key}",
                 "Content-Type": "application/json",
-                "User-Agent": "rill-verifier/0.2",
-            },
+                "User-Agent": "rill-verifier/0.3",
+            }
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(body).encode("utf-8"),
+            headers=headers,
         )
         self.checks_run += 1
         try:
@@ -320,8 +411,28 @@ class IndependentVerifierModule:
             return res
 
         cost, cost_known = self._account_usage(model, raw.get("usage"), cfg)
-        content = (raw.get("choices") or [{}])[0].get("message", {}).get("content") or ""
+        if is_anthropic:
+            blocks = raw.get("content") or []
+            content = "\n".join(
+                str(b.get("text") or "")
+                for b in blocks
+                if isinstance(b, dict) and b.get("type") == "text"
+            )
+            reasoning_fallback = "\n".join(
+                str(b.get("thinking") or "")
+                for b in blocks
+                if isinstance(b, dict) and b.get("type") == "thinking"
+            )
+        else:
+            msg = (raw.get("choices") or [{}])[0].get("message") or {}
+            content = str(msg.get("content") or "")
+            reasoning_fallback = str(msg.get("reasoning_content") or "")
+
         parsed = _extract_json(content)
+        if (not parsed or "approved" not in parsed) and reasoning_fallback:
+            cand = _extract_json(reasoning_fallback)
+            if cand and "approved" in cand:
+                parsed = cand
         if not parsed or "approved" not in parsed:
             res = {
                 "status": "error",

@@ -314,8 +314,8 @@ def _compose_wave_prompt(
             f"Work cycle {cycle}. Remaining time {wall_label}, "
             f"remaining task budget {cost_label}. "
             "Work toward the approved objective. Respect its scope and ask for clarification when blocked. "
-            f"Include {CAMPAIGN_COMPLETE_MARKER} on its own line when the result is ready for review. "
-            "Otherwise summarize progress and remaining work for the next cycle.\n"
+            f"Only include {CAMPAIGN_COMPLETE_MARKER} on its own line when the full objective is genuinely complete and ready for review. "
+            f"If this cycle stops at a turn/time limit with work remaining, omit {CAMPAIGN_COMPLETE_MARKER} and summarize progress and remaining work so the next cycle continues.\n"
             f"Previous handoff:\n{handoff_text[-12000:]}"
         )
     wave_cap_str = (
@@ -480,10 +480,13 @@ def run_campaign(cfg: CampaignConfig) -> dict[str, Any]:
             prior_parent_cost_usd=total_parent_cost,
         )
 
-        is_final_deadline_wave = (
-            (remaining_wall is not None and remaining_wall <= cfg.wave_max_wall_s + 120)
-            or (cfg.max_waves is not None and wave_num >= cfg.max_waves)
+        has_more_waves = cfg.max_waves is None or wave_num < cfg.max_waves
+        has_turn_cap = cfg.wave_max_turns is not None and cfg.wave_max_turns > 0
+        wall_forces_final = (
+            remaining_wall is not None
+            and (remaining_wall <= 180 or (not has_turn_cap and remaining_wall <= cfg.wave_max_wall_s + 120))
         )
+        is_final_deadline_wave = (not has_more_waves) or wall_forces_final
         wave_settlement_scope = "task_deadline" if is_final_deadline_wave else "per_run_budget"
         wave_ab, _ = resolve_profile(
             cfg.profile,
