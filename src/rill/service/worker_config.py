@@ -31,7 +31,6 @@ DEFAULT_WORKER_SETTINGS: dict[str, dict[str, Any]] = {
         "shutdown_grace_s": 30.0,
         "shutdown_cancel_wait_s": 10.0,
         "misfire_grace_s": 300.0,
-        "max_concurrent_schedules": 1,
     },
     "recovery": {
         # Interrupted tasks (child crashed / worker killed mid-wave) are paused for
@@ -52,7 +51,6 @@ DEFAULT_WORKER_SETTINGS: dict[str, dict[str, Any]] = {
 
 _INT_KEYS = {
     "max_concurrent_tasks", "max_concurrent_tasks_per_workspace", "max_retries",
-    "max_concurrent_schedules",
 }
 _BOOL_KEYS = {"auto_recover", "auto_resume_interrupted"}
 _FLOAT_POS_KEYS = {

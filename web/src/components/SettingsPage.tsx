@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 import { ModelSettings } from "./ModelSettings";
 import { ColorPreferences } from "./ColorPreferences";
-import { Boxes, SlidersHorizontal, Palette, Puzzle, Settings, X, KeyRound, Monitor, Moon, Sun } from "lucide-react";
+import { Boxes, SlidersHorizontal, Palette, Puzzle, Settings, X, KeyRound, Monitor, Moon, Sun, Server, Wallet, ShieldCheck } from "lucide-react";
+import { BudgetSettings, RecoverySettings, WorkerSettings } from "./ServiceSettings";
 import type {
   DoctorResponse,
   ModelProfilePublic,
@@ -12,7 +13,10 @@ import type {
 const sections = [
   ["general", "通用设置", Settings],
   ["colors", "自定义配色", Palette],
-  ["models", "模型", Boxes],
+  ["models", "模型管理", Boxes],
+  ["worker", "后台服务", Server],
+  ["budget", "预算与费用", Wallet],
+  ["recovery", "执行与恢复策略", ShieldCheck],
   ["extensions", "插件与 MCP", Puzzle],
   ["config", "配置与访问", SlidersHorizontal],
 ] as const;
@@ -32,6 +36,7 @@ interface SettingsPageProps {
   onModelsChanged: (message: string) => Promise<void>;
   onUpdateConfig: (key: string, value: unknown) => Promise<void>;
   onOpenAuth: () => void;
+  onToast?: (message: string) => void;
 }
 
 export function SettingsPage({
@@ -44,7 +49,11 @@ export function SettingsPage({
   onModelsChanged,
   onUpdateConfig,
   onOpenAuth,
+  onToast,
 }: SettingsPageProps) {
+  const notify = (message: string) => {
+    if (onToast) onToast(message);
+  };
   const [section, setSection] = useState<SettingsSection>(initialSection);
   const dialog = useRef<HTMLDialogElement>(null);
   const content = useRef<HTMLDivElement>(null);
@@ -164,6 +173,15 @@ export function SettingsPage({
             </section>
             <section hidden={section !== "models"}>
               <ModelSettings models={models} defaultModel={defaultModel} onChanged={onModelsChanged} />
+            </section>
+            <section hidden={section !== "worker"}>
+              {section === "worker" && <WorkerSettings onToast={notify} />}
+            </section>
+            <section hidden={section !== "budget"}>
+              {section === "budget" && <BudgetSettings onToast={notify} />}
+            </section>
+            <section hidden={section !== "recovery"}>
+              {section === "recovery" && <RecoverySettings onToast={notify} />}
             </section>
             <section hidden={section !== "config"}>
                       <button className="btn-edge" onClick={onOpenAuth}>

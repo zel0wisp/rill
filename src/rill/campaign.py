@@ -388,6 +388,8 @@ def run_campaign(cfg: CampaignConfig) -> dict[str, Any]:
     if cfg.resume and state_file.is_file():
         try:
             st = json.loads(state_file.read_text(encoding="utf-8"))
+            if not isinstance(st, dict) or not isinstance(st.get("waves", []), list):
+                raise ValueError("checkpoint is not a JSON object with a waves list")
             wave_records = list(st.get("waves") or [])
             handoff_text = str(st.get("handoff_text") or "")
             total_parent_cost = float(st.get("total_parent_cost") or 0.0)
@@ -395,8 +397,9 @@ def run_campaign(cfg: CampaignConfig) -> dict[str, Any]:
             start_wave = int(st.get("last_completed_wave") or len(wave_records)) + 1
             consecutive_bad_waves = int(st.get("consecutive_bad_waves") or 0)
             consecutive_zero_delta = int(st.get("consecutive_zero_delta") or 0)
-        except (OSError, json.JSONDecodeError, ValueError):
-            pass
+        except (OSError, json.JSONDecodeError, ValueError, TypeError) as exc:
+            # Never silently reset progress on a corrupt checkpoint.
+            raise ValueError(f"检查点文件损坏，拒绝静默重置：{state_file} ({exc})") from exc
 
     for wave_num in range(start_wave, cfg.max_waves + 1):
         if cfg.cancel_event is not None and cfg.cancel_event.is_set():

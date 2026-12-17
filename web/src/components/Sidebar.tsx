@@ -1,4 +1,4 @@
-import { Zap, ListChecks, BarChart3, ChevronRight, History, MessageSquare, Puzzle, Search, Settings, SquarePen, X } from "lucide-react";
+import { Zap, ListChecks, BarChart3, ChevronRight, History, MessageSquare, Puzzle, Search, Settings, SquarePen, X, CalendarClock } from "lucide-react";
 import type { HealthResponse, PageId, TaskListItem } from "../types";
 import { statusLabel } from "../utils";
 
@@ -53,6 +53,9 @@ export function Sidebar({ page, selectedTaskId, tasks, health, mobileOpen,
         </button>
         <button className={nav(page === "tasks" && !selectedTaskId)} onClick={() => onNavigate("tasks")}>
           <History size={17} />历史会话
+        </button>
+        <button className={nav(page === "schedules")} onClick={() => onNavigate("schedules")}>
+          <CalendarClock size={17} />定时任务
         </button>
         <button className="nav-btn" onClick={() => onSettings("extensions")}>
           <Puzzle size={17} />插件与 MCP
