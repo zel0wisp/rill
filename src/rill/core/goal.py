@@ -154,6 +154,17 @@ def _pending_revision(data: dict[str, Any]) -> dict[str, Any] | None:
     return None
 
 
+def _review_in_progress(data: dict[str, Any]) -> dict[str, Any] | None:
+    """Agent actions cannot replace the proposal currently shown for a user decision."""
+    if data["status"] == "proposed_revision" and _pending_revision(data) is not None:
+        return {
+            "ok": False,
+            "goal_status": data["status"],
+            "error": "A goal revision is awaiting a user decision. Wait for approval or rejection.",
+        }
+    return None
+
+
 class GoalStore:
     """Thread-safe, atomic file-backed versioned runtime Goal store."""
 
@@ -426,6 +437,8 @@ class GoalStore:
     ) -> dict[str, Any]:
         with self._lock, _goal_write_lock(self._write_lock_path):
             data = self._read()
+            if pending := _review_in_progress(data):
+                return pending
             data["proposed_revision"] = {
                 "proposed_by": "agent",
                 "base_version": int(data.get("version", 1)),
@@ -448,6 +461,8 @@ class GoalStore:
     def set_blocked(self, reason: str) -> dict[str, Any]:
         with self._lock, _goal_write_lock(self._write_lock_path):
             data = self._read()
+            if pending := _review_in_progress(data):
+                return pending
             data["status"] = "blocked"
             data["status_reason"] = reason
             self._write(data)
@@ -456,6 +471,8 @@ class GoalStore:
     def request_clarification(self, reason: str, questions: list[str] | None = None) -> dict[str, Any]:
         with self._lock, _goal_write_lock(self._write_lock_path):
             data = self._read()
+            if pending := _review_in_progress(data):
+                return pending
             data["status"] = "needs_clarification"
             data["status_reason"] = reason
             data["clarification_questions"] = list(questions or [])

@@ -55,6 +55,22 @@ def test_rejection_cannot_be_replayed(goal, approve):
         goal.confirm_proposed_revision(approve=True)
 
 
+@pytest.mark.parametrize("action", ["new_proposal", "block", "clarify"])
+def test_pending_decision_survives_subsequent_agent_actions(goal, action):
+    goal.propose_revision(rationale="Shorter", proposed_objective="Write a memo")
+    before = goal.path.read_bytes()
+    if action == "new_proposal":
+        result = goal.propose_revision(rationale="Instead", proposed_objective="Write an index")
+    elif action == "block":
+        result = goal.set_blocked("Need data")
+    else:
+        result = goal.request_clarification("Which source?")
+    assert result["ok"] is False
+    assert goal.path.read_bytes() == before
+    assert goal.summary()["has_pending_proposal"]
+    assert goal.confirm_proposed_revision(approve=True)["objective"] == "Write a memo"
+
+
 def test_stale_proposal_cannot_change_new_version(goal):
     goal.propose_revision(rationale="New format", proposed_objective="Write a memo")
     data = goal.load()
