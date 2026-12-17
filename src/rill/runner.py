@@ -165,6 +165,8 @@ class RunSpec:
     on_runtime_ready: Any = None
     config_home: Path | None = None
     followup_message: str | None = None
+    enable_extensions: bool = True
+    extensions_prompt: str | None = None
 
 
 def load_dotenv(start_dir: Path | None = None) -> None:
@@ -316,6 +318,18 @@ def _compose_prompt(spec: RunSpec, modules: dict[str, Any]) -> str:
             "or `python -m rill.memory supersede --old-id ID --summary ... --counter-example ...`. "
             "Treat stored lessons as candidate premises and verify them against current inputs."
         )
+    if spec.enable_extensions:
+        if spec.extensions_prompt is not None:
+            if spec.extensions_prompt:
+                base += spec.extensions_prompt
+        else:
+            from rill.extensions.plugins import PluginRegistry
+            from rill.extensions.skills import SkillRegistry
+
+            skill_reg = SkillRegistry(home=spec.config_home, workspace=spec.workdir)
+            plug_reg = PluginRegistry(home=spec.config_home, workspace=spec.workdir)
+            base += skill_reg.render_catalog_prompt()
+            base += plug_reg.render_rules_prompt()
     return base + "\n"
 
 
@@ -570,6 +584,8 @@ def _run_local(spec: RunSpec) -> dict[str, Any]:
                 memory_path=spec.memory_path,
                 profile=spec.profile,
                 features=child_ab,
+                enable_extensions=spec.enable_extensions,
+                extensions_prompt=spec.extensions_prompt,
             )
             child_mods = _attach_modules(child, child_spec)
             base_p = _compose_prompt(child_spec, child_mods)
@@ -787,10 +803,25 @@ def _run_docker(spec: RunSpec) -> dict[str, Any]:
     api_key = (os.environ.get(api_key_env, "") if api_key_env else "") or (stored_key or "")
     use_rate_guard = rp.max_concurrency <= 1 or ("bigmodel.cn" in api_base) or ("z.ai" in api_base)
 
+    ext_prompt = ""
+    if spec.enable_extensions:
+        from rill.extensions.plugins import PluginRegistry
+        from rill.extensions.skills import SkillRegistry
+
+        skill_reg = SkillRegistry(home=spec.config_home, workspace=workdir)
+        plug_reg = PluginRegistry(home=spec.config_home, workspace=workdir)
+        staged = skill_reg.stage_active_skills(sess_dir / "rill_meta" / "extensions" / "skills")
+        ext_prompt = (
+            skill_reg.render_catalog_prompt(path_prefix="/session/rill_meta/extensions", staged=staged)
+            + plug_reg.render_rules_prompt()
+        )
+
     src_root = Path(__file__).resolve().parent.parent  # .../src
     payload = {
         "task": spec.task,
         "followup_message": spec.followup_message,
+        "enable_extensions": spec.enable_extensions,
+        "extensions_prompt": ext_prompt,
         "workdir": "/work",
         "session_dir": "/session",
         "focus_subdir": spec.focus_subdir,

@@ -3,14 +3,17 @@ import type {
   CreateTaskInput,
   DoctorResponse,
   DualGraphDTO,
+  ExtensionsListResponse,
   FilePreviewResponse,
   GoalDocument,
   GoalSummary,
   HealthResponse,
   ModelsListResponse,
+  PluginInfoPublic,
   ProviderCheck,
   ResolvedConfigResponse,
   RillEvent,
+  SkillInfoPublic,
   TaskArtifact,
   TaskListItem,
   TaskSnapshot,
@@ -255,6 +258,57 @@ export const api = {
     return request<FilePreviewResponse>(
       `/api/v1/tasks/${encodeURIComponent(taskId)}/file?${params.toString()}`,
     );
+  },
+
+  listExtensions: (workspace?: string) => {
+    const qs = workspace ? `?workspace=${encodeURIComponent(workspace)}` : "";
+    return request<ExtensionsListResponse>(`/api/v1/extensions${qs}`);
+  },
+
+  toggleSkill: (name: string, enabled: boolean, workspace?: string) => {
+    const qs = workspace ? `?workspace=${encodeURIComponent(workspace)}` : "";
+    return request<{ ok: boolean; skill: SkillInfoPublic }>(
+      `/api/v1/extensions/skills/${encodeURIComponent(name)}/toggle${qs}`,
+      { method: "POST", body: JSON.stringify({ enabled }) },
+    );
+  },
+
+  installSkill: (sourcePath: string, overwrite = false, workspace?: string) => {
+    const qs = workspace ? `?workspace=${encodeURIComponent(workspace)}` : "";
+    return request<{ ok: boolean; skill: SkillInfoPublic }>(`/api/v1/extensions/skills/install${qs}`, {
+      method: "POST",
+      body: JSON.stringify({ source_path: sourcePath, overwrite }),
+    });
+  },
+
+  removeSkill: (name: string, workspace?: string) => {
+    const qs = workspace ? `?workspace=${encodeURIComponent(workspace)}` : "";
+    return request<{ ok: boolean; removed: string }>(`/api/v1/extensions/skills/${encodeURIComponent(name)}${qs}`, {
+      method: "DELETE",
+    });
+  },
+
+  togglePlugin: (name: string, enabled: boolean, workspace?: string) => {
+    const qs = workspace ? `?workspace=${encodeURIComponent(workspace)}` : "";
+    return request<{ ok: boolean; plugin: PluginInfoPublic }>(
+      `/api/v1/extensions/plugins/${encodeURIComponent(name)}/toggle${qs}`,
+      { method: "POST", body: JSON.stringify({ enabled }) },
+    );
+  },
+
+  installPlugin: (sourcePath: string, overwrite = false, workspace?: string) => {
+    const qs = workspace ? `?workspace=${encodeURIComponent(workspace)}` : "";
+    return request<{ ok: boolean; plugin: PluginInfoPublic }>(`/api/v1/extensions/plugins/install${qs}`, {
+      method: "POST",
+      body: JSON.stringify({ source_path: sourcePath, overwrite }),
+    });
+  },
+
+  removePlugin: (name: string, workspace?: string) => {
+    const qs = workspace ? `?workspace=${encodeURIComponent(workspace)}` : "";
+    return request<{ ok: boolean; removed: string }>(`/api/v1/extensions/plugins/${encodeURIComponent(name)}${qs}`, {
+      method: "DELETE",
+    });
   },
 };
 

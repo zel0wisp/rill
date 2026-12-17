@@ -352,6 +352,9 @@ export function App() {
       kind: "campaign", source_chat_id: source.task_id, workdir: source.workdir,
       task: goal?.objective || source.objective, provider: source.provider_alias,
       followups, reference: String(reply?.payload.text ?? ""),
+      profile: (["security", "objective", "neutral"].includes(source.profile)
+        ? source.profile as "security" | "objective" | "neutral"
+        : undefined),
       sandbox: source.sandbox === "docker" ? "docker" : "local", airgap: source.airgap,
     } : null);
     setAutomate(true);
@@ -639,6 +642,9 @@ export function App() {
             sandbox: config?.values.sandbox === "docker" ? "docker" : "local", airgap: !!config?.values.airgap }}
           models={models}
           defaultModel={defaultModel}
+          defaultProfile={(["security", "objective", "neutral"].includes(String(config?.values.profile || ""))
+            ? String(config?.values.profile) as "security" | "objective" | "neutral"
+            : "neutral")}
           onClose={() => setShowCreate(false)}
           onSubmit={handleCreateTask}
         />

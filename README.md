@@ -241,6 +241,8 @@ Inside the Workbench chat composer, type `/` to access quick actions:
 | `rill tasks list \| show \| events \| graph \| goal \| steer \| stop` | Inspect tracked tasks, stream structured events (`--since`, `--type`, `--sse`), export Dual-Graph JSON, approve/reject/revise goals, steer teammates, or stop a running task across processes |
 | `rill models list \| show \| add \| remove \| default \| test` | Manage built-in and custom OpenAI/Anthropic-compatible endpoints, set the default model, and test live connectivity |
 | `rill config init \| show \| set \| trust \| untrust` | Initialize `~/.rill/`, inspect resolved settings with per-key provenance, set global defaults, and manage workspace trust |
+| `rill skills list \| show \| enable \| disable \| install \| remove` | Discover, inspect, toggle, and install `SKILL.md` extensions (workspace skills require `trust --scope skills`) |
+| `rill plugins list \| show \| enable \| disable \| install \| remove` | Manage declarative plugin packs (`plugin.json` bundling `skills`, `rules`, and `mcp_servers` declarations; workspace plugins require `trust --scope plugins`) |
 | `rill memory [--file PATH] query \| list \| show \| record \| supersede \| evidence \| freshness \| export-graph` | Query, record, supersede, verify SHA-256 freshness, and export revisable exploration memory (`$RILL_MEMORY_FILE`) |
 | `rill report <summary_path> [checks]` | Offline read-only 3-state verification of saved run/campaign results (`--workspace`, `--require-file`, `--require-json`, `--sha256`, `--journal`, `--metrics`) |
 | `rill doctor [--workspace PATH] [--json]` | Diagnose Python, shell, Git, Docker, model readiness, trust notices, and optional extras |

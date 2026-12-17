@@ -241,6 +241,8 @@ HTTP 客户端可使用 `interaction_mode=chat` 搭配 `kind=run`，或使用 `i
 | `rill tasks list \| show \| events \| graph \| goal \| steer \| stop` | 查看任务列表与快照、读取结构化事件流（`--since`、`--type`、`--sse`）、导出双图 JSON、审批/修订目标、实时纠偏团队或跨进程停止任务 |
 | `rill models list \| show \| add \| remove \| default \| test` | 管理内置与自定义 OpenAI/Anthropic 兼容模型、切换默认模型并测试连通性 |
 | `rill config init \| show \| set \| trust \| untrust` | 初始化 `~/.rill/`、查看各配置项生效来源、修改全局默认值以及管理工作区信任 |
+| `rill skills list \| show \| enable \| disable \| install \| remove` | 发现、查看、启停与安装 `SKILL.md` 技能（工作区技能需先授权 `trust --scope skills`） |
+| `rill plugins list \| show \| enable \| disable \| install \| remove` | 管理声明式插件包（`plugin.json` 打包 `skills`、`rules` 与 `mcp_servers` 声明；工作区插件需先授权 `trust --scope plugins`） |
 | `rill memory [--file PATH] query \| list \| show \| record \| supersede \| evidence \| freshness \| export-graph` | 查询、记录、替代、校验 SHA-256 新鲜度并导出可修正探索记忆（`$RILL_MEMORY_FILE`） |
 | `rill report <summary_path> [校验项]` | 离线只读三态结果核验，不启动 Agent 也不访问网络（`--workspace`、`--require-file`、`--require-json`、`--sha256`、`--journal`、`--metrics`） |
 | `rill doctor [--workspace PATH] [--json]` | 诊断 Python、Shell、Git、Docker、模型就绪度、工作区信任提示与可选扩展 |
