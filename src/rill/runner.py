@@ -627,7 +627,7 @@ def _run_local(spec: RunSpec) -> dict[str, Any]:
 
             agent.start()
             try:
-                f_status, f_summary = agent.submit(spec.followup_message)
+                f_status, f_summary = agent.submit(spec.followup_message, clear_cancel=False)
                 followup_reply = f_summary
                 (sess_dir / "log" / "result.md").write_text(f"# {f_status}\n\n{f_summary}\n", encoding="utf-8")
                 rc = 1 if f_status in ("error", "stopped_usage_limit") else 0
@@ -801,6 +801,7 @@ def _run_docker(spec: RunSpec) -> dict[str, Any]:
     src_root = Path(__file__).resolve().parent.parent  # .../src
     payload = {
         "task": spec.task,
+        "followup_message": spec.followup_message,
         "workdir": "/work",
         "session_dir": "/session",
         "focus_subdir": spec.focus_subdir,
