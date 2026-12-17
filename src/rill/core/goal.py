@@ -22,6 +22,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
+from rill.core.events import _cross_process_file_lock as _goal_write_lock
 from rill.core.outcome import AcceptanceCheck, evaluate_deliverables
 from rill.core.tool_meta import ToolMeta
 
@@ -145,6 +146,14 @@ def goal_tool_meta() -> ToolMeta:
     )
 
 
+def _pending_revision(data: dict[str, Any]) -> dict[str, Any] | None:
+    prop = data.get("proposed_revision")
+    if (isinstance(prop, dict) and prop.get("status") == "pending_user_confirmation"
+            and prop.get("base_version") == data["version"]):
+        return prop
+    return None
+
+
 class GoalStore:
     """Thread-safe, atomic file-backed versioned runtime Goal store."""
 
@@ -163,7 +172,10 @@ class GoalStore:
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = self._get_lock(self.path)
-        with self._lock:
+        self._write_lock_path = self.path.with_name(self.path.name + ".lock")
+        if self.path.exists():
+            return
+        with self._lock, _goal_write_lock(self._write_lock_path):
             if not self.path.exists():
                 now_ts = round(time.time(), 3)
                 initial_criteria = [asdict(c) for c in (criteria or [])]
@@ -202,7 +214,14 @@ class GoalStore:
             return cls._path_locks[key]
 
     def _read(self) -> dict[str, Any]:
-        return json.loads(self.path.read_text(encoding="utf-8"))
+        data = json.loads(self.path.read_text(encoding="utf-8"))
+        # Older versions could persist a derived proof status over a pending review.
+        # Restore the decision in memory without writing on a read-only operation.
+        prop = _pending_revision(data)
+        if prop is not None and data.get("status") in ("satisfied", "partial"):
+            data["status"] = "proposed_revision"
+            data["status_reason"] = prop.get("rationale", "")
+        return data
 
     def _write(self, data: dict[str, Any]) -> None:
         data["updated_at"] = round(time.time(), 3)
@@ -226,66 +245,83 @@ class GoalStore:
         cancel_criteria_ids: list[str] | None = None,
         note: str = "",
     ) -> dict[str, Any]:
-        with self._lock:
+        with self._lock, _goal_write_lock(self._write_lock_path):
             data = self._read()
-            old_obj = data.get("objective", "")
-            new_ver = int(data.get("version", 1)) + 1
+            return self._apply_revision_locked(
+                data, objective=objective, constraints=constraints, scope=scope,
+                criteria=criteria, cancel_criteria_ids=cancel_criteria_ids, note=note,
+            )
 
-            if objective is not None:
-                data["objective"] = objective
-            if constraints is not None:
-                data["constraints"] = [asdict(c) for c in constraints]
-            if scope is not None:
-                data["scope"] = list(scope)
+    def _apply_revision_locked(
+        self,
+        data: dict[str, Any],
+        *,
+        objective: str | None,
+        scope: list[str] | None,
+        note: str,
+        constraints: list[GoalConstraint] | None = None,
+        criteria: list[GoalCriterion] | None = None,
+        cancel_criteria_ids: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Apply one user decision to the same snapshot checked under the writer lock."""
+        old_obj = data.get("objective", "")
+        new_ver = int(data.get("version", 1)) + 1
 
-            cur_criteria: list[dict[str, Any]] = list(data.get("criteria") or [])
-            removed_ids: list[str] = []
-            if cancel_criteria_ids:
-                cancel_set = set(cancel_criteria_ids)
-                removed_ids = [c["id"] for c in cur_criteria if c.get("id") in cancel_set]
-                cur_criteria = [c for c in cur_criteria if c.get("id") not in cancel_set]
-            if criteria is not None:
-                # Preserve proved status ONLY for unchanged criteria that remain in the revised set
-                old_by_id = {c["id"]: c for c in cur_criteria}
-                next_list: list[dict[str, Any]] = []
-                for nc in criteria:
-                    # A caller may have edited a copy of a previously proved criterion.
-                    definition = _criterion_definition(asdict(nc))
-                    prev = old_by_id.get(nc.id)
-                    if (
-                        prev
-                        and prev.get("status") == "proved"
-                        and _criterion_definition(prev) == definition
-                    ):
-                        next_list.append(prev)
-                    else:
-                        next_list.append(asdict(definition))
-                cur_criteria = next_list
+        if objective is not None:
+            data["objective"] = objective
+        if constraints is not None:
+            data["constraints"] = [asdict(c) for c in constraints]
+        if scope is not None:
+            data["scope"] = list(scope)
 
-            data["criteria"] = cur_criteria
-            data["version"] = new_ver
-            data["status"] = "active"
-            data["status_reason"] = note or "user revised goal"
-            data["proposed_revision"] = None
-            data["clarification_questions"] = []
-            data.setdefault("revisions", []).append({
-                "version": new_ver,
-                "ts": round(time.time(), 3),
-                "actor": "user",
-                "note": note,
-                "old_objective": old_obj,
-                "new_objective": data["objective"],
-                "removed_criteria": removed_ids,
-                "criteria_ids": [c["id"] for c in cur_criteria],
-            })
-            self._write(data)
-            return data
+        cur_criteria: list[dict[str, Any]] = list(data.get("criteria") or [])
+        removed_ids: list[str] = []
+        if cancel_criteria_ids:
+            cancel_set = set(cancel_criteria_ids)
+            removed_ids = [c["id"] for c in cur_criteria if c.get("id") in cancel_set]
+            cur_criteria = [c for c in cur_criteria if c.get("id") not in cancel_set]
+        if criteria is not None:
+            # Preserve proved status ONLY for unchanged criteria that remain in the revised set
+            old_by_id = {c["id"]: c for c in cur_criteria}
+            next_list: list[dict[str, Any]] = []
+            for nc in criteria:
+                # A caller may have edited a copy of a previously proved criterion.
+                definition = _criterion_definition(asdict(nc))
+                prev = old_by_id.get(nc.id)
+                if (
+                    prev
+                    and prev.get("status") == "proved"
+                    and _criterion_definition(prev) == definition
+                ):
+                    next_list.append(prev)
+                else:
+                    next_list.append(asdict(definition))
+            cur_criteria = next_list
+
+        data["criteria"] = cur_criteria
+        data["version"] = new_ver
+        data["status"] = "active"
+        data["status_reason"] = note or "user revised goal"
+        data["proposed_revision"] = None
+        data["clarification_questions"] = []
+        data.setdefault("revisions", []).append({
+            "version": new_ver,
+            "ts": round(time.time(), 3),
+            "actor": "user",
+            "note": note,
+            "old_objective": old_obj,
+            "new_objective": data["objective"],
+            "removed_criteria": removed_ids,
+            "criteria_ids": [c["id"] for c in cur_criteria],
+        })
+        self._write(data)
+        return data
 
     def confirm_proposed_revision(self, *, approve: bool, note: str = "") -> dict[str, Any]:
-        with self._lock:
+        with self._lock, _goal_write_lock(self._write_lock_path):
             data = self._read()
-            prop = data.get("proposed_revision")
-            if not isinstance(prop, dict):
+            prop = _pending_revision(data)
+            if prop is None or data.get("status") != "proposed_revision":
                 raise ValueError("no pending proposed_revision to confirm")
             if not approve:
                 prop["status"] = "rejected"
@@ -296,14 +332,14 @@ class GoalStore:
                 self._write(data)
                 return data
 
-        # Approved: apply via user revision path so version bumps cleanly
-        prop_obj = prop.get("proposed_objective")
-        prop_scope = prop.get("proposed_scope")
-        return self.apply_user_revision(
-            objective=prop_obj if isinstance(prop_obj, str) and prop_obj.strip() else None,
-            scope=prop_scope if isinstance(prop_scope, list) and prop_scope else None,
-            note=note or f"user approved agent proposed_revision: {prop.get('rationale', '')}",
-        )
+            prop_obj = prop.get("proposed_objective")
+            prop_scope = prop.get("proposed_scope")
+            return self._apply_revision_locked(
+                data,
+                objective=prop_obj if isinstance(prop_obj, str) and prop_obj.strip() else None,
+                scope=prop_scope if isinstance(prop_scope, list) and prop_scope else None,
+                note=note or f"user approved agent proposed_revision: {prop.get('rationale', '')}",
+            )
 
     # ---- Agent-side operations (cannot overwrite user goal directly) ----
 
@@ -315,7 +351,7 @@ class GoalStore:
         reason: str,
         evidence_id: str | None = None,
     ) -> dict[str, Any]:
-        with self._lock:
+        with self._lock, _goal_write_lock(self._write_lock_path):
             data = self._read()
             criteria = data.get("criteria") or []
             target = next((c for c in criteria if c.get("id") == criterion_id), None)
@@ -363,14 +399,15 @@ class GoalStore:
             target["proof_reason"] = reason
             target["proved_at_version"] = int(data.get("version", 1))
 
-            # Recompute overall goal status objectively
-            statuses = [c.get("status") for c in criteria]
-            if criteria and all(s == "proved" for s in statuses):
-                data["status"] = "satisfied"
-                data["status_reason"] = "all machine-checkable criteria proved"
-            elif criteria and all(s in ("proved", "needs_human") for s in statuses):
-                data["status"] = "partial"
-                data["status_reason"] = "remaining criteria require human review"
+            # Evidence can change progress, but it cannot resolve a user decision or a block.
+            if data["status"] in ("active", "partial", "satisfied"):
+                statuses = [c.get("status") for c in criteria]
+                if criteria and all(s == "proved" for s in statuses):
+                    data["status"] = "satisfied"
+                    data["status_reason"] = "all machine-checkable criteria proved"
+                elif criteria and all(s in ("proved", "needs_human") for s in statuses):
+                    data["status"] = "partial"
+                    data["status_reason"] = "remaining criteria require human review"
             self._write(data)
             return {
                 "ok": True,
@@ -387,7 +424,7 @@ class GoalStore:
         proposed_objective: str | None = None,
         proposed_scope: list[str] | None = None,
     ) -> dict[str, Any]:
-        with self._lock:
+        with self._lock, _goal_write_lock(self._write_lock_path):
             data = self._read()
             data["proposed_revision"] = {
                 "proposed_by": "agent",
@@ -409,7 +446,7 @@ class GoalStore:
             }
 
     def set_blocked(self, reason: str) -> dict[str, Any]:
-        with self._lock:
+        with self._lock, _goal_write_lock(self._write_lock_path):
             data = self._read()
             data["status"] = "blocked"
             data["status_reason"] = reason
@@ -417,7 +454,7 @@ class GoalStore:
             return {"ok": True, "goal_status": "blocked", "reason": reason}
 
     def request_clarification(self, reason: str, questions: list[str] | None = None) -> dict[str, Any]:
-        with self._lock:
+        with self._lock, _goal_write_lock(self._write_lock_path):
             data = self._read()
             data["status"] = "needs_clarification"
             data["status_reason"] = reason
@@ -431,7 +468,7 @@ class GoalStore:
             }
 
     def record_drift(self, kind: str, detail: str) -> None:
-        with self._lock:
+        with self._lock, _goal_write_lock(self._write_lock_path):
             data = self._read()
             data.setdefault("drift_events", []).append({
                 "ts": round(time.time(), 3),
@@ -479,10 +516,7 @@ class GoalStore:
             "criteria_pending": sum(1 for c in criteria if c.get("status") == "pending"),
             "criteria_needs_human": sum(1 for c in criteria if c.get("status") == "needs_human"),
             "revisions_count": len(d.get("revisions") or []),
-            "has_pending_proposal": bool(
-                isinstance(d.get("proposed_revision"), dict)
-                and d["proposed_revision"].get("status") == "pending_user_confirmation"
-            ),
+            "has_pending_proposal": d["status"] == "proposed_revision" and _pending_revision(d) is not None,
             "drift_events_count": len(d.get("drift_events") or []),
         }
 
