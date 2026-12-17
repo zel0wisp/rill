@@ -336,23 +336,15 @@ export function App() {
     if (!prompt || quickStarting) return;
     setQuickStarting(true);
     try {
-      const cfgProfile = config?.values?.profile;
-      const profile =
-        cfgProfile === "neutral" || cfgProfile === "objective" || cfgProfile === "security"
-          ? cfgProfile
-          : "security";
+      // Resolve execution settings against the selected workspace on the server.
+      // Only the advanced form should send explicit sandbox and tool overrides.
       const provider = draft.provider || defaultModel || undefined;
       await handleCreateTask({
         task: prompt,
         workdir: draft.workdir.trim() || ".",
         kind: "run",
         title: prompt.slice(0, 36),
-        profile,
-        mode: "audit",
         provider,
-        sandbox: "local",
-        enable_goal_tool: true,
-        settlement_enabled: true,
       });
     } catch (err) {
       handleApiError(err);
@@ -366,7 +358,11 @@ export function App() {
     try {
       const res = await api.sendMessage(selectedTaskId, message);
       if (res.mode === "queued_live") {
-        toast("消息已插入当前对话，Rill 将立即响应");
+        if (!res.delivered_live) {
+          toast("消息未送达，草稿已保留，请稍后重试");
+          return false;
+        }
+        toast("消息已加入当前任务的队列");
       }
       void api.getTask(selectedTaskId).then((s) => {
         if (currentTask.current === selectedTaskId) setSnapshot(s);

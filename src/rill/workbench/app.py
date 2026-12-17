@@ -536,6 +536,8 @@ def create_workbench_app(
             return svc.send_message(task_id, payload.message)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc))
+        except InvalidTransitionError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
 

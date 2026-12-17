@@ -294,6 +294,70 @@ def test_anthropic_sdk_end_to_end_probe_and_multi_turn_workbench_chat(tmp_path: 
             assert seqs == list(range(1, len(evs2) + 1))
 
 
+def test_chat_rejects_unavailable_inbox_without_recording_message(tmp_path: Path) -> None:
+    pytest.importorskip("fastapi")
+    from rill.workbench import create_workbench_app
+
+    home = tmp_path / "home"
+    ModelRegistry(home=home, workspace=tmp_path).add_model(
+        alias="offline", model="demo", api_base="http://127.0.0.1:11434/v1", free=True,
+    )
+    started, ready, queued = threading.Event(), threading.Event(), threading.Event()
+    finishing, release = threading.Event(), threading.Event()
+    attached = threading.Event()
+    messages = []
+
+    class Inbox:
+        def queue_message(self, text):
+            messages.append(text)
+            queued.set()
+
+    def run(spec):
+        started.set()
+        assert ready.wait(10)
+        spec.on_runtime_ready({"agent": Inbox()})
+        attached.set()
+        assert queued.wait(10)
+        return {"status": "done", "reply": "Done"}
+
+    service = RillService(home=home, run_executor=run)
+    with _live_workbench(create_workbench_app(service=service)) as base:
+        task = service.start_task(TaskRequest(task="Report", workdir=tmp_path, profile="neutral",
+                                              provider="offline", max_total_cost=0))
+        tid = task["task_id"]
+        url = f"{base}/api/v1/tasks/{tid}/messages"
+
+        def pause_cleanup(event):
+            if event.type == "task.completed":
+                finishing.set()
+                release.wait(10)
+
+        bus = service._get_event_bus(tid)
+        token = bus.subscribe(pause_cleanup)
+        try:
+            assert started.wait(5)
+            early = requests.post(url, json={"message": "retry me"}, timeout=5)
+            assert early.status_code == 409
+            ready.set()
+            # Wait for the runtime to attach the inbox before retrying the same draft.
+            assert attached.wait(5)
+            retry = requests.post(url, json={"message": "retry me"}, timeout=5)
+            assert retry.status_code == 200 and retry.json()["delivered_live"]
+            assert finishing.wait(5)
+            late = requests.post(url, json={"message": "after completion"}, timeout=5)
+            assert late.status_code == 409
+        finally:
+            ready.set()
+            queued.set()
+            release.set()
+            bus.unsubscribe(token)
+            service.wait_task(tid, timeout_s=5)
+        assert messages == ["retry me"]
+        assert [e.payload["text"] for e in bus.read_since(event_types={"chat.user_message"})] == [
+            "Report", "retry me",
+        ]
+
+
 def test_send_message_live_queues_when_task_is_running(tmp_path: Path, monkeypatch) -> None:
     home = tmp_path / "rill_home"
     ws = tmp_path / "repo"
