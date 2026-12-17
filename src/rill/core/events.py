@@ -121,7 +121,11 @@ def _cross_process_file_lock(lock_path: Path, *, timeout_s: float = 10.0) -> Ite
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     if fcntl is not None:
         with lock_path.open("a+b") as lfh:
-            fcntl.flock(lfh.fileno(), fcntl.LOCK_EX)
+            try:
+                flags = fcntl.LOCK_EX | (fcntl.LOCK_NB if timeout_s == 0 else 0)
+                fcntl.flock(lfh.fileno(), flags)
+            except BlockingIOError as exc:
+                raise TimeoutError(f"Lock already held: {lock_path}") from exc
             try:
                 yield
             finally:

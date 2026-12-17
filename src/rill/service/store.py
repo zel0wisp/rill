@@ -7,6 +7,8 @@ import threading
 from pathlib import Path
 from typing import Any
 
+from rill.core.events import _cross_process_file_lock
+
 from rill.config.settings import get_rill_home
 from rill.core.events import RillEvent, read_events_jsonl
 from rill.core.goal import GoalStore
@@ -77,7 +79,7 @@ class TaskRegistryStore:
             "created_at": record.created_at,
             "updated_at": record.updated_at,
         }
-        with self._lock:
+        with self._lock, _cross_process_file_lock(self.index_path.with_suffix(".lock")):
             idx = self._load_index_locked()
             for existing_id, existing_entry in idx["tasks"].items():
                 if existing_id != record.task_id and isinstance(existing_entry, dict):
@@ -91,7 +93,7 @@ class TaskRegistryStore:
         return entry
 
     def unregister(self, task_id: str) -> bool:
-        with self._lock:
+        with self._lock, _cross_process_file_lock(self.index_path.with_suffix(".lock")):
             idx = self._load_index_locked()
             existed = idx["tasks"].pop(task_id, None) is not None
             if existed:
@@ -99,7 +101,7 @@ class TaskRegistryStore:
             return existed
 
     def sync_record(self, record: TaskRecord) -> None:
-        with self._lock:
+        with self._lock, _cross_process_file_lock(self.index_path.with_suffix(".lock")):
             idx = self._load_index_locked()
             cur = idx["tasks"].get(record.task_id)
             if not isinstance(cur, dict):

@@ -33,6 +33,7 @@ from rill.core.goal import GoalStore
 from rill.core.lifecycle import InvalidTransitionError
 from rill.doctor import run_doctor
 from rill.service.manager import RillService, TaskRequest
+from rill.service.worker import AutomationQueue
 from rill.workbench import DEFAULT_CORS_ORIGINS
 from rill.workbench.schemas import (
     AddModelPayload,
@@ -123,6 +124,7 @@ def create_workbench_app(
 ) -> FastAPI:
     """Construct the FastAPI ASGI application for the local Rill Workbench."""
     svc = service or RillService(home=home)
+    queue = AutomationQueue(svc)
     rill_home = svc.store.home
     expected_token = (auth_token or "").strip() or None
     origins = list(cors_origins) if cors_origins is not None else list(DEFAULT_CORS_ORIGINS)
@@ -400,9 +402,27 @@ def create_workbench_app(
             resume=payload.resume,
         )
         try:
+            if req.interaction_mode == "autonomous":
+                return queue.enqueue(req)
             return svc.start_task(req)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.post("/api/v1/tasks/{task_id}/pause", dependencies=auth_dep)
+    def pause_task(task_id: str) -> dict[str, Any]:
+        try:
+            return svc.pause_task(task_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @app.post("/api/v1/tasks/{task_id}/resume", dependencies=auth_dep)
+    def resume_task(task_id: str) -> dict[str, Any]:
+        try:
+            return queue.resume(task_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     @app.post("/api/v1/tasks/{task_id}/accept", dependencies=auth_dep)
     def accept_delivery(task_id: str) -> dict[str, Any]:

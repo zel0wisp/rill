@@ -596,7 +596,8 @@ def run_campaign(cfg: CampaignConfig) -> dict[str, Any]:
             json.dumps({"waves": wave_records, "cumulative_cost_usd": cum_cost}, indent=2, ensure_ascii=False),
             encoding="utf-8",
         )
-        state_file.write_text(
+        checkpoint_tmp = state_file.with_suffix(".json.tmp")
+        checkpoint_tmp.write_text(
             json.dumps(
                 {
                     "last_completed_wave": wave_num,
@@ -613,6 +614,7 @@ def run_campaign(cfg: CampaignConfig) -> dict[str, Any]:
             ),
             encoding="utf-8",
         )
+        checkpoint_tmp.replace(state_file)
         print(
             f"[campaign] Wave {wave_num} ended: status={wave_status} turns={rec['turns']} "
             f"elapsed={rec['elapsed_s']}s cum_cost=${cum_cost:.4f} delta={delta}",

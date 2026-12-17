@@ -214,6 +214,9 @@ export const api = {
       },
     ),
 
+  controlAutomation: (id: string, action: "pause" | "resume") =>
+    request<{status: string}>("/api/v1/tasks/" + encodeURIComponent(id) + "/" + action, {method: "POST"}),
+
   acceptDelivery: (id: string) =>
     request<{status: string}>("/api/v1/tasks/" + encodeURIComponent(id) + "/accept", {method: "POST"}),
 

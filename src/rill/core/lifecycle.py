@@ -22,6 +22,8 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
+from rill.core.events import _cross_process_file_lock
+
 TASK_STATUSES: tuple[str, ...] = (
     "idle",
     "pending",
@@ -39,14 +41,14 @@ TERMINAL_STATUSES: frozenset[str] = frozenset({"completed", "blocked", "failed",
 
 ALLOWED_TRANSITIONS: dict[str, frozenset[str]] = {
     "idle": frozenset({"running", "stopped"}),
-    "pending": frozenset({"running", "failed", "stopped"}),
+    "pending": frozenset({"paused", "running", "failed", "stopped"}),
     "running": frozenset({"idle", "settling", "waiting_approval", "paused", "completed", "blocked", "failed", "stopped"}),
     "settling": frozenset({"idle", "completed", "blocked", "failed", "stopped", "paused", "waiting_approval"}),
     "waiting_approval": frozenset({"completed", "running", "paused", "blocked", "stopped", "failed"}),
-    "paused": frozenset({"running", "stopped", "failed"}),
-    "blocked": frozenset({"running", "paused", "stopped"}),
-    "failed": frozenset({"running", "stopped"}),
-    "stopped": frozenset({"running"}),
+    "paused": frozenset({"pending", "running", "stopped", "failed"}),
+    "blocked": frozenset({"pending", "running", "paused", "stopped"}),
+    "failed": frozenset({"pending", "running", "stopped"}),
+    "stopped": frozenset({"pending", "running"}),
     "completed": frozenset(),
 }
 
@@ -137,15 +139,18 @@ class TaskLifecycleStore:
         reason: str = "",
         summary_update: dict[str, Any] | None = None,
         allow_noop: bool = True,
+        expected: str | None = None,
         allow_reopen: bool = False,
     ) -> tuple[TaskRecord, str]:
         """Atomically transition status, returning `(updated_record, previous_status)`."""
         if target not in TASK_STATUSES:
             raise ValueError(f"Unknown task status {target!r}; expected one of {TASK_STATUSES}")
-        with self._lock:
+        with self._lock, _cross_process_file_lock(self.path.with_suffix(".lock")):
             data = self._read()
             prev = str(data.get("status") or "pending")
             now_ts = round(time.time(), 3)
+            if expected is not None and prev != expected:
+                raise InvalidTransitionError(f"Expected {expected}, found {prev}")
             if prev == target:
                 if not allow_noop:
                     raise InvalidTransitionError(f"Task {data.get('task_id')} is already in status {target!r}")
@@ -182,7 +187,7 @@ class TaskLifecycleStore:
             return TaskRecord.from_dict(data), prev
 
     def update_summary(self, patch: dict[str, Any]) -> TaskRecord:
-        with self._lock:
+        with self._lock, _cross_process_file_lock(self.path.with_suffix(".lock")):
             data = self._read()
             data.setdefault("summary", {}).update(patch)
             self._write(data)
@@ -197,7 +202,7 @@ class TaskLifecycleStore:
         summary_update: dict[str, Any] | None = None,
     ) -> TaskRecord:
         """Atomically update mutable task metadata (e.g., after Goal approval/revision)."""
-        with self._lock:
+        with self._lock, _cross_process_file_lock(self.path.with_suffix(".lock")):
             data = self._read()
             if objective is not None:
                 data["objective"] = objective

@@ -24,6 +24,7 @@ interface TaskDetailPageProps {
   teamMembers: TeamMember[];
   artifacts: TaskArtifact[];
   onSwitchTab: (tab: TaskTabId) => void;
+  onControl: (action: "pause" | "resume") => Promise<void>;
   onConvert: () => void;
   onAccept: () => Promise<void>;
   onSendMessage: (message: string) => Promise<boolean>;
@@ -56,7 +57,7 @@ export function TaskDetailPage({
   teamMembers,
   artifacts,
   onSwitchTab,
-  onConvert, onAccept, onSendMessage,
+  onControl, onConvert, onAccept, onSendMessage,
   onStopTask,
   onApproveGoal,
   onReviseGoal,
@@ -93,6 +94,10 @@ export function TaskDetailPage({
         <div className="row">
           <span className="mono muted">{task.task_id}</span>
           {task.kind === "run" && <button className="btn-edge" onClick={onConvert}>转为自动化任务</button>}
+          {automatic && ["running", "settling"].includes(task.status) &&
+            <button className="btn-edge" onClick={() => void onControl("pause")}>暂停</button>}
+          {automatic && ["paused", "failed", "blocked", "stopped"].includes(task.status) &&
+            <button className="btn-primary" onClick={() => void onControl("resume")}>继续任务</button>}
           {canStop ? (
             <button className="btn-danger" onClick={() => void onStopTask()}>
               <Square size={14} />

@@ -565,7 +565,7 @@ class RillService:
             title=title,
         )
 
-    def _commit_task_context(self, plan: _PreparedTaskPlan) -> tuple[str, _ActiveHandle, RunSpec | CampaignConfig]:
+    def _commit_task_context(self, plan: _PreparedTaskPlan, *, queued: bool = False) -> tuple[str, _ActiveHandle, RunSpec | CampaignConfig]:
         """Materialize task directories, lifecycle store, EventBus, registry entry, and active handle."""
         plan.sess_dir.mkdir(parents=True, exist_ok=True)
         plan.meta_dir.mkdir(parents=True, exist_ok=True)
@@ -573,7 +573,8 @@ class RillService:
         cancel_path = cancel_request_path_for(plan.state_path)
 
         if plan.is_resume:
-            clear_cancel_request(cancel_path)
+            if not queued:
+                clear_cancel_request(cancel_path)
             lifecycle = TaskLifecycleStore(plan.state_path)
             rec = lifecycle.load()
         else:
@@ -629,8 +630,9 @@ class RillService:
             bus.emit("task.created", actor="user", payload={"kind": plan.req.kind, "title": plan.title, **plan.meta})
             if plan.req.task.strip():
                 bus.emit("chat.user_message", actor="user", payload={"text": plan.req.task, "initial": True})
-        with self._lock:
-            self._active[plan.task_id] = handle
+        if not queued:
+            with self._lock:
+                self._active[plan.task_id] = handle
         return plan.task_id, handle, plan.exec_cfg
 
     def _execute_handle(
@@ -639,6 +641,7 @@ class RillService:
         exec_cfg: RunSpec | CampaignConfig,
         *,
         allow_reopen: bool = False,
+        queued: bool = False,
         start_reason: str = "execution started",
     ) -> dict[str, Any]:
         rec, prev = handle.lifecycle.transition(
@@ -650,6 +653,7 @@ class RillService:
                 "cancel_acknowledged": False,
             },
             allow_reopen=allow_reopen,
+            expected="pending" if queued else None,
         )
         self.store.sync_record(rec)
         handle.bus.emit(
@@ -769,6 +773,8 @@ class RillService:
                     acknowledged_by=f"executor:{os.getpid()}",
                     reason=cancel_reason,
                 )
+                if rec.interaction_mode == "autonomous" and cancel_reason == "user_pause":
+                    final_st, final_ev = "paused", "task.status_changed"
                 stop_reason = cancel_reason
                 summary_patch.update({
                     "cancel_requested": True,
@@ -814,8 +820,9 @@ class RillService:
                     acknowledged_by=f"executor:{os.getpid()}",
                     reason=cancel_reason,
                 )
+                paused = rec.interaction_mode == "autonomous" and cancel_reason == "user_pause"
                 rec, prev = handle.lifecycle.transition(
-                    "stopped",
+                    "paused" if paused else "stopped",
                     reason=cancel_reason,
                     summary_update={
                         "cancel_requested": True,
@@ -826,8 +833,9 @@ class RillService:
                     },
                 )
                 self.store.sync_record(rec)
-                handle.bus.emit("task.status_changed", actor="system", payload={"from": prev, "to": "stopped", "reason": cancel_reason})
-                handle.bus.emit("task.stopped", actor="system", payload={"reason": cancel_reason, "acknowledged": True})
+                handle.bus.emit("task.status_changed", actor="system", payload={"from": prev, "to": rec.status, "reason": cancel_reason})
+                if not paused:
+                    handle.bus.emit("task.stopped", actor="system", payload={"reason": cancel_reason, "acknowledged": True})
             else:
                 rec, prev = handle.lifecycle.transition("failed", reason=str(exc))
                 self.store.sync_record(rec)
@@ -883,7 +891,14 @@ class RillService:
             h = self._active.get(task_id)
         if h and h.thread is not None:
             h.thread.join(timeout=timeout_s)
-        return self.store.get_record(task_id)
+            return self.store.get_record(task_id)
+        deadline = time.monotonic() + timeout_s
+        rec = self.store.get_record(task_id)
+        while (rec and rec.interaction_mode == "autonomous"
+               and rec.status in ("pending", "running", "settling") and time.monotonic() < deadline):
+            time.sleep(0.05)
+            rec = self.store.get_record(task_id)
+        return rec
 
     def accept_delivery(self, task_id: str) -> dict[str, Any]:
         entry = self.store.get_entry(task_id)
@@ -1016,6 +1031,14 @@ class RillService:
             "delivered_live": True,
             "status": "running",
         }
+
+    def pause_task(self, task_id: str) -> dict[str, Any]:
+        rec = self.store.get_record(task_id)
+        if not rec:
+            raise KeyError(task_id)
+        if rec.interaction_mode != "autonomous" or rec.status not in ("running", "settling"):
+            raise InvalidTransitionError("仅运行中的自动化任务可以暂停。")
+        return self.stop_task(task_id, reason="user_pause")
 
     def stop_task(self, task_id: str, *, reason: str = "user_requested") -> dict[str, Any]:
         with self._lock:
