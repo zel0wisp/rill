@@ -18,6 +18,7 @@ const PAGE_TITLES: Record<PageId, string> = {
   new: "新聊天",
   tasks: "历史会话",
   usage: "用量与诊断",
+  schedules: "定时任务",
 };
 
 export function TopBar({

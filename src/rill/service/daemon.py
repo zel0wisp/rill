@@ -45,9 +45,41 @@ def _now() -> float:
 # Process & file helpers
 # ---------------------------------------------------------------------------
 
+def _is_zombie(pid: int) -> bool:
+    """POSIX: detect exited-but-not-yet-reaped processes (os.kill(pid, 0) still succeeds)."""
+    if os.name == "nt":
+        return False
+    proc_root = Path("/proc")
+    if proc_root.is_dir():
+        try:
+            raw = (proc_root / str(pid) / "stat").read_text(encoding="utf-8", errors="replace")
+        except FileNotFoundError:
+            return True  # /proc is present and the entry is gone -> process no longer exists
+        except OSError:
+            return False
+        idx = raw.rfind(")")
+        if idx != -1:
+            state = raw[idx + 1:].strip()[:1]
+            if state in ("Z", "X"):
+                return True
+        return False
+    # macOS and other POSIX without /proc: ask ps for the process state.
+    try:
+        proc = subprocess.run(
+            ["ps", "-o", "stat=", "-p", str(pid)],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=5, check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    state = (proc.stdout or "").strip()
+    if proc.returncode != 0 and not state:
+        return True
+    return state.startswith("Z")
+
+
 def is_pid_alive(pid: int | None) -> bool:
-    """Cross-platform, side-effect free process liveness check."""
-    if not isinstance(pid, int) or pid <= 0:
+    """Cross-platform, side-effect free process liveness check (zombies count as dead)."""
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
         return False
     if os.name == "nt":
         try:
@@ -74,13 +106,13 @@ def is_pid_alive(pid: int | None) -> bool:
     except ProcessLookupError:
         return False
     except PermissionError:
-        return True
+        return not _is_zombie(pid)
     except OSError:
         return False
-    return True
+    return not _is_zombie(pid)
 
 
-def _terminate_pid(pid: int) -> None:
+def _terminate_pid(pid: int, *, hard: bool = False) -> None:
     if not is_pid_alive(pid):
         return
     try:
@@ -91,7 +123,7 @@ def _terminate_pid(pid: int) -> None:
                 timeout=15, check=False,
             )
         else:
-            os.kill(pid, signal.SIGTERM)
+            os.kill(pid, signal.SIGKILL if hard else signal.SIGTERM)
     except Exception:
         pass
 
@@ -293,7 +325,7 @@ def worker_status(home: Path, *, now: float | None = None, include_budget: bool 
     }
     if include_budget:
         try:
-            from rill.service.budget import GlobalBudgetLedger
+            from rill.core.budget import GlobalBudgetLedger
 
             out["budget"] = GlobalBudgetLedger.from_home(home).summary(now=ts)
         except Exception:
@@ -331,6 +363,7 @@ class WorkerDaemon:
 
         self.home = Path(home) if home is not None else get_rill_home()
         self.config = config or load_worker_config(self.home)
+        self.launch_id = os.environ.pop("RILL_WORKER_LAUNCH_ID", None)
         self.worker_id = f"wrk-{uuid.uuid4().hex[:10]}"
         self.secondary = bool(secondary)
         self.root = worker_root(self.home)
@@ -375,6 +408,7 @@ class WorkerDaemon:
         active = [self._child_status(tid, child, now) for tid, child in self.children.items()]
         payload = {
             "worker_id": self.worker_id,
+            "launch_id": self.launch_id,
             "pid": os.getpid(),
             "state": state or ("stopping" if self.stopping else "running"),
             "started_at": self.started_at,
@@ -459,7 +493,7 @@ class WorkerDaemon:
     def _shutdown_cleanup(self) -> None:
         for tid, child in list(self.children.items()):
             if not child.adopted and child.proc is not None and child.proc.poll() is None:
-                _terminate_pid(child.proc.pid)
+                _terminate_pid(child.proc.pid, hard=True)
             with contextlib.suppress(Exception):
                 if child.log_fh is not None:
                     child.log_fh.close()
@@ -509,7 +543,7 @@ class WorkerDaemon:
             for tid, child in list(self.children.items()):
                 pid = child.claim.get("child_pid") or (child.proc.pid if child.proc is not None else 0)
                 self._log(f"task {tid} did not stop in time; terminating child pid={pid}")
-                _terminate_pid(int(pid or 0))
+                _terminate_pid(int(pid or 0), hard=True)
             return False
         return not self.children or now >= self._kill_deadline
 
@@ -537,9 +571,19 @@ class WorkerDaemon:
         if self.stopping:
             self._write_status(state="stopping")
             return
-        if self.scheduler is not None:
-            with contextlib.suppress(Exception):
+        if self.scheduler is None:
+            try:
+                from rill.service.scheduler import Scheduler
+
+                self.scheduler = Scheduler(self.home, service=self.service, queue=self.queue, defer_launch=True)
+            except Exception as exc:  # pragma: no cover - defensive
+                self._log(f"scheduler unavailable: {exc}")
+                self.scheduler = False
+        if self.scheduler:
+            try:
                 self.scheduler.tick(now)
+            except Exception as exc:  # noqa: BLE001 - one bad tick must not stop the worker
+                self._log(f"scheduler tick error: {type(exc).__name__}: {exc}")
         self._run_due_retries(now)
         self._claim_and_launch(now)
         if now - self._last_heartbeat >= float(self.config["worker"]["heartbeat_interval_s"]) or self._tick_count <= 2:
@@ -591,11 +635,20 @@ class WorkerDaemon:
                         store.sync_record(lc.load())
                         self._log(f"task {tid} was interrupted in {rec.status}; marked paused")
                         self._mark_claim_exited(tid, exit_code=None, error="worker_interrupted")
+            elif (rec.status in ("failed", "paused") and rec.started_at is None
+                  and claim and claim.get("state") == "retry_scheduled"
+                  and self.config["worker"]["auto_recover"]):
+                from rill.service.recovery import load_retry_state
+
+                retry = load_retry_state(lc.path)
+                due = retry.get("next_retry_at")
+                if due is not None and 0 < retry["attempts"] <= self.config["worker"]["max_retries"]:
+                    self._retry_after[tid] = float(due)
             elif rec.status == "pending" and not self.config["worker"]["auto_recover"]:
                 # auto_recover=False: do not relaunch jobs left queued by an earlier daemon.
                 if path.stat().st_mtime < self.started_at - 0.001:
                     with contextlib.suppress(Exception):
-                        lc.transition("pending", "paused", expected="pending",
+                        lc.transition("paused", expected="pending",
                                       reason="自动恢复已关闭；等待用户手动恢复。",
                                       summary_update={"recovery_reason": "auto_recover_disabled"})
                         store.sync_record(lc.load())
@@ -742,12 +795,12 @@ class WorkerDaemon:
             state_path = Path(entry["state_path"])
             rec = TaskLifecycleStore(state_path).load()
             # User may have stopped/paused/changed the task since scheduling.
-            if rec.status not in ("paused", "failed"):
+            if rec.status not in ("paused", "failed") or rec.started_at is not None:
                 continue
-            if self.config["worker"].get("max_retries", 0) <= 0:
+            if not self.config["worker"]["auto_recover"] or self.config["worker"].get("max_retries", 0) <= 0:
                 continue
             try:
-                self.queue.resume(task_id)
+                self.queue.resume(task_id, automatic=True)
                 self._log(f"auto retry {task_id} attempt={claim.get('attempts')}")
             except Exception as exc:
                 from rill.service import recovery
@@ -908,7 +961,9 @@ def start_worker(
         }
     if foreground:
         return {"ok": True, "foreground": True, "exit_code": WorkerDaemon(base, config=cfg).run()}
-    env = dict(os.environ, RILL_HOME=str(Path(base).resolve()))
+    # A Windows venv launcher may be the parent of the interpreter writing the heartbeat.
+    launch_id = uuid.uuid4().hex
+    env = dict(os.environ, RILL_HOME=str(Path(base).resolve()), RILL_WORKER_LAUNCH_ID=launch_id)
     env["PYTHONPATH"] = _src_root()
     options: dict[str, Any] = {}
     if os.name == "nt":
@@ -931,8 +986,8 @@ def start_worker(
             tail = "\n".join(read_worker_log(base, lines=8))
             return {"ok": False, "error": f"worker exited early with code {proc.returncode}", "log_tail": tail}
         st = read_worker_status(base)
-        if st and st.get("pid") == proc.pid and worker_is_online(base):
-            return {"ok": True, "started": True, "pid": proc.pid, "status": worker_status(base)}
+        if st and st.get("launch_id") == launch_id and worker_is_online(base):
+            return {"ok": True, "started": True, "pid": st["pid"], "status": worker_status(base)}
         time.sleep(0.05)
     return {"ok": False, "error": "worker did not report a heartbeat in time", "pid": proc.pid}
 
@@ -964,10 +1019,16 @@ def stop_worker(
         return {"ok": True, "stopped": False, "reason": "not_running", "status": worker_status(base)}
     pid = int(st.get("pid") or 0)
     if force:
+        # Ask politely first, then hard-kill so a forced stop never waits for the grace period.
         _terminate_pid(pid)
-        deadline = _now() + 5.0
+        deadline = _now() + 1.0
         while _now() < deadline and is_pid_alive(pid):
             time.sleep(0.05)
+        if is_pid_alive(pid):
+            _terminate_pid(pid, hard=True)
+            deadline = _now() + 5.0
+            while _now() < deadline and is_pid_alive(pid):
+                time.sleep(0.05)
         with contextlib.suppress(OSError):
             _stop_path(base).unlink()
         return {"ok": not is_pid_alive(pid), "stopped": not is_pid_alive(pid), "forced": True, "pid": pid}
@@ -985,7 +1046,7 @@ def stop_worker(
                 _stop_path(base).unlink()
             return {"ok": True, "stopped": True, "forced": False, "pid": pid, "status": worker_status(base)}
         time.sleep(0.05)
-    _terminate_pid(pid)
+    _terminate_pid(pid, hard=True)
     with contextlib.suppress(OSError):
         _stop_path(base).unlink()
     return {"ok": True, "stopped": True, "forced": True, "pid": pid, "reason": "timeout"}

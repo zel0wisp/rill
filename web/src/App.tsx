@@ -11,6 +11,7 @@ import {
 import { NewChat } from "./components/NewChat";
 import { OverviewPage } from "./components/OverviewPage";
 import { SettingsPage, type SettingsSection } from "./components/SettingsPage";
+import { SchedulesPage } from "./components/SchedulesPage";
 import { Sidebar } from "./components/Sidebar";
 import { TaskDetailPage } from "./components/TaskDetailPage";
 import {
@@ -145,7 +146,7 @@ export function App() {
       const h = await api.health();
       setHealth(h);
       const [tRes, mRes, cRes, dRes] = await Promise.all([
-        api.listTasks(undefined, 100),
+        api.listTasks({ limit: 100 }),
         api.listModels(),
         api.config(),
         api.doctor(),
@@ -194,7 +195,7 @@ export function App() {
   }, [refreshGlobal]);
 
   // An automation may progress while a different conversation owns the SSE stream.
-  const watchBackground = page === "automation" || tasks.some(t =>
+  const watchBackground = page === "automation" || page === "schedules" || tasks.some(t =>
     t.kind === "campaign" && ["pending", "running", "settling"].includes(t.status));
   useEffect(() => {
     if (!watchBackground) return;
@@ -202,7 +203,7 @@ export function App() {
     let timer: number;
     const sync = async () => {
       try {
-        const result = await api.listTasks(undefined, 100);
+        const result = await api.listTasks({ limit: 100 });
         if (!closed) setTasks(result.tasks);
       } catch { /* The next poll retries without interrupting a conversation. */ }
       if (!closed) timer = window.setTimeout(sync, 5000);
@@ -270,7 +271,7 @@ export function App() {
             void api.getTaskGoal(selectedTaskId).then((g) => !cancelled && setGoal(g.goal)).catch(() => {});
             void api.getTaskTeam(selectedTaskId).then((t) => !cancelled && setTeamMembers(t.members)).catch(() => {});
             void api.listArtifacts(selectedTaskId).then((a) => !cancelled && setArtifacts(a.artifacts)).catch(() => {});
-            void api.listTasks(undefined, 100).then((r) => !cancelled && setTasks(r.tasks)).catch(() => {});
+            void api.listTasks({ limit: 100 }).then((r) => !cancelled && setTasks(r.tasks)).catch(() => {});
           }
         },
       });
@@ -403,7 +404,7 @@ export function App() {
       void api.getTask(selectedTaskId).then((s) => {
         if (currentTask.current === selectedTaskId) setSnapshot(s);
       }).catch(() => {});
-      void api.listTasks(undefined, 100).then((r) => setTasks(r.tasks)).catch(() => {});
+      void api.listTasks({ limit: 100 }).then((r) => setTasks(r.tasks)).catch(() => {});
       return true;
     } catch (err) {
       handleApiError(err);
@@ -528,8 +529,11 @@ export function App() {
           )}
 
           {page === "automation" && (
-            <OverviewPage automation tasks={tasks.filter(t => t.kind === "campaign")}
+            <OverviewPage automation fetchPage={api.listTasks}
               onSelectTask={openTask} onCreateTask={() => startAutomation()} />
+          )}
+          {page === "schedules" && (
+            <SchedulesPage models={models.map(m => m.alias)} onSelectTask={openTask} onToast={toast} />
           )}
           {page === "tasks" ? (
             selectedTaskId && snapshot?.task.task_id === selectedTaskId ? (
@@ -584,7 +588,7 @@ export function App() {
                 : <span role="status">加载会话中…</span>
             ) : (
               <OverviewPage
-                tasks={tasks.filter(t => t.kind === "run")}
+                fetchPage={api.listTasks}
                 onSelectTask={openTask}
                 onCreateTask={() => navigate("new")}
               />
@@ -627,6 +631,7 @@ export function App() {
               onModelsChanged={async message => { await refreshGlobal(); toast(message); }}
               onUpdateConfig={handleUpdateConfig}
               onOpenAuth={() => { setSettings(null); setShowAuth(true); }}
+              onToast={toast}
             />
           ) : null}
         </main>

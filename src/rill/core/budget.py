@@ -127,8 +127,9 @@ class BudgetLedger:
         with self._lock:
             data = self._read()
             reservations = data.setdefault("reservations", {})
-            if reservation_id and reservation_id in reservations:
-                reservations.pop(reservation_id, None)
+            if reservation_id:
+                if reservations.pop(reservation_id, None) is None:
+                    return self._summary_from_data(data)
             data["reserved_usd"] = round(sum(float(r.get("estimated_usd", 0.0)) for r in reservations.values()), 6)
 
             known = bool(cost_known and actual_usd is not None)
@@ -279,7 +280,10 @@ class GlobalBudgetLedger:
         if self._fixed_settings is not None:
             out.update({k: v for k, v in self._fixed_settings.items() if k in GLOBAL_BUDGET_DEFAULTS})
         elif self.home is not None:
-            raw = read_json_retry(self.home / "worker.json", default=None)
+            config_path = self.home / "worker.json"
+            raw = read_json_retry(config_path, default=None)
+            if config_path.exists() and (not isinstance(raw, dict) or not isinstance(raw.get("budget", {}), dict)):
+                raise ValueError(f"Cannot read budget configuration: {config_path}")
             if isinstance(raw, dict) and isinstance(raw.get("budget"), dict):
                 for k in GLOBAL_BUDGET_DEFAULTS:
                     if k in raw["budget"]:
@@ -314,15 +318,16 @@ class GlobalBudgetLedger:
 
     # ---- raw state ---------------------------------------------------------
     def _read(self) -> dict[str, Any]:
-        raw = read_json_retry(self.path, default=None)
-        if not isinstance(raw, dict):
+        if not self.path.exists():
             return {"version": 1, "periods": {}, "reservations": {}, "entries": []}
-        if not isinstance(raw.get("periods"), dict):
-            raw["periods"] = {}
-        if not isinstance(raw.get("reservations"), dict):
-            raw["reservations"] = {}
-        if not isinstance(raw.get("entries"), list):
-            raw["entries"] = []
+        raw = read_json_retry(self.path, default=None)
+        if (not isinstance(raw, dict) or raw.get("version") != 1
+                or not isinstance(raw.get("periods"), dict)
+                or not isinstance(raw.get("reservations"), dict)
+                or not isinstance(raw.get("entries"), list)
+                or any(not isinstance(p, dict) or "settled_usd" not in p for p in raw["periods"].values())
+                or any(not isinstance(r, dict) or "estimated_usd" not in r for r in raw["reservations"].values())):
+            raise ValueError(f"Cannot read global budget ledger. Restore it before continuing: {self.path}")
         return raw
 
     def _write(self, data: dict[str, Any]) -> None:
@@ -455,7 +460,11 @@ class GlobalBudgetLedger:
         with self._lock, _cross_process_file_lock(self.lock_path):
             data = self._read()
             reservations = data.setdefault("reservations", {})
+            # Consume a reservation exactly once under the writer lock. Unreserved
+            # costs (e.g. a delayed Docker report) use the explicit no-ID path.
             res = reservations.pop(reservation_id, None) if reservation_id else None
+            if reservation_id and res is None:
+                return self._summary_from_data(data, ts, settings, keys)
             day_key = str(res.get("day")) if isinstance(res, dict) and res.get("day") else keys["day"]
             month_key = str(res.get("month")) if isinstance(res, dict) and res.get("month") else keys["month"]
             day_p = self._period(data, self._period_name("day", day_key))
@@ -605,10 +614,15 @@ class CompositeBudgetLedger:
             return local_res
         if self.global_ledger is None:
             return local_res
-        gres = self.global_ledger.reserve(
-            category, estimated_usd=est if cost_known else 0.0, cost_known=cost_known,
-            actor=actor, note=note, model=model, task_id=self.task_id,
-        )
+        try:
+            gres = self.global_ledger.reserve(
+                category, estimated_usd=est if cost_known else 0.0, cost_known=cost_known,
+                actor=actor, note=note, model=model, task_id=self.task_id,
+            )
+        except Exception:
+            if local_res.reservation_id:
+                self.local.release(local_res.reservation_id)
+            raise
         if not gres.ok:
             if local_res.reservation_id:
                 self.local.release(local_res.reservation_id)
