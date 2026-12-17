@@ -1253,7 +1253,7 @@ class RillService:
 
         cur = lc.load()
         target_status: str | None = None
-        if cur.status == "waiting_approval":
+        if cur.status == "waiting_approval" and gdata.get("status") == "active":
             target_status = "running" if h is not None else "paused"
         elif unblock_if_active and cur.status == "blocked" and gdata.get("status") == "active":
             target_status = "running" if h is not None else "paused"
@@ -1303,7 +1303,9 @@ class RillService:
                     payload={"version": updated.get("version"), "objective": updated.get("objective")},
                 )
         action_reason = note or ("goal proposal approved" if approve else "goal proposal rejected")
-        rec = self._sync_after_goal_mutation(task_id, store, action_reason=action_reason, bus=bus)
+        rec = self._sync_after_goal_mutation(
+            task_id, store, action_reason=action_reason, bus=bus, unblock_if_active=approve,
+        )
         return {
             "ok": True,
             "task_id": task_id,

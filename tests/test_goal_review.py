@@ -168,3 +168,15 @@ def test_stale_tab_cannot_review_another_proposal_on_same_version(goal, approve)
         goal.confirm_proposed_revision(proposal_id=old, approve=approve)
     assert before == goal.path.read_bytes()
     assert goal.confirm_proposed_revision(proposal_id=new, approve=True)["objective"] == "Memo"
+
+@pytest.mark.parametrize("state", ["blocked", "needs_clarification"])
+def test_legacy_pending_request_is_not_replaceable(goal, state):
+    goal.propose_revision(rationale="First", proposed_objective="Draft A")
+    data = goal.load()
+    data["status"] = state
+    del data["proposed_revision"]["proposal_id"]
+    goal.path.write_text(json.dumps(data), encoding="utf-8")
+    before = goal.path.read_bytes()
+    assert not goal.propose_revision(rationale="Second", proposed_objective="Draft B")["ok"]
+    assert goal.summary()["has_pending_proposal"]
+    assert goal.path.read_bytes() == before

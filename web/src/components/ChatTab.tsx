@@ -110,7 +110,7 @@ export function ChatTab({
   }, [picked]);
 
   const pendingProposal =
-    goal?.status === "proposed_revision" && goal.proposed_revision?.base_version === goal.version &&
+    goal?.proposed_revision && goal.proposed_revision.base_version === goal.version &&
       goal.proposed_revision.status === "pending_user_confirmation"
       ? goal.proposed_revision
       : null;

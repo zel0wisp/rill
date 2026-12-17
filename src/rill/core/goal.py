@@ -160,7 +160,7 @@ def _pending_revision(data: dict[str, Any]) -> dict[str, Any] | None:
 
 def _review_in_progress(data: dict[str, Any]) -> dict[str, Any] | None:
     """Agent actions cannot replace the proposal currently shown for a user decision."""
-    if data["status"] == "proposed_revision" and _pending_revision(data) is not None:
+    if _pending_revision(data) is not None:
         return {
             "ok": False,
             "goal_status": data["status"],
@@ -346,15 +346,17 @@ class GoalStore:
         with self._lock, _goal_write_lock(self._write_lock_path):
             data = self._read()
             prop = _pending_revision(data)
-            if prop is None or data.get("status") != "proposed_revision":
+            if prop is None:
                 raise ValueError("no pending proposed_revision to confirm")
             if prop["proposal_id"] != proposal_id:
                 raise ValueError("目标提案已更新，请刷新后重新核对。")
             if not approve:
                 prop["status"] = "rejected"
                 prop["user_note"] = note
-                data["status"] = "active"
-                data["status_reason"] = note or "user rejected proposed revision"
+                # Older records can carry a separate block or question alongside the proposal.
+                if data["status"] == "proposed_revision":
+                    data["status"] = "active"
+                    data["status_reason"] = note or "user rejected proposed revision"
                 data["proposed_revision"] = prop
                 self._write(data)
                 return data
@@ -551,7 +553,7 @@ class GoalStore:
             "criteria_pending": sum(1 for c in criteria if c.get("status") == "pending"),
             "criteria_needs_human": sum(1 for c in criteria if c.get("status") == "needs_human"),
             "revisions_count": len(d.get("revisions") or []),
-            "has_pending_proposal": d["status"] == "proposed_revision" and _pending_revision(d) is not None,
+            "has_pending_proposal": _pending_revision(d) is not None,
             "drift_events_count": len(d.get("drift_events") or []),
         }
 
