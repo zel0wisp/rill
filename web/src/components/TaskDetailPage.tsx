@@ -117,6 +117,29 @@ export function TaskDetailPage({
           </div>
         </div>
         <p>{goal?.objective || task.objective}</p>
+        <div className="row wrap" aria-label="任务进度摘要">
+          {snapshot.stage ? <span className="tag">阶段：{snapshot.stage}</span> : null}
+          <span className="tag">已用时间：{formatDuration(snapshot.elapsed_s ?? task.summary?.elapsed_s)}</span>
+          <span className="tag">
+            已用预算：{formatCost(snapshot.used_budget_usd ?? task.summary?.cost_usd, snapshot.cost_known ?? task.summary?.cost_known ?? true)}
+          </span>
+          <span className="tag">重试：{snapshot.attempts ?? snapshot.recovery?.attempts ?? 0}</span>
+          {snapshot.next_retry_at ?? snapshot.recovery?.next_retry_at ? (
+            <span className="tag status-paused">
+              下次重试：{formatDateTime(snapshot.next_retry_at ?? snapshot.recovery?.next_retry_at)}
+            </span>
+          ) : null}
+          {snapshot.checkpoint ? (
+            <span className="tag">
+              检查点：{snapshot.checkpoint.valid ? `${snapshot.checkpoint.waves} 周期 / 已完成 ${snapshot.checkpoint.last_completed_wave ?? 0}` : "无效"}
+            </span>
+          ) : null}
+          {snapshot.recovery?.last_failure?.message ? (
+            <span className="tag status-failed" title={snapshot.recovery.last_failure.message}>
+              最近异常：{snapshot.recovery.last_failure.message.slice(0, 48)}
+            </span>
+          ) : null}
+        </div>
         <div className="row wrap">
           {goal?.criteria.map(c => {
             const result = task.summary?.outcome?.acceptance?.checks?.find(item => item.check_id === c.id);
@@ -219,8 +242,89 @@ export function TaskDetailPage({
                   <span className="muted">原因</span>
                   <span style={{ textAlign: "right" }}>{task.status_reason || "-"}</span>
                 </div>
+                <hr />
+                <div className="spread">
+                  <span className="muted">当前阶段</span>
+                  <span style={{ textAlign: "right" }}>{snapshot.stage || "-"}</span>
+                </div>
+                <div className="spread">
+                  <span className="muted">已用时间</span>
+                  <span className="mono">{formatDuration(snapshot.elapsed_s ?? task.summary?.elapsed_s)}</span>
+                </div>
+                <div className="spread">
+                  <span className="muted">已用预算</span>
+                  <span className="mono">
+                    {formatCost(snapshot.used_budget_usd ?? task.summary?.cost_usd, snapshot.cost_known ?? task.summary?.cost_known ?? true)}
+                    {" / "}
+                    {(snapshot.max_cost_usd ?? task.max_cost_usd) !== null && (snapshot.max_cost_usd ?? task.max_cost_usd) !== undefined
+                      ? formatCost(snapshot.max_cost_usd ?? task.max_cost_usd, true)
+                      : "不限"}
+                  </span>
+                </div>
+                <div className="spread">
+                  <span className="muted">重试次数</span>
+                  <span className="mono">{snapshot.attempts ?? snapshot.recovery?.attempts ?? 0}</span>
+                </div>
+                <div className="spread">
+                  <span className="muted">下次重试</span>
+                  <span className="mono">
+                    {snapshot.next_retry_at ?? snapshot.recovery?.next_retry_at
+                      ? formatDateTime(snapshot.next_retry_at ?? snapshot.recovery?.next_retry_at)
+                      : "-"}
+                  </span>
+                </div>
               </div>
             </div>
+
+            {snapshot.recovery ? (
+              <div className="box">
+                <h2 style={{ marginBottom: 8 }}>恢复与检查点</h2>
+                <div style={{ display: "flex", flexDirection: "column", gap: 8, fontSize: 13 }}>
+                  <div className="spread">
+                    <span className="muted">执行状态分类</span>
+                    <span style={{ textAlign: "right" }}>{snapshot.recovery.label}</span>
+                  </div>
+                  {snapshot.recovery.last_failure?.message ? (
+                    <div>
+                      <span className="muted">最近异常原因</span>
+                      <div role="alert" style={{ marginTop: 2 }}>{snapshot.recovery.last_failure.message}</div>
+                    </div>
+                  ) : null}
+                  {snapshot.checkpoint ? (
+                    <div>
+                      <span className="muted">最新检查点</span>
+                      <div className="mono" style={{ fontSize: 12, marginTop: 2 }}>
+                        {snapshot.checkpoint.valid ? "有效" : "无效或损坏"}
+                        {" · "}
+                        {snapshot.checkpoint.waves} 个周期，最后完成第 {snapshot.checkpoint.last_completed_wave ?? 0} 个周期
+                      </div>
+                      {snapshot.checkpoint.updated_at ? (
+                        <small className="muted">更新于 {formatDateTime(snapshot.checkpoint.updated_at)}</small>
+                      ) : null}
+                      {snapshot.checkpoint.error ? (
+                        <small role="alert" style={{ display: "block", color: "var(--amber)" }}>{snapshot.checkpoint.error}</small>
+                      ) : null}
+                    </div>
+                  ) : null}
+                  {snapshot.recovery.history?.length ? (
+                    <details>
+                      <summary>恢复历史（{snapshot.recovery.history_count} 条）</summary>
+                      <div style={{ display: "flex", flexDirection: "column", gap: 6, marginTop: 6, fontSize: 12 }}>
+                        {[...snapshot.recovery.history].reverse().map((h, i) => (
+                          <div key={i} style={{ padding: "5px 8px", background: "var(--card-2)", borderRadius: 8 }}>
+                            <div className="spread">
+                              <span className="mono">{String(h.kind || h.category || "event")}</span>
+                              <small className="mono">{formatDateTime((h.ts ?? h.at) as number | undefined)}</small>
+                            </div>
+                            {h.message ? <small style={{ display: "block" }}>{String(h.message)}</small> : null}
+                          </div>
+                        ))}
+                      </div>
+                    </details>
+                  ) : <small className="muted">暂无自动重试记录。</small>}
+                </div>
+              </div>
+            ) : null}
 
             <div className="box">
               <h2 style={{ marginBottom: 8 }}>生命周期流转</h2>

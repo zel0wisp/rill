@@ -49,9 +49,10 @@ class AutomationQueue:
 
         return worker_is_online(self.service.store.home)
 
-    def _dispatch(self, task_id: str) -> dict:
-        """Hand a pending job to the resident worker when one is online, else launch it now."""
-        if self.worker_online():
+    def _dispatch(self, task_id: str, *, defer: bool = False) -> dict:
+        """Hand a pending job to a resident worker when one is online (or ``defer`` is set),
+        else launch it now."""
+        if defer or self.worker_online():
             return {"task_id": task_id, "status": "pending", "queued": True, "worker": True}
         return self._launch(task_id)
 
@@ -74,8 +75,42 @@ class AutomationQueue:
         except OSError as exc:
             self._transition(task_id, "pending", "failed", "Worker failed to start")
             raise ValueError("无法启动后台进程。") from exc
+        # Publish a live claim while the child starts so resident workers never double-claim
+        # the same job in the window before the child transitions the task to `running`.
+        import time as _time
+
+        from rill.service.daemon import _claim_lock_path, _claim_path
+
+        claim = {
+            "task_id": task_id,
+            "worker_id": f"direct-{os.getpid()}",
+            "worker_pid": child.pid,
+            "child_pid": child.pid,
+            "claimed_at": round(_time.time(), 3),
+            "heartbeat_at": round(_time.time(), 3),
+            "stale_after_s": 120.0,
+            "attempts": 1,
+            "workspace": str(self._state(task_id).load().workdir),
+            "state": "running",
+        }
+        try:
+            with _cross_process_file_lock(_claim_lock_path(self.home, task_id), timeout_s=2.0):
+                self._write_json(_claim_path(self.home, task_id), claim)
+        except Exception:
+            pass
+
         def reap() -> None:
-            if child.wait() == 0:
+            code = child.wait()
+            try:
+                with _cross_process_file_lock(_claim_lock_path(self.home, task_id), timeout_s=2.0):
+                    existing = self._read_json(_claim_path(self.home, task_id)) or {}
+                    if existing.get("child_pid") == child.pid:
+                        existing.update({"state": "exited", "exit_code": code, "child_pid": None,
+                                         "exited_at": round(_time.time(), 3)})
+                        self._write_json(_claim_path(self.home, task_id), existing)
+            except Exception:
+                pass
+            if code == 0:
                 return
             # A crash or import error must not leave a live-looking task until restart.
             with contextlib.suppress(OSError, ValueError):
@@ -86,7 +121,24 @@ class AutomationQueue:
         threading.Thread(target=reap, daemon=True).start()
         return {"task_id": task_id, "status": "pending", "session_dir": self._state(task_id).load().session_dir}
 
-    def enqueue(self, req: TaskRequest) -> dict:
+    @property
+    def home(self) -> Path:
+        return self.service.store.home
+
+    @staticmethod
+    def _read_json(path: Path):
+        import json as _json
+
+        try:
+            return _json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, _json.JSONDecodeError):
+            return None
+
+    @staticmethod
+    def _write_json(path: Path, data) -> None:
+        _atomic_write_json(path, data)
+
+    def enqueue(self, req: TaskRequest, *, defer: bool = False) -> dict:
         if req.kind != "campaign" or req.interaction_mode != "autonomous" or req.resume:
             raise ValueError("请通过原任务的恢复入口继续执行。")
         plan = self.service._prepare_task_plan(req, prevalidate_provider=True)
@@ -105,7 +157,7 @@ class AutomationQueue:
         except OSError:
             self._transition(plan.task_id, "pending", "failed", "Could not persist job")
             raise
-        return self._dispatch(plan.task_id)
+        return self._dispatch(plan.task_id, defer=defer)
 
     def _plan(self, task_id: str):
         data = json.loads(self._path(task_id).read_text(encoding="utf-8"))
@@ -135,16 +187,26 @@ class AutomationQueue:
                     self._transition(task_id, status, "failed", f"Worker failed ({type(exc).__name__})")
                 raise
 
-    def resume(self, task_id: str) -> dict:
+    def resume(self, task_id: str, *, automatic: bool = False) -> dict:
         path = self._path(task_id)
         if not path.is_file():
             raise ValueError("找不到可恢复的自动化任务。")
+        from rill.core.budget import GlobalBudgetLedger
+
+        budget_summary = GlobalBudgetLedger.from_home(self.service.store.home).summary()
+        if budget_summary.get("exhausted"):
+            raise ValueError(
+                f"全局预算已耗尽（{budget_summary.get('exhausted_reason')}），"
+                "等待额度重置或提高预算后再恢复；重启不会重置已消费预算。"
+            )
         try:
             with _cross_process_file_lock(path.with_suffix(".lock"), timeout_s=0):
                 state = self._state(task_id)
                 rec = state.load()
                 if rec.status not in ("paused", "blocked", "failed", "stopped"):
                     raise InvalidTransitionError("当前任务不能恢复。")
+                if automatic and (rec.started_at is not None or rec.status not in ("failed", "paused")):
+                    raise InvalidTransitionError("任务已经执行或已停止，不能自动重试。")
                 plan = self._plan(task_id)
                 checkpoint = plan.meta_dir / "campaign_state.json"
                 if checkpoint.is_file():
@@ -160,16 +222,28 @@ class AutomationQueue:
                             (cfg.max_total_cost_usd > 0 and saved.get("total_parent_cost", 0) >= cfg.max_total_cost_usd)):
                         raise ValueError("已达到原执行上限，请核对已交付内容后新建任务并重新授权预算。")
                 clear_cancel_request(cancel_request_path_for(state.path))
-                from rill.service.recovery import clear_retry_state
+                from rill.service import recovery
 
-                clear_retry_state(state.path)
-                self._transition(task_id, rec.status, "pending", "Resume requested")
+                if automatic:
+                    retry = recovery.load_retry_state(state.path)
+                    if retry.get("next_retry_at") is None:
+                        raise InvalidTransitionError("自动重试已失效。")
+                    retry["next_retry_at"] = None
+                    recovery.save_retry_state(state.path, retry)
+                else:
+                    recovery.clear_retry_state(state.path)
+                self._transition(task_id, rec.status, "pending", "Automatic retry" if automatic else "Resume requested")
         except TimeoutError as exc:
             raise InvalidTransitionError("后台任务正在运行或收尾，请稍后重试。") from exc
-        return self._dispatch(task_id)
+        return self._dispatch(task_id, defer=automatic)
 
-    def recover(self) -> list[str]:
+    def recover(self, *, automatic: bool = False) -> list[str]:
         """Restart only unclaimed jobs. Never replay an interrupted action silently."""
+        from rill.service.worker_config import load_worker_config
+
+        # The resident daemon alone owns admission and workspace concurrency.
+        if self.worker_online() or (automatic and not load_worker_config(self.home)["worker"]["auto_recover"]):
+            return []
         relaunched = []
         for path in self.root.glob("camp-*.json"):
             task_id = path.stem
@@ -179,8 +253,9 @@ class AutomationQueue:
                     if status in ("running", "settling"):
                         self._transition(task_id, status, "paused", "后台进程已中断，请核对工作区后再恢复。")
                     elif status == "pending":
-                        self._launch(task_id)
-                        relaunched.append(task_id)
+                        result = self._dispatch(task_id)
+                        if not result.get("queued"):
+                            relaunched.append(task_id)
         return relaunched
 
 

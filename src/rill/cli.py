@@ -5,6 +5,7 @@ import argparse
 import json
 import os
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -434,6 +435,8 @@ def _cmd_worker(args: argparse.Namespace) -> int:
 
     home = get_rill_home()
     action = args.worker_cmd
+    if action == "autostart":
+        return _cmd_worker_autostart(args)
     try:
         if action in ("start", "restart"):
             patch = _worker_patch_from_args(args)
@@ -522,6 +525,245 @@ def _cmd_worker(args: argparse.Namespace) -> int:
     return 1
 
 
+def _schedule_payload_from_args(args: argparse.Namespace, *, creating: bool) -> dict[str, Any]:
+    from rill.service.scheduler import normalize_weekdays, parse_duration
+
+    data: dict[str, Any] = {}
+    direct = {
+        "task": "task", "workdir": "workdir", "title": "title", "provider": "provider", "model": "model",
+        "effort": "effort", "sandbox": "sandbox", "docker_image": "docker_image", "profile": "profile",
+        "deliverable": "deliverable", "acceptance": "acceptance", "timezone": "timezone",
+        "misfire_policy": "misfire_policy",
+    }
+    for attr, key in direct.items():
+        val = getattr(args, attr, None)
+        if val is not None:
+            data[key] = val
+    if getattr(args, "airgap", False):
+        data["airgap"] = True
+    if getattr(args, "per_run_cost", None) is not None:
+        data["per_run_cost_usd"] = float(args.per_run_cost)
+    if getattr(args, "total_budget", None) is not None:
+        data["total_budget_usd"] = float(args.total_budget)
+    if getattr(args, "max_waves", None) is not None:
+        data["max_waves"] = int(args.max_waves)
+    if getattr(args, "max_wall_s", None) is not None:
+        data["max_wall_s"] = int(args.max_wall_s)
+    if getattr(args, "wave_max_wall_s", None) is not None:
+        data["wave_max_wall_s"] = int(args.wave_max_wall_s)
+    if getattr(args, "delivery_checks", None) is not None:
+        import json as _json
+
+        try:
+            data["delivery_checks"] = _json.loads(args.delivery_checks)
+        except ValueError as exc:
+            raise ValueError(f"--delivery-checks 不是有效 JSON：{exc}") from exc
+    # Trigger selection: explicit --kind, else infer from whichever trigger flag was given.
+    kind = getattr(args, "kind", None)
+    trigger_flags = {
+        "once": getattr(args, "at", None) is not None,
+        "interval": getattr(args, "every", None) is not None,
+        "daily": getattr(args, "daily", False),
+        "weekly": getattr(args, "weekly", False),
+        "cron": getattr(args, "cron", None) is not None,
+    }
+    chosen = [k for k, v in trigger_flags.items() if v]
+    if kind is None:
+        if len(chosen) == 1:
+            kind = chosen[0]
+        elif not chosen:
+            kind = None if not creating else ""
+    if kind:
+        data["kind"] = kind
+    if getattr(args, "at", None) is not None:
+        data["at"] = args.at
+    if getattr(args, "every", None) is not None:
+        data["every_s"] = parse_duration(args.every)
+    if getattr(args, "daily", False) or getattr(args, "weekly", False):
+        data["kind"] = "weekly" if getattr(args, "weekly", False) else "daily"
+        data["time"] = args.time or data.get("time")
+    elif getattr(args, "time", None) is not None:
+        data["time"] = args.time
+    if getattr(args, "weekdays", None) is not None:
+        data["weekdays"] = normalize_weekdays(args.weekdays)
+        if creating and "kind" not in data:
+            data["kind"] = "weekly"
+    if getattr(args, "cron", None) is not None:
+        data["cron"] = args.cron
+    return data
+
+
+def _cmd_schedules(args: argparse.Namespace) -> int:
+    from rill.config.settings import get_rill_home
+    from rill.service.scheduler import Scheduler, ScheduleStore
+
+    home = get_rill_home()
+    store = ScheduleStore(home)
+    action = args.schedules_cmd
+    try:
+        if action == "list":
+            rows = [Scheduler(home, store=store).details(s["schedule_id"]) for s in store.list_schedules()]
+            if args.json:
+                print(json.dumps({"count": len(rows), "schedules": rows}, indent=2, ensure_ascii=False))
+            else:
+                if not rows:
+                    print("暂无定时任务。")
+                for r in rows:
+                    state = "启用" if r.get("enabled") else "禁用"
+                    nxt = r.get("next_run_at")
+                    nxt_s = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(nxt)) if isinstance(nxt, (int, float)) else "-"
+                    print(f"{r['schedule_id']:16s} {state:4s} {r['kind']:8s} 下次={nxt_s} "
+                          f"已用=${r.get('spent_usd', 0):.4f} {r.get('title', '')}")
+            return 0
+        if action == "create":
+            data = _schedule_payload_from_args(args, creating=True)
+            sched = store.create(data)
+            if args.json:
+                print(json.dumps(sched, indent=2, ensure_ascii=False))
+            else:
+                print(f"已创建定时任务 {sched['schedule_id']}：{sched['title']}")
+            return 0
+        if action == "show":
+            detail = Scheduler(home, store=store).details(args.schedule_id)
+            if args.json:
+                print(json.dumps(detail, indent=2, ensure_ascii=False))
+            else:
+                print(f"计划: {detail['schedule_id']}  {detail['title']}")
+                print(f"类型: {detail['kind']}  时区: {detail['timezone']}  启用: {detail['enabled']}")
+                print(f"目标: {detail['task']}")
+                print(f"工作区: {detail['workdir']}")
+                print(f"单次预算: ${detail['per_run_cost_usd']}  累计已用: ${detail['spent_usd']:.4f}  "
+                      f"累计上限: {detail['total_budget_usd'] if detail['total_budget_usd'] is not None else '不限制'}")
+                print(f"下次触发: {detail['next_run_at']}  历史执行: {detail['runs_count']}")
+                for run in detail["runs"][-10:]:
+                    print(f"  {run.get('run_id')} {run.get('status'):18s} slot={run.get('scheduled_for')} "
+                          f"task={run.get('task_id') or '-'} cost=${run.get('cost_usd', 0):.4f} {run.get('reason') or ''}")
+            return 0
+        if action == "update":
+            patch = _schedule_payload_from_args(args, creating=False)
+            if not patch:
+                raise ValueError("没有需要更新的字段。")
+            sched = store.update(args.schedule_id, patch)
+            print(json.dumps(sched if args.json else {"ok": True, "schedule_id": sched["schedule_id"]},
+                             indent=2, ensure_ascii=False))
+            return 0
+        if action == "enable":
+            store.set_enabled(args.schedule_id, True)
+            print(json.dumps({"ok": True, "schedule_id": args.schedule_id, "enabled": True}))
+            return 0
+        if action == "disable":
+            store.set_enabled(args.schedule_id, False)
+            print(json.dumps({"ok": True, "schedule_id": args.schedule_id, "enabled": False}))
+            return 0
+        if action == "remove":
+            existed = store.delete(args.schedule_id)
+            print(json.dumps({"ok": existed, "schedule_id": args.schedule_id, "removed": existed}))
+            return 0 if existed else 1
+        if action == "run":
+            run = Scheduler(home, store=store).manual_run(args.schedule_id, force=bool(args.force))
+            print(json.dumps(run, indent=2, ensure_ascii=False))
+            return 0
+    except (KeyError, ValueError) as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    return 1
+
+
+def _cmd_worker_autostart(args: argparse.Namespace) -> int:
+    from rill.config.settings import get_rill_home
+    from rill.service.autostart import autostart_status, disable_autostart, enable_autostart
+
+    home = get_rill_home()
+    action = args.autostart_cmd
+    try:
+        if action == "status":
+            st = autostart_status(home)
+            if args.json:
+                print(json.dumps(st, indent=2, ensure_ascii=False))
+            else:
+                print(f"平台: {st['platform']}  方式: {st.get('method') or '-'}")
+                print(f"已注册: {'是' if st.get('installed') else '否'}  已启用: {'是' if st.get('enabled') else '否'}")
+                print(f"目标: {st.get('target') or '-'}")
+            return 0
+        if action == "enable":
+            res = enable_autostart(home, dry_run=bool(args.dry_run))
+            if args.json:
+                print(json.dumps(res, indent=2, ensure_ascii=False))
+            else:
+                print(("计划（未执行）" if res.get("dry_run") else "已启用") + f"开机自启：{res['target']}")
+                if res.get("dry_run"):
+                    print(" ".join(res["commands"][0]) if res.get("commands") else "")
+            return 0 if res.get("dry_run") or res.get("ok") else 1
+        if action == "disable":
+            res = disable_autostart(home, dry_run=bool(args.dry_run))
+            if args.json:
+                print(json.dumps(res, indent=2, ensure_ascii=False))
+            else:
+                print(("计划（未执行）" if res.get("dry_run") else "已关闭") + "开机自启。")
+            return 0
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    return 1
+
+
+def _cmd_budget(args: argparse.Namespace) -> int:
+    from rill.config.settings import get_rill_home
+    from rill.core.budget import GlobalBudgetLedger
+    from rill.service.worker_config import load_worker_config, update_worker_config
+
+    home = get_rill_home()
+    action = args.budget_cmd
+    try:
+        if action == "status":
+            summary = GlobalBudgetLedger.from_home(home).summary()
+            if getattr(args, "json", False):
+                print(json.dumps(summary, indent=2, ensure_ascii=False))
+            else:
+                day, month = summary["day"], summary["month"]
+                print(f"时区: {summary['timezone']}  今日: {summary['day_key']}  本月: {summary['month_key']}")
+                print(f"今日已消费: ${day['settled_usd']:.6f}  预留: ${day['reserved_usd']:.6f}  "
+                      f"上限: {('$%.4f' % day['limit_usd']) if day['limit_usd'] is not None else '不限制'}  "
+                      f"剩余: {('$%.4f' % day['remaining_usd']) if day['remaining_usd'] is not None else '-'}")
+                print(f"本月已消费: ${month['settled_usd']:.6f}  上限: "
+                      f"{('$%.4f' % month['limit_usd']) if month['limit_usd'] is not None else '不限制'}  "
+                      f"剩余: {('$%.4f' % month['remaining_usd']) if month['remaining_usd'] is not None else '-'}")
+                print(f"未知价格调用（今日）: {day['unknown_pricing_calls']}  策略: {summary['unknown_pricing_policy']}")
+                if summary.get("exhausted"):
+                    print(f"预算状态: 已耗尽 ({summary.get('exhausted_reason')})")
+            return 0
+        if action == "set":
+            patch: dict[str, Any] = {}
+            cfg = load_worker_config(home)
+            if getattr(args, "daily", None) is not None:
+                patch["daily_limit_usd"] = None if str(args.daily).lower() in ("none", "null", "off") else float(args.daily)
+            if getattr(args, "monthly", None) is not None:
+                patch["monthly_limit_usd"] = None if str(args.monthly).lower() in ("none", "null", "off") else float(args.monthly)
+            if getattr(args, "timezone", None) is not None:
+                patch["timezone"] = args.timezone
+            if getattr(args, "unknown_pricing", None) is not None:
+                patch["unknown_pricing_policy"] = args.unknown_pricing
+            if not patch:
+                raise ValueError("请提供 --daily、--monthly、--timezone 或 --unknown-pricing。")
+            updated = update_worker_config(home, {"budget": patch}, base=cfg)
+            print(json.dumps(updated["budget"], indent=2, ensure_ascii=False))
+            return 0
+        if action == "entries":
+            rows = GlobalBudgetLedger.from_home(home).entries(limit=int(args.limit), day=args.day)
+            if getattr(args, "json", False):
+                print(json.dumps({"count": len(rows), "entries": rows}, indent=2, ensure_ascii=False))
+            else:
+                for e in rows:
+                    amount = f"${e['actual_usd']:.6f}" if e.get("cost_known") else "未知价格"
+                    print(f"{e.get('day')} {e.get('task_id') or '-':18s} {e.get('category') or '-':10s} "
+                          f"{amount:12s} {e.get('model') or '-'} {e.get('note') or ''}")
+            return 0
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    return 1
+
+
 def _cmd_ui(args: argparse.Namespace) -> int:
     try:
         import fastapi  # noqa: F401
@@ -546,7 +788,7 @@ def _cmd_ui(args: argparse.Namespace) -> int:
     static_dir = Path(args.static_dir) if getattr(args, "static_dir", None) else None
     from rill.service.worker import AutomationQueue
     app = create_workbench_app(auth_token=token, static_dir=static_dir)
-    AutomationQueue(RillService()).recover()
+    AutomationQueue(RillService()).recover(automatic=True)
     print(f"Starting Rill Workbench API at http://{args.host}:{args.port} (docs: /docs, health: /api/v1/health)")
     uvicorn.run(app, host=args.host, port=int(args.port), log_level=str(getattr(args, "log_level", "info")))
     return 0
@@ -750,6 +992,76 @@ def main(argv: list[str] | None = None) -> int:
     pt_sp.add_argument("--reason", default="user_requested")
     p_tsk.set_defaults(func=_cmd_tasks)
 
+    # ---- rill schedules ----
+    p_sch = sub.add_parser("schedules", help="Create and manage scheduled automation tasks (cron/daily/weekly/interval/once)")
+    sch_sub = p_sch.add_subparsers(dest="schedules_cmd", required=True)
+    ps_list = sch_sub.add_parser("list", help="List schedules with next run and spent budget")
+    ps_list.add_argument("--json", action="store_true")
+
+    def _add_schedule_fields(sp: argparse.ArgumentParser) -> None:
+        sp.add_argument("--task", default=None)
+        sp.add_argument("--workdir", default=None)
+        sp.add_argument("--title", default=None)
+        sp.add_argument("--kind", choices=["once", "interval", "daily", "weekly", "cron"], default=None)
+        sp.add_argument("--at", default=None, help="ISO-8601 timestamp or epoch seconds (kind=once)")
+        sp.add_argument("--every", default=None, help="Interval duration, e.g. 30s, 5m, 2h (kind=interval)")
+        sp.add_argument("--daily", action="store_true", help="Run every day at --time")
+        sp.add_argument("--weekly", action="store_true", help="Run on --weekdays at --time")
+        sp.add_argument("--time", default=None, help="HH:MM local time for daily/weekly")
+        sp.add_argument("--weekdays", default=None, help="Comma list: 0-6 (0=Monday) or mon,tue,...")
+        sp.add_argument("--cron", default=None, help="5-field cron expression: 'min hour dom month dow'")
+        sp.add_argument("--timezone", default=None, help="IANA timezone (default: budget.timezone)")
+        sp.add_argument("--per-run-cost", type=float, default=None, help="Budget for each run in USD (required)")
+        sp.add_argument("--total-budget", type=float, default=None, help="Cumulative schedule budget in USD")
+        sp.add_argument("--misfire-policy", choices=["skip", "run_once"], default=None)
+        sp.add_argument("--profile", choices=["neutral", "objective", "security"], default=None)
+        sp.add_argument("--provider", default=None)
+        sp.add_argument("--model", default=None)
+        sp.add_argument("--effort", default=None)
+        sp.add_argument("--sandbox", choices=["local", "docker"], default=None)
+        sp.add_argument("--docker-image", default=None)
+        sp.add_argument("--airgap", action="store_true")
+        sp.add_argument("--max-waves", type=int, default=None)
+        sp.add_argument("--max-wall-s", type=int, default=None)
+        sp.add_argument("--wave-max-wall-s", type=int, default=None)
+        sp.add_argument("--acceptance", choices=["human_review", "file_nonempty", "json_valid"], default=None)
+        sp.add_argument("--deliverable", default=None)
+        sp.add_argument("--delivery-checks", default=None, help="JSON list of delivery checks")
+
+    ps_create = sch_sub.add_parser("create", help="Create a schedule")
+    _add_schedule_fields(ps_create)
+    ps_create.add_argument("--json", action="store_true")
+    ps_show = sch_sub.add_parser("show", help="Show a schedule, next run, budget and recent runs")
+    ps_show.add_argument("schedule_id")
+    ps_show.add_argument("--json", action="store_true")
+    ps_update = sch_sub.add_parser("update", help="Update schedule fields (existing task instances stay unchanged)")
+    ps_update.add_argument("schedule_id")
+    _add_schedule_fields(ps_update)
+    ps_update.add_argument("--json", action="store_true")
+    for name in ("enable", "disable", "remove"):
+        sp_ = sch_sub.add_parser(name, help=f"{name.title()} a schedule")
+        sp_.add_argument("schedule_id")
+    ps_run = sch_sub.add_parser("run", help="Run a schedule immediately")
+    ps_run.add_argument("schedule_id")
+    ps_run.add_argument("--force", action="store_true", help="Ignore cumulative/global budget guards")
+    p_sch.set_defaults(func=_cmd_schedules)
+
+    # ---- rill budget ----
+    p_bud = sub.add_parser("budget", help="Inspect and configure the global daily/monthly budget ledger")
+    bud_sub = p_bud.add_subparsers(dest="budget_cmd", required=True)
+    pb_status = bud_sub.add_parser("status", help="Show today's and this month's spend, limits and remaining budget")
+    pb_status.add_argument("--json", action="store_true")
+    pb_set = bud_sub.add_parser("set", help="Set global limits (null/none disables a limit)")
+    pb_set.add_argument("--daily", default=None, help="Daily limit in USD, or none")
+    pb_set.add_argument("--monthly", default=None, help="Monthly limit in USD, or none")
+    pb_set.add_argument("--timezone", default=None, help="IANA timezone for period boundaries (e.g. Asia/Shanghai)")
+    pb_set.add_argument("--unknown-pricing", choices=["block", "allow"], default=None)
+    pb_ent = bud_sub.add_parser("entries", help="List recent global budget entries")
+    pb_ent.add_argument("--limit", type=int, default=50)
+    pb_ent.add_argument("--day", default=None, help="Filter by local day key YYYY-MM-DD")
+    pb_ent.add_argument("--json", action="store_true")
+    p_bud.set_defaults(func=_cmd_budget)
+
     # ---- rill worker ----
     p_wrk = sub.add_parser("worker", help="Manage the resident background worker daemon and its queue")
     wrk_sub = p_wrk.add_subparsers(dest="worker_cmd", required=True)
@@ -772,6 +1084,14 @@ def main(argv: list[str] | None = None) -> int:
     pw_logs.add_argument("--json", action="store_true")
     pw_cfg = wrk_sub.add_parser("config", help="Show or update worker/budget settings in <RILL_HOME>/worker.json")
     pw_cfg.add_argument("--set", action="append", default=[], metavar="SECTION.KEY=VALUE")
+    pw_auto = wrk_sub.add_parser("autostart", help="Opt-in per-user autostart registration for the resident worker")
+    auto_sub = pw_auto.add_subparsers(dest="autostart_cmd", required=True)
+    pa_status = auto_sub.add_parser("status", help="Show autostart registration status")
+    pa_status.add_argument("--json", action="store_true")
+    for name in ("enable", "disable"):
+        pa = auto_sub.add_parser(name, help=f"{name.title()} autostart registration (user-level, no admin)")
+        pa.add_argument("--dry-run", action="store_true", help="Show planned files/commands without changing the system")
+        pa.add_argument("--json", action="store_true")
     p_wrk.set_defaults(func=_cmd_worker)
 
     # ---- rill ui ----
