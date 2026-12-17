@@ -237,7 +237,7 @@ def enable_autostart(home: Path | None = None, *, system: str | None = None,
     result: dict[str, Any] = {"platform": plan["platform"], "method": plan["method"], "target": plan["target"],
                               "dry_run": bool(dry_run)}
     if dry_run:
-        result.update({"files": list(plan["files"]), "commands": plan["enable_commands"],
+        result.update({"ok": True, "files": list(plan["files"]), "commands": plan["enable_commands"],
                        "dry_run_files": {k: (v.decode("utf-8", "replace") if isinstance(v, bytes) else v)
                                          for k, v in plan["files"].items()}})
         return result
@@ -269,7 +269,7 @@ def disable_autostart(home: Path | None = None, *, system: str | None = None,
     result: dict[str, Any] = {"platform": plan["platform"], "method": plan["method"], "target": plan["target"],
                               "dry_run": bool(dry_run)}
     if dry_run:
-        result.update({"commands": plan["disable_commands"] + plan["enable_commands"][:1],
+        result.update({"ok": True, "commands": plan["disable_commands"] + plan["enable_commands"][:1],
                        "remove_files": plan["remove_files"]})
         return result
     run = runner or _default_runner

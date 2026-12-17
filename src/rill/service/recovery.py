@@ -347,6 +347,7 @@ def classify_task_outcome(
         "next_retry_at": retry_state.get("next_retry_at"),
         "last_failure": last_failure,
         "history_count": len(retry_state.get("history") or []),
+        "history": [h for h in (retry_state.get("history") or []) if isinstance(h, dict)][-20:],
     }
     if state_path is not None:
         view["checkpoint"] = checkpoint_health(state_path)

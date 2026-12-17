@@ -283,6 +283,18 @@ HTTP clients can opt into `interaction_mode=chat` with `kind=run` or `interactio
 - **Activity, Team, Files & Raw Events Tabs**: Inspect structured timelines, send live steer directives to active teammates, preview workspace/session artifacts safely, and export raw JSONL event streams.
 - **Settings & Diagnostics**: Manage custom models (add, edit, rename, delete, restore built-ins, catalog discovery, live probe), switch Dark / Light / System themes and accent colors, review `rill doctor` diagnostics, and grant or revoke workspace trust.
 
+### Workbench Phase 3: Task Center, Schedules and Background Service
+
+- **Task Center / History** now filter (all / active / waiting approval / blocked / paused / completed / stopped / failed), search (title, objective, task id) and paginate **on the server** (`GET /api/v1/tasks?status=&group=&q=&limit=&offset=` returns `total/has_more`), so tasks beyond the latest 100 remain searchable and reachable. Legacy `count/tasks` fields are unchanged.
+- **Scheduled tasks page** (sidebar "定时任务"): lists each schedule's trigger, timezone, next run, per-run and cumulative budget, spend and unfinished instances; create (once / interval / daily / weekly / cron), edit (future firings only), enable/disable, run now, delete, and expand run history with links to the created task instances.
+- **Settings** adds three sections (existing model management kept):
+  - **Background service**: worker online state, PID, heartbeat, active tasks, queue length, max concurrency, today/month spend and remaining budget, auto recovery and autostart status; start/restart/stop, logs, concurrency and heartbeat config; autostart enable/disable with a dry-run preview (opt-in, launchers contain no secrets).
+  - **Budget & cost**: global daily/monthly limits, reset timezone, unknown-pricing policy, today/month settled/reserved/remaining, reset times and recent ledger entries. Saved to `worker.json` without resetting consumed spend.
+  - **Execution & recovery policy**: `auto_recover`, max retries, exponential backoff base/max, stale detection and shutdown grace settings with explanations.
+- **Task detail** now shows current stage, latest checkpoint health (waves / last completed wave), elapsed time, used vs. max budget, attempts, next retry, outcome category, latest abnormal reason and recovery history; pause/resume/stop controls remain available.
+
+HTTP API (same local token auth as before): `GET /api/v1/worker/status|logs|config|autostart`, `POST /api/v1/worker/start|stop|restart|autostart/enable|autostart/disable`, `PUT /api/v1/worker/config`, `GET|PUT /api/v1/budget`, `GET /api/v1/budget/entries`, `GET|POST /api/v1/schedules`, `GET|PUT|DELETE /api/v1/schedules/{id}`, `POST /api/v1/schedules/{id}/enable|disable|run`, `GET /api/v1/schedules/{id}/runs`.
+
 ### Chat Slash Commands
 
 Inside the Workbench chat composer, type `/` to access quick actions:

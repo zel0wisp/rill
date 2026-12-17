@@ -293,7 +293,7 @@ def worker_status(home: Path, *, now: float | None = None, include_budget: bool 
     }
     if include_budget:
         try:
-            from rill.service.budget import GlobalBudgetLedger
+            from rill.core.budget import GlobalBudgetLedger
 
             out["budget"] = GlobalBudgetLedger.from_home(home).summary(now=ts)
         except Exception:
