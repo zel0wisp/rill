@@ -2299,6 +2299,7 @@ class Agent:
             if resp.get("input_transformations"):        # Anthropic: thinking blocks the API dropped (e.g. after edits)
                 self.journal("input_transformations", entries=resp["input_transformations"])
             writes_in_turn = 0
+            prepared_calls: list[dict[str, Any]] = []
             for k, call in enumerate(calls, 1):
                 self._check_cancel()
                 name = call.get("name") or ""
@@ -2322,6 +2323,49 @@ class Agent:
                         blocked_by_settlement = True
                         result = f"{name}: disabled during settlement (only state-persistence/completion tools allowed)"
                         self.journal("settlement_tool_blocked", tool=name)
+                prepared_calls.append({
+                    "k": k,
+                    "call": call,
+                    "name": name,
+                    "args": args,
+                    "result": result,
+                    "blocked": blocked_by_settlement,
+                })
+
+            # Execute >= 2 read-only custom tool calls concurrently (e.g. parallel `verify_claim` batches)
+            # while keeping deterministic original call order in transcript and observer logs.
+            ro_indices = [
+                idx for idx, pc in enumerate(prepared_calls)
+                if pc["result"] is None
+                and pc["name"] in self._custom_tools
+                and self.tool_registry.is_read_only(pc["name"])
+            ]
+            if len(ro_indices) >= 2:
+                from concurrent.futures import ThreadPoolExecutor
+
+                def _run_ro(pc: dict[str, Any]) -> tuple[str, str | None]:
+                    try:
+                        return self._exec_custom_tool(pc["name"], pc["args"], pc["k"]), None
+                    except Exception as exc:  # noqa: BLE001
+                        err_msg = f"{pc['name']}: the tool call failed ({exc.__class__.__name__}: {exc})"
+                        return err_msg, err_msg
+
+                with ThreadPoolExecutor(max_workers=min(4, len(ro_indices)), thread_name_prefix="rill-ro-tool") as pool:
+                    fut_map = {idx: pool.submit(_run_ro, prepared_calls[idx]) for idx in ro_indices}
+                    for idx, fut in fut_map.items():
+                        res_str, err_str = fut.result()
+                        prepared_calls[idx]["result"] = res_str
+                        if err_str is not None:
+                            self.journal("tool_error", tool=prepared_calls[idx]["name"], error=err_str[:3000])
+
+            for pc in prepared_calls:
+                self._check_cancel()
+                k = pc["k"]
+                call = pc["call"]
+                name = pc["name"]
+                args = pc["args"]
+                result = pc["result"]
+                blocked_by_settlement = pc["blocked"]
                 if result is None:
                     try:
                         if name == "bash":

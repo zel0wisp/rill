@@ -186,6 +186,92 @@ def test_team_fanout_inherits_blackboard_and_writes_back(tmp_path: Path) -> None
         mgr.shutdown_all()
 
 
+def test_team_defaults_effort_to_low_and_respects_override(tmp_path: Path) -> None:
+    budget = BudgetLedger(tmp_path / "b.json", max_total_cost_usd=1.0, hard_limit=True)
+    seen_efforts: dict[str, str] = {}
+
+    def fake_worker(handle: TeammateHandle, spec: dict[str, Any]) -> dict[str, Any]:
+        seen_efforts[handle.name] = str(spec.get("effort"))
+        return {"status": "done", "turns": 1, "cost_usd": 0.0, "cost_known": True, "reply": "ok"}
+
+    mgr = TeamManager(team_dir=tmp_path / "t", workdir=tmp_path, budget_ledger=budget, worker_runner=fake_worker)
+    try:
+        mgr.fanout(
+            [
+                {"name": "fast-scan", "role": "scanner", "task": "scan"},
+                {"name": "deep-check", "role": "verifier", "task": "verify", "effort": "high"},
+            ],
+            wait_all=True,
+            timeout_s=5,
+        )
+        assert seen_efforts == {"fast-scan": "low", "deep-check": "high"}
+    finally:
+        mgr.shutdown_all()
+
+
+def test_agent_executes_multiple_readonly_tools_in_parallel_preserving_order(tmp_path: Path) -> None:
+    sess = tmp_path / "sess"
+    sess.mkdir()
+    (sess / "config.json").write_text(json.dumps({"status_line": False}), encoding="utf-8")
+    (sess / "prompt.md").write_text("system", encoding="utf-8")
+    ag = Agent(root=sess)
+
+    def slow_ro(args: dict[str, Any], _k: int) -> str:
+        time.sleep(0.25)
+        return f"done:{args.get('id')}"
+
+    ag.register_tool(
+        {"type": "function", "name": "slow_ro", "description": "ro", "parameters": {"type": "object", "properties": {"id": {"type": "string"}}}},
+        slow_ro,
+        ToolMeta(name="slow_ro", read_only=True),
+    )
+
+    class _FakeProvider:
+        def user(self, parts: list[dict[str, Any]]) -> dict[str, Any]:
+            return {"role": "user", "content": parts}
+
+        def digest(self, resp: dict[str, Any], _keep_reasoning: bool) -> tuple[list[dict[str, Any]], list[dict[str, Any]], str]:
+            return list(resp["output_items"]), list(resp["tool_calls"]), str(resp["reply"])
+
+        def tool_result(self, call_id: str, output: str) -> dict[str, Any]:
+            return {"type": "function_call_output", "call_id": call_id, "output": output}
+
+        def add_note(self, agent: Agent, text: str) -> None:
+            agent.items.append({"role": "developer", "content": text})
+
+    calls_seq = [
+        {
+            "output_items": [],
+            "tool_calls": [
+                {"call_id": "c1", "name": "slow_ro", "arguments": '{"id":"1"}'},
+                {"call_id": "c2", "name": "slow_ro", "arguments": '{"id":"2"}'},
+                {"call_id": "c3", "name": "slow_ro", "arguments": '{"id":"3"}'},
+            ],
+            "reply": "",
+            "status": "completed",
+            "usage": {},
+        },
+        {"output_items": [], "tool_calls": [], "reply": "all done", "status": "completed", "usage": {}},
+    ]
+    ag.provider = _FakeProvider()
+    ag.call_model = lambda: calls_seq.pop(0)  # type: ignore[method-assign]
+    ag.state_loaded = True
+
+    t0 = time.monotonic()
+    status, reply = ag.submit("go")
+    dt = time.monotonic() - t0
+
+    assert status in ("done", "replied") and reply == "all done"
+    # 3 × 0.25s in parallel must finish well under 0.65s (sequential would be >= 0.75s)
+    assert dt < 0.65, f"Expected parallel execution < 0.65s, got {dt:.2f}s"
+    outs = [it for it in ag.items if it.get("type") == "function_call_output"]
+    assert [(o["call_id"], o["output"]) for o in outs] == [
+        ("c1", "done:1"),
+        ("c2", "done:2"),
+        ("c3", "done:3"),
+    ]
+
+
 def test_runner_team_writeback_syncs_blackboard_and_persistent_ledger(tmp_path: Path, monkeypatch) -> None:
     ws = tmp_path / "repo"
     ws.mkdir()
