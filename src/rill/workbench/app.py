@@ -597,13 +597,37 @@ def create_workbench_app(
         if entry is None:
             raise HTTPException(status_code=404, detail=f"Unknown task_id: {task_id!r}")
         sess = Path(entry["session_dir"])
-        team_root = sess / "rill_meta" / "team"
-        tdata = _read_json_safe(team_root / "team_state.json")
-        members = list(tdata.get("members") or [])
+        team_files: list[tuple[str | None, Path]] = [(None, sess / "rill_meta" / "team" / "team_state.json")]
+        waves_dir = sess / "waves"
+        if waves_dir.is_dir():
+            for wdir in sorted(p for p in waves_dir.iterdir() if p.is_dir() and p.name.startswith("wave_")):
+                team_files.append((wdir.name, wdir / "rill_meta" / "team" / "team_state.json"))
+        members: list[dict[str, Any]] = []
+        last_tdata: dict[str, Any] = {}
+        for wave_tag, tf in team_files:
+            tdata = _read_json_safe(tf)
+            if not tdata:
+                continue
+            last_tdata = tdata
+            raw_m = tdata.get("members")
+            if isinstance(raw_m, dict):
+                for mname, mval in raw_m.items():
+                    if isinstance(mval, dict):
+                        item = {"name": mname, **mval}
+                        if wave_tag:
+                            item.setdefault("wave", wave_tag)
+                        members.append(item)
+            elif isinstance(raw_m, list):
+                for mval in raw_m:
+                    if isinstance(mval, dict):
+                        item = dict(mval)
+                        if wave_tag:
+                            item.setdefault("wave", wave_tag)
+                        members.append(item)
         return {
             "task_id": task_id,
             "members": members,
-            "team_state": tdata if tdata else None,
+            "team_state": last_tdata if last_tdata else None,
         }
 
     @app.post("/api/v1/tasks/{task_id}/steer", dependencies=auth_dep)
@@ -650,9 +674,12 @@ def create_workbench_app(
             "rill_meta/goal.json",
             "rill_meta/budget_ledger.json",
             "rill_meta/surface_map.json",
+            "rill_meta/blackboard.json",
             "rill_meta/memory.json",
             "campaign_meta/task_state.json",
             "campaign_meta/goal.json",
+            "campaign_meta/blackboard.json",
+            "campaign_meta/surface_map.json",
             "campaign_meta/ledger.json",
             "campaign_meta/budget.json",
         ]

@@ -246,7 +246,12 @@ class TaskRegistryStore:
         if entry.get("memory_path") and Path(entry["memory_path"]).is_file():
             return Path(entry["memory_path"])
         sess = Path(entry["session_dir"])
-        for cand in (sess / "rill_meta" / "memory.json", sess / "campaign_meta" / "memory.json"):
+        for cand in (
+            sess / "campaign_meta" / "blackboard.json",
+            sess / "rill_meta" / "blackboard.json",
+            sess / "rill_meta" / "memory.json",
+            sess / "campaign_meta" / "memory.json",
+        ):
             if cand.is_file():
                 return cand
         return None
