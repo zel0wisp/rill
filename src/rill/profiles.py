@@ -67,7 +67,7 @@ def resolve_profile(
             coverage_ledger=(mode == "audit"),
             stuck_guard=True,
             stuck_emit_strategy_nudge=True,
-            verifier=True,
+            verifier=(mode == "audit"),
             tier_router=True,
             surface_map=(mode == "audit"),
             enable_subagent=bool(enable_subagent),

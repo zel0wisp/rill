@@ -2052,9 +2052,12 @@ class Agent:
         progress = _progress.Reminder() if self.cfg.get("progress_updates") is True else None
         overflow_compacted = False
         pre_cutoff_warned = False
+        settlement_synthesis_pending = False
         while True:
             m = self.meta
-            in_settlement = bool(self._settlement and self._settlement.active)
+            for_settlement_synthesis = settlement_synthesis_pending
+            settlement_synthesis_pending = False
+            in_settlement = bool(self._settlement and self._settlement.active) or for_settlement_synthesis
             turn_limit = self.cfg.get("max_turns")
             if not in_settlement and turn_limit and m["turn"] - start_turn >= int(turn_limit):
                 self.last_stop_reason = "max_turns"
@@ -2334,13 +2337,20 @@ class Agent:
 
             # Execute >= 2 read-only custom tool calls concurrently (e.g. parallel `verify_claim` batches)
             # while keeping deterministic original call order in transcript and observer logs.
+            # Respect provider `max_concurrency` for budget-consuming (LLM-backed) tools so concurrency-limited
+            # endpoints like GLM (`max_concurrency=1`) never get slammed with parallel TLS connections.
             ro_indices = [
                 idx for idx, pc in enumerate(prepared_calls)
                 if pc["result"] is None
                 and pc["name"] in self._custom_tools
                 and self.tool_registry.is_read_only(pc["name"])
             ]
-            if len(ro_indices) >= 2:
+            has_llm_ro = any(
+                self.tool_registry.consumes_budget(prepared_calls[idx]["name"])
+                for idx in ro_indices
+            )
+            ro_cap = min(4, max(1, int(self.cfg.get("max_concurrency") or 1))) if has_llm_ro else 4
+            if len(ro_indices) >= 2 and ro_cap >= 2:
                 from concurrent.futures import ThreadPoolExecutor
 
                 def _run_ro(pc: dict[str, Any]) -> tuple[str, str | None]:
@@ -2350,7 +2360,7 @@ class Agent:
                         err_msg = f"{pc['name']}: the tool call failed ({exc.__class__.__name__}: {exc})"
                         return err_msg, err_msg
 
-                with ThreadPoolExecutor(max_workers=min(4, len(ro_indices)), thread_name_prefix="rill-ro-tool") as pool:
+                with ThreadPoolExecutor(max_workers=min(ro_cap, len(ro_indices)), thread_name_prefix="rill-ro-tool") as pool:
                     fut_map = {idx: pool.submit(_run_ro, prepared_calls[idx]) for idx in ro_indices}
                     for idx, fut in fut_map.items():
                         res_str, err_str = fut.result()
@@ -2411,6 +2421,23 @@ class Agent:
                     )
                     if self.before_finish_hook:
                         self.journal("verifier_check", status="not_run", approved=None, reason=f"skipped on {s_exit}")
+                    # Never discard work with an empty/tool-only reply when settlement ends on a blocked or
+                    # write-only turn: grant one final tool-free (`tool_choice="none"`) text synthesis turn.
+                    if (
+                        s_exit in ("settlement_no_new_write", "settlement_max_turns")
+                        and not self._final_synthesis_turn
+                        and (not reply.strip() or bool(calls))
+                    ):
+                        self._settlement.active = False
+                        self._final_synthesis_turn = True
+                        settlement_synthesis_pending = True
+                        self.append_note(
+                            "[harness] Settlement has ended and all tools are now disabled. "
+                            "Write your complete final report, verified findings, answer, or handoff summary in plain text now."
+                        )
+                        self.save_transcript()
+                        self.save_meta()
+                        continue
                     return ("replied" if interactive else ("stopped_stuck_loop" if self._stuck_abort_reason else "done")), reply
                 continue
             # A reply cut off by the output limit is not the model's decision to stop: it gets another call.

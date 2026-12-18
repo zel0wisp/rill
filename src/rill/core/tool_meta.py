@@ -86,3 +86,6 @@ class ToolRegistry:
 
     def is_read_only(self, tool_name: str) -> bool:
         return bool(self.get(tool_name).read_only)
+
+    def consumes_budget(self, tool_name: str) -> bool:
+        return bool(self.get(tool_name).consumes_budget)

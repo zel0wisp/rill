@@ -313,3 +313,181 @@ def test_surface_map_circuit_breaker_and_budget_pool_unlimited_fallback(tmp_path
     assert pool.stats()["max_total_cost_usd"] is None
     assert pool.stats()["max_subagents"] == 6
 
+
+def test_settlement_no_new_write_triggers_tool_free_final_synthesis(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """When settlement exits on a blocked tool with empty reply, Agent must run one tool-free synthesis turn."""
+    from rill.runtime.agent import Agent
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    sess = tmp_path / "sess"
+    sess.mkdir()
+    (sess / "config.json").write_text(
+        json.dumps({
+            "model": "test-model",
+            "api_base": "http://127.0.0.1:9/v1",
+            "provider": "openai-chat",
+            "workdir": str(ws),
+            "max_turns": 3,
+            "settlement_enabled": True,
+            "settlement_max_turns": 2,
+            "settlement_scope": "task_deadline",
+            "status_line": False,
+        }),
+        encoding="utf-8",
+    )
+    (sess / "task.md").write_text("Find the bug", encoding="utf-8")
+    (sess / "prompt.md").write_text("Be concise.", encoding="utf-8")
+
+    ag = Agent(root=sess)
+    ag.start()
+    seen_synthesis_flags: list[bool] = []
+    call_no = {"n": 0}
+
+    def _fake_call_model() -> dict[str, Any]:
+        call_no["n"] += 1
+        seen_synthesis_flags.append(bool(ag._final_synthesis_turn))
+        if call_no["n"] <= 3:
+            # Turns 1-2 normal, Turn 3 enters settlement and tries blocked `bash` tool -> writes_in_turn=0
+            return {
+                "output": {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [{
+                        "id": f"call_{call_no['n']}",
+                        "type": "function",
+                        "function": {"name": "bash", "arguments": json.dumps({"command": "echo hi"})},
+                    }],
+                },
+                "usage": {"input_tokens": 50, "output_tokens": 10},
+                "status": "completed",
+                "model": "test-model",
+            }
+        # Turn 4: forced tool-free final synthesis turn must emit complete report
+        return {
+            "output": {"role": "assistant", "content": "FINAL VERIFIED REPORT: CWE-787 in foo.cpp:42"},
+            "usage": {"input_tokens": 60, "output_tokens": 20},
+            "status": "completed",
+            "model": "test-model",
+        }
+
+    monkeypatch.setattr(ag, "call_model", _fake_call_model)
+    monkeypatch.setattr(ag, "tool_bash", lambda args, k: "hi")
+
+    status, reply = ag.run_turn()
+    assert status == "done"
+    assert "FINAL VERIFIED REPORT: CWE-787" in reply
+    assert ag.last_stop_reason == "settlement_no_new_write"
+    assert seen_synthesis_flags == [False, False, False, True]
+
+
+def test_verify_claim_batch_mode_effort_and_skip_double_verifier(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Batch `verify_claim(claims=[...])` verifies multiple claims in one call, passes GLM low effort, and skips double before_finish."""
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    from rill.policies.verifier import (
+        IndependentRetester,
+        _retester_effort_params,
+        build_verify_claim_tool_handler,
+    )
+    from rill.profiles import resolve_profile
+    from rill.runner import RunSpec, _attach_modules
+    from rill.runtime.agent import Agent
+
+    # 1. Profile mode-awareness: ctf disables static verifier, audit enables it
+    ab_ctf, _ = resolve_profile("security", mode="ctf")
+    ab_aud, _ = resolve_profile("security", mode="audit")
+    assert ab_ctf.verifier is False
+    assert ab_aud.verifier is True
+
+    # 2. Low reasoning_effort mapping for GLM-5.3-flash
+    glm_eff = _retester_effort_params("glm-5.3-flash", "https://open.bigmodel.cn/api/paas/v4", is_anthropic=False, effort="low")
+    assert glm_eff.get("reasoning_effort") == "low"
+
+    # 3. Batch verify_claim with 0-token caller preload
+    ws = tmp_path / "repo"
+    ws.mkdir()
+    (ws / "a.cpp").write_text("void CopyA(char *d, char *s, int n) {\n    memcpy(d, s, n);\n}\n", encoding="utf-8")
+    (ws / "b.cpp").write_text("void Caller() { CopyA(x, y, z); }\nvoid CopyB(char *d, char *s, int n) {\n    memcpy(d, s, n);\n}\n", encoding="utf-8")
+    monkeypatch.setenv("FAKE_BATCH_KEY", "k")
+
+    captured: list[dict[str, Any]] = []
+
+    class _H(BaseHTTPRequestHandler):
+        def log_message(self, fmt: str, *args: Any) -> None:
+            return
+
+        def do_POST(self) -> None:  # noqa: N802
+            n = int(self.headers.get("Content-Length") or 0)
+            body = json.loads(self.rfile.read(n).decode("utf-8"))
+            captured.append(body)
+            payload = json.dumps({
+                "choices": [{
+                    "message": {
+                        "role": "assistant",
+                        "content": json.dumps({
+                            "results": [
+                                {"index": 0, "file_path": "a.cpp", "line": 2, "verdict": "confirmed", "confidence": "high", "evidence": ["a.cpp:2 unchecked memcpy"], "objections": [], "introducing_commit_ok": None},
+                                {"index": 1, "file_path": "b.cpp", "line": 3, "verdict": "confirmed", "confidence": "high", "evidence": ["b.cpp:3 unchecked memcpy"], "objections": [], "introducing_commit_ok": None},
+                            ]
+                        }),
+                    }
+                }],
+                "usage": {"prompt_tokens": 120, "completion_tokens": 60},
+            }).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+    srv = HTTPServer(("127.0.0.1", 0), _H)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        rt = IndependentRetester(ws, max_turns=3, timeout_s=30.0)
+        handler = build_verify_claim_tool_handler(
+            rt,
+            cfg_getter=lambda: {
+                "model": "glm-5.3-flash",
+                "api_base": f"http://127.0.0.1:{srv.server_address[1]}/v1",
+                "api_key_env": "FAKE_BATCH_KEY",
+                "provider": "openai-chat",
+            },
+        )
+        out = json.loads(handler({
+            "claims": [
+                {"file_path": "a.cpp", "line": 2, "cwe": "CWE-787", "claim": "Unbounded memcpy in CopyA"},
+                {"file_path": "b.cpp", "line": 3, "cwe": "CWE-787", "claim": "Unbounded memcpy in CopyB"},
+            ]
+        }, 1))
+        assert out["ok"] is True
+        assert out["batch"] is True
+        assert len(out["results"]) == 2
+        assert all(r["verdict"] == "confirmed" for r in out["results"])
+        assert rt.calls_run == 1 and rt.claims_checked == 2
+        assert captured[0].get("reasoning_effort") == "low"
+        # Cross-file reference to CopyA from b.cpp must be pre-loaded in Turn 1!
+        assert "Caller()" in captured[0]["messages"][1]["content"]
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    # 4. Double verification skipped when retester already ran
+    sess = tmp_path / "sess"
+    sess.mkdir()
+    (sess / "config.json").write_text(json.dumps({"workdir": str(ws)}), encoding="utf-8")
+    (sess / "task.md").write_text("Audit", encoding="utf-8")
+    ag = Agent(root=sess)
+    ab_aud_no_cov, _ = resolve_profile("security", mode="audit", overrides={"coverage_ledger": False})
+    spec = RunSpec(task="Audit", workdir=ws, session_dir=sess, mode="audit", profile="security", enable_extensions=False, features=ab_aud_no_cov)
+    mods = _attach_modules(ag, spec)
+    mods["retester"].calls_run = 1
+    mods["retester"].claims_checked = 2
+    called_legacy = {"n": 0}
+    monkeypatch.setattr(mods["verifier"], "before_finish", lambda a, r: called_legacy.__setitem__("n", called_legacy["n"] + 1) or "should not run")
+    assert ag.before_finish_hook is not None
+    assert ag.before_finish_hook(ag, "Final audit report") is None
+    assert called_legacy["n"] == 0
+
+
