@@ -199,3 +199,35 @@ def test_service_async_start_and_live_stop(tmp_path: Path, monkeypatch) -> None:
     assert final_rec is not None and final_rec.status == "stopped"
     ev_types = [e.type for e in svc.store.get_events(tid)]
     assert "task.stopped" in ev_types
+
+def test_task_state_retries_sharing_violations_without_swallowing_errors(tmp_path, monkeypatch):
+    from rill.core.fs import read_json_retry, read_json_strict
+
+    path = tmp_path / "task_state.json"
+    store = TaskLifecycleStore(path)
+    with pytest.raises(FileNotFoundError):
+        store.load()
+    path.write_text("{", encoding="utf-8")
+    with pytest.raises(json.JSONDecodeError):
+        store.load()
+
+    record = TaskRecord(task_id="run-001", kind="run", title="Report", objective="Write report",
+                        workdir=str(tmp_path), session_dir=str(tmp_path))
+    path.write_text(json.dumps(record.to_dict()), encoding="utf-8")
+    original = Path.read_text
+    failures = 2
+
+    def sometimes_busy(file, *args, **kwargs):
+        nonlocal failures
+        if file == path and failures:
+            failures -= 1
+            raise PermissionError("state temporarily busy")
+        return original(file, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", sometimes_busy)
+    assert store.load().task_id == record.task_id
+    assert failures == 0
+    failures = 2
+    with pytest.raises(PermissionError):
+        read_json_strict(path, timeout_s=0)
+    assert read_json_retry(path, timeout_s=0, default="fallback") == "fallback"

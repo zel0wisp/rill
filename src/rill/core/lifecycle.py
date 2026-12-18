@@ -120,7 +120,9 @@ class TaskLifecycleStore:
             return cls._path_locks[key]
 
     def _read(self) -> dict[str, Any]:
-        return json.loads(self.path.read_text(encoding="utf-8"))
+        from rill.core.fs import read_json_strict
+
+        return read_json_strict(self.path)
 
     def _write(self, data: dict[str, Any]) -> None:
         from rill.core.fs import write_json_atomic

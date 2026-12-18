@@ -46,18 +46,22 @@ def write_json_atomic(path: Path, data: Any, *, indent: int | None = 2) -> None:
         raise
 
 
-def read_json_retry(path: Path, *, default: Any = None, timeout_s: float = 2.0) -> Any:
-    """Read JSON with bounded retries on transient sharing errors."""
+def read_json_strict(path: Path, *, timeout_s: float = 2.0) -> Any:
+    """Retry transient sharing violations, preserving missing, corrupt and unreadable state errors."""
     p = Path(path)
     deadline = time.monotonic() + float(timeout_s)
     while True:
         try:
             return json.loads(p.read_text(encoding="utf-8"))
-        except FileNotFoundError:
-            return default
         except PermissionError:
             if time.monotonic() >= deadline:
-                return default
+                raise
             time.sleep(0.01)
-        except (OSError, json.JSONDecodeError, UnicodeDecodeError):
-            return default
+
+
+def read_json_retry(path: Path, *, default: Any = None, timeout_s: float = 2.0) -> Any:
+    """Return the caller's fallback when optional JSON stays unavailable."""
+    try:
+        return read_json_strict(path, timeout_s=timeout_s)
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+        return default
