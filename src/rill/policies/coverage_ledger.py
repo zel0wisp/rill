@@ -23,11 +23,23 @@ SOURCE_EXTENSIONS = {
     ".py", ".go", ".rs", ".java", ".kt", ".js", ".ts", ".ets",
     ".php", ".rb", ".cs", ".swift", ".m", ".mm",
 }
+HEADER_EXTENSIONS = {".h", ".hh", ".hpp", ".hxx"}
 SKIP_DIRS = {
     ".git", ".rill", ".freehand", ".venv", "venv", "node_modules",
     "__pycache__", "build", "dist", "out", "target", ".pytest_cache",
+    "test", "tests", "unittest", "fuzztest", "moduletest", "systemtest",
+    "mock", "mocks", "benchmark", "benchmarks", "third_party",
 }
 VALID_STATUSES = ("unseen", "skimmed", "deep", "verified_vuln", "verified_safe")
+
+
+def _is_test_path(rel_posix: str) -> bool:
+    low = rel_posix.lower()
+    parts = [p for p in low.split("/") if p]
+    if any(p in ("test", "tests", "unittest", "fuzztest", "moduletest", "systemtest", "mock", "mocks", "benchmark", "benchmarks") for p in parts[:-1]):
+        return True
+    base = parts[-1] if parts else low
+    return base.startswith("test_") or "_test." in base or "_unittest." in base or "_fuzz." in base
 
 
 class CoverageLedgerModule:
@@ -39,11 +51,13 @@ class CoverageLedgerModule:
         max_seed_files: int = 200,
         silent: bool = True,
         storage_dir: Path | None = None,
+        confirmed_count_fn: Any = None,
     ) -> None:
         self.workdir = Path(workdir).resolve()
         self.min_coverage_ratio = min_coverage_ratio
         self.max_seed_files = max_seed_files
         self.silent = silent
+        self.confirmed_count_fn = confirmed_count_fn
         self.rill_dir = Path(storage_dir) if storage_dir is not None else (self.workdir / ".rill")
         self.path = self.rill_dir / "coverage.json"
         self.rill_dir.mkdir(parents=True, exist_ok=True)
@@ -60,18 +74,33 @@ class CoverageLedgerModule:
             except (OSError, json.JSONDecodeError):
                 pass
 
-        found: list[Path] = []
+        impl_files: list[Path] = []
+        header_files: list[Path] = []
         for dirpath, dirnames, filenames in os.walk(self.workdir, followlinks=False):
-            dirnames[:] = sorted(d for d in dirnames if not d.startswith(".") and d not in SKIP_DIRS)
+            dirnames[:] = sorted(d for d in dirnames if not d.startswith(".") and d.lower() not in SKIP_DIRS)
             for fn in sorted(filenames):
                 p = Path(dirpath) / fn
-                if p.suffix.lower() not in SOURCE_EXTENSIONS:
+                ext = p.suffix.lower()
+                if ext not in SOURCE_EXTENSIONS:
                     continue
-                found.append(p)
-                if len(found) >= self.max_seed_files:
-                    break
-            if len(found) >= self.max_seed_files:
-                break
+                rel = p.relative_to(self.workdir).as_posix()
+                if _is_test_path(rel):
+                    continue
+                if ext in HEADER_EXTENSIONS:
+                    header_files.append(p)
+                else:
+                    impl_files.append(p)
+
+        # For small/medium codebases (<= 24 total production files), track every source + header file.
+        # For large codebases (> 24 files), prioritize implementation files over boilerplate headers so
+        # coverage tracking never wastes turns forcing reads of pure interface declarations.
+        total_prod = len(impl_files) + len(header_files)
+        if total_prod <= 24:
+            found = sorted([*impl_files, *header_files])[: self.max_seed_files]
+        else:
+            found = impl_files[: self.max_seed_files]
+            if len(found) < self.max_seed_files and len(impl_files) < 12:
+                found.extend(header_files[: self.max_seed_files - len(found)])
 
         for p in found:
             rel = p.relative_to(self.workdir).as_posix()
@@ -160,12 +189,25 @@ class CoverageLedgerModule:
 
     def before_finish(self, agent: Any, reply: str) -> str | None:
         self._reload_if_edited()
-        # Also mark any file explicitly referenced in the final reply as reviewed if already touched
         st = self.stats()
-        if st["total_files"] == 0:
+        total = int(st["total_files"])
+        if total == 0:
             return None
-        # For small codebases (<= 20 files), require 100% file inspection; otherwise min_coverage_ratio
-        target_ratio = 1.0 if st["total_files"] <= 20 else self.min_coverage_ratio
+        confirmed = 0
+        if callable(self.confirmed_count_fn):
+            try:
+                confirmed = int(self.confirmed_count_fn() or 0)
+            except Exception:
+                confirmed = 0
+        # Scale target coverage cleanly by codebase size so small/medium multi-bug suites stay at 100%,
+        # while large real-world repositories (e.g. 50-1000+ files) never waste turns reading boilerplate
+        # after already exploring the hot attack surface and confirming genuine vulnerabilities.
+        if total <= 24:
+            target_ratio = 1.0
+        elif total <= 60:
+            target_ratio = min(self.min_coverage_ratio, 0.30 if confirmed > 0 else 0.50)
+        else:
+            target_ratio = min(self.min_coverage_ratio, 0.20 if confirmed > 0 else 0.30)
         if st["coverage_ratio"] >= target_ratio:
             return None
         unseen = [k for k, v in self.files.items() if v.get("status") == "unseen"]

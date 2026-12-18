@@ -410,6 +410,7 @@ def _attach_modules(agent: Agent, spec: RunSpec) -> dict[str, Any]:
             workdir,
             min_coverage_ratio=ab.min_coverage_ratio,
             storage_dir=meta_dir,
+            confirmed_count_fn=lambda: int(getattr(modules.get("retester"), "confirmed_count", 0)),
         )
     if ab.stuck_guard:
         modules["stuck"] = StuckGuardModule(
@@ -667,6 +668,7 @@ def _run_local(spec: RunSpec, *, staged_skills: list[dict[str, str]] | None = No
             skill_index = SkillIndex(catalog)
             agent.register_tool(skill_tool_spec(), skill_index.handle, skill_tool_meta())
 
+    modules: dict[str, Any] = {}
     team_manager: TeamManager | None = None
     if spec.enable_team_tool:
         def _team_worker_runner(handle: TeammateHandle, wspec: dict[str, Any]) -> dict[str, Any]:
@@ -855,6 +857,22 @@ def _run_local(spec: RunSpec, *, staged_skills: list[dict[str, str]] | None = No
                 except Exception:
                     pass
 
+            cov_mod = modules.get("coverage")
+            if cov_mod is not None and handle.reply:
+                try:
+                    cov_mod._reload_if_edited()
+                    changed_cov = False
+                    rep_low = handle.reply
+                    for rel_p, meta_p in cov_mod.files.items():
+                        if meta_p.get("status") == "unseen" and (rel_p in rep_low or Path(rel_p).name in rep_low):
+                            meta_p["status"] = "skimmed"
+                            meta_p["touches"] = int(meta_p.get("touches", 0)) + 1
+                            changed_cov = True
+                    if changed_cov:
+                        cov_mod._save()
+                except Exception:
+                    pass
+
             if spec.event_bus is not None:
                 try:
                     spec.event_bus.emit(
@@ -882,7 +900,7 @@ def _run_local(spec: RunSpec, *, staged_skills: list[dict[str, str]] | None = No
             on_member_done=_on_team_member_done,
         )
         agent.register_tool(team_tool_spec(), build_team_tool_handler(team_manager), team_tool_meta())
-    modules = _attach_modules(agent, spec)
+    modules.update(_attach_modules(agent, spec))
     if spec.enable_extensions and spec.extensions_prompt:
         agent.extra_env["RILL_EXTENSIONS_PROMPT"] = spec.extensions_prompt
     prompt_text = _compose_prompt(spec, modules)
