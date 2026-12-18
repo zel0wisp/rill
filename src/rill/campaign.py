@@ -309,13 +309,21 @@ def _compose_wave_prompt(
     cost_label = "unlimited" if remaining_cost_usd is None else f"USD {remaining_cost_usd:.4f}"
     if cfg.require_acceptance:
         cycle = str(wave_num) if cfg.max_waves is None else f"{wave_num} of {cfg.max_waves}"
+        sec_ledger_note = ""
+        if cfg.profile == "security":
+            sec_ledger_note = (
+                f"\nPersistent audit ledger (`$RILL_LEDGER_FILE`): {ledger_snap['shards']} covered shards, "
+                f"{ledger_snap['verified']} verified, {ledger_snap['hypotheses']} hypotheses, "
+                f"{ledger_snap['refuted']} refuted. Cross-cycle scratch dir: `$RILL_CAMPAIGN_SCRATCH`."
+            )
         return (
             f"{goal_anchor or cfg.task}\n\n"
             f"Work cycle {cycle}. Remaining time {wall_label}, "
             f"remaining task budget {cost_label}. "
             "Work toward the approved objective. Respect its scope and ask for clarification when blocked. "
-            f"Include {CAMPAIGN_COMPLETE_MARKER} on its own line when the result is ready for review. "
-            "Otherwise summarize progress and remaining work for the next cycle.\n"
+            f"Only include {CAMPAIGN_COMPLETE_MARKER} on its own line when the full objective is genuinely complete and ready for review. "
+            f"If this cycle stops at a turn/time limit with work remaining, omit {CAMPAIGN_COMPLETE_MARKER} and summarize progress and remaining work so the next cycle continues."
+            f"{sec_ledger_note}\n"
             f"Previous handoff:\n{handoff_text[-12000:]}"
         )
     wave_cap_str = (
@@ -366,9 +374,7 @@ def run_campaign(cfg: CampaignConfig) -> dict[str, Any]:
     host_goal = meta_dir / "goal.json"
     state_file = meta_dir / "campaign_state.json"
     PersistentProjectLedger(host_ledger)
-    # The legacy delegate pool has its own defaults when there is no campaign ceiling.
-    pool_limits = {} if cfg.max_total_cost_usd is None else {"max_total_cost_usd": cfg.max_total_cost_usd}
-    SharedBudgetPool(host_budget, max_subagents=cfg.max_subagents_total, **pool_limits)
+    SharedBudgetPool(host_budget, max_subagents=cfg.max_subagents_total, max_total_cost_usd=cfg.max_total_cost_usd)
     goal_store = GoalStore(
         host_goal,
         objective=cfg.task,
@@ -480,10 +486,13 @@ def run_campaign(cfg: CampaignConfig) -> dict[str, Any]:
             prior_parent_cost_usd=total_parent_cost,
         )
 
-        is_final_deadline_wave = (
-            (remaining_wall is not None and remaining_wall <= cfg.wave_max_wall_s + 120)
-            or (cfg.max_waves is not None and wave_num >= cfg.max_waves)
+        has_more_waves = cfg.max_waves is None or wave_num < cfg.max_waves
+        has_turn_cap = cfg.wave_max_turns is not None and cfg.wave_max_turns > 0
+        wall_forces_final = (
+            remaining_wall is not None
+            and (remaining_wall <= 180 or (not has_turn_cap and remaining_wall <= cfg.wave_max_wall_s + 120))
         )
+        is_final_deadline_wave = (not has_more_waves) or wall_forces_final
         wave_settlement_scope = "task_deadline" if is_final_deadline_wave else "per_run_budget"
         wave_ab, _ = resolve_profile(
             cfg.profile,
@@ -493,7 +502,6 @@ def run_campaign(cfg: CampaignConfig) -> dict[str, Any]:
             max_total_cost_usd=cfg.max_total_cost_usd,
             overrides={
                 "coverage_ledger": False,
-                "surface_map": False,
                 "verifier": (cfg.enable_verifier if cfg.profile == "security" else False),
                 "context_pruner": (cfg.enable_context_pruner if cfg.profile == "security" else False),
                 "max_subagent_depth": 1,

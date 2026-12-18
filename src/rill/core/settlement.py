@@ -28,7 +28,9 @@ def build_settlement_prompt(reason: str, *, turns_remaining: int, detail: str = 
             f"[harness] settlement (per-run budget reached{extra}; up to {turns_remaining} wrap-up turns): "
             "this run/wave is ending, but the overall task may continue in a subsequent wave. "
             "New exploration and spawning are disabled. Persist any unrecorded findings, files, or state "
-            "to disk now, then provide a concise handoff summary. If you have nothing left to write, conclude immediately."
+            "to disk now, then provide a concise handoff summary. Do NOT emit [CAMPAIGN_COMPLETE] unless "
+            "the overall objective is genuinely finished; omitting it lets the next wave continue. "
+            "If you have nothing left to write, conclude immediately."
         )
     if reason == "stuck_circuit_breaker":
         return (

@@ -35,15 +35,17 @@ class SharedBudgetPool:
         path: Path,
         *,
         max_subagents: int = 10,
-        max_total_cost_usd: float = 0.50,
+        max_total_cost_usd: float | None = 0.50,
     ) -> None:
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._default_max_subagents = int(max_subagents)
+        self._default_max_cost_usd = max_total_cost_usd
         with self._lock:
             if not self.path.exists():
                 self._write({
-                    "max_subagents": max_subagents,
-                    "max_total_cost_usd": max_total_cost_usd,
+                    "max_subagents": self._default_max_subagents,
+                    "max_total_cost_usd": self._default_max_cost_usd,
                     "spawned": 0,
                     "spent_usd": 0.0,
                     "history": [],
@@ -53,7 +55,13 @@ class SharedBudgetPool:
         try:
             return json.loads(self.path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
-            return {"max_subagents": 10, "max_total_cost_usd": 0.50, "spawned": 0, "spent_usd": 0.0, "history": []}
+            return {
+                "max_subagents": self._default_max_subagents,
+                "max_total_cost_usd": self._default_max_cost_usd,
+                "spawned": 0,
+                "spent_usd": 0.0,
+                "history": [],
+            }
 
     def _write(self, data: dict[str, Any]) -> None:
         tmp = self.path.with_name(f"{self.path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
@@ -65,8 +73,9 @@ class SharedBudgetPool:
             d = self._read()
             if int(d.get("spawned", 0)) >= int(d.get("max_subagents", 10)):
                 return False, f"subagent limit reached ({d['spawned']}/{d['max_subagents']})", 0
-            if float(d.get("spent_usd", 0.0)) >= float(d.get("max_total_cost_usd", 0.50)):
-                return False, f"global cost budget reached (${d['spent_usd']:.4f}/${d['max_total_cost_usd']:.4f})", 0
+            cap = d.get("max_total_cost_usd")
+            if cap is not None and float(d.get("spent_usd", 0.0)) >= float(cap):
+                return False, f"global cost budget reached (${d['spent_usd']:.4f}/${float(cap):.4f})", 0
             d["spawned"] = int(d.get("spawned", 0)) + 1
             seq = d["spawned"]
             d.setdefault("history", []).append({"seq": seq, "slug": slug, "started_at": round(time.time(), 3)})
@@ -427,7 +436,7 @@ class SubAgentCoordinatorModule:
         provider_preset: str,
         model: str,
         max_subagents: int = 8,
-        max_total_cost_usd: float = 0.40,
+        max_total_cost_usd: float | None = 0.40,
         max_depth: int = 1,
         max_concurrency: int = 3,
         budget_path: Path | None = None,
@@ -464,6 +473,8 @@ class SubAgentCoordinatorModule:
 
     def prompt_addon(self) -> str:
         st = self.budget.stats()
+        cap = st.get("max_total_cost_usd")
+        cap_label = "unlimited" if cap is None else f"${float(cap):.2f}"
         return (
             "\n\nAudit toolkit & emergent sub-agents (`python -m rill.packs.security.tools`): "
             "On any large codebase (40+ source files), prefer these 1-line commands over manual `find`/`du`/`grep -r` "
@@ -473,8 +484,34 @@ class SubAgentCoordinatorModule:
             "- `python -m rill.packs.security.tools verify <dir> --top 3` (or `--target path/file.cpp:123`) — Tier-2 skeptical verification + `git blame`.\n"
             "- `python -m rill.packs.security.tools callers <dir> <symbol>` — 0-token cross-file definitions, callers & nearby guards.\n"
             "- `python -m rill.packs.security.tools ledger` — inspect accumulated findings in `$RILL_LEDGER_FILE`.\n"
-            f"Governance: max {st['max_subagents']} sub-agents, shared cost cap ${st['max_total_cost_usd']:.2f}. "
+            f"Governance: max {st['max_subagents']} sub-agents, shared cost cap {cap_label}. "
             "Run `scan`/`verify` in the foreground (never `nohup`/`&`) and omit `timeout_s` (a 300s sub-agent timeout is applied automatically; "
             "if a batch ever times out, run `python -m rill.packs.security.tools ledger` to harvest completed sub-agent results). "
             "Custom batches are also available via `python -m rill.packs.security.subagent_cli --batch -`. Skip sub-agents on small tasks."
+        )
+
+
+class ReadOnlySecurityToolsModule:
+    """Exposes 0-token static security tools (`map`, `callers`, `ledger`) when native `team` owns delegation."""
+
+    def __init__(self, session_dir: Path, *, ledger_path: Path | None = None) -> None:
+        self.session_dir = Path(session_dir).resolve()
+        self.meta_dir = self.session_dir / "rill_meta"
+        self.meta_dir.mkdir(parents=True, exist_ok=True)
+        self.ledger_path = Path(ledger_path).resolve() if ledger_path else (self.meta_dir / "ledger.json")
+        self.ledger = PersistentProjectLedger(self.ledger_path)
+
+    def env_vars(self) -> dict[str, str]:
+        return {
+            "RILL_META_DIR": str(self.meta_dir),
+            "RILL_LEDGER_FILE": str(self.ledger_path),
+        }
+
+    def prompt_addon(self) -> str:
+        return (
+            "\n\nStatic security analysis toolkit (`python -m rill.packs.security.tools`): "
+            "Use these 0-token deterministic commands instead of blind `find`/`grep -r` (delegate parallel work via the native `team` tool):\n"
+            "- `python -m rill.packs.security.tools map <dir>` — 0-token attack-surface radar, hotspot files & shard IDs (S01..).\n"
+            "- `python -m rill.packs.security.tools callers <dir> <symbol>` — 0-token cross-file definitions, callers & nearby guards.\n"
+            "- `python -m rill.packs.security.tools ledger` — inspect accumulated findings in `$RILL_LEDGER_FILE`."
         )

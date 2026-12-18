@@ -23,7 +23,7 @@ from rill.core.budget import BudgetLedger
 from rill.core.goal import GoalStore, build_goal_tool_handler, goal_tool_meta, goal_tool_spec
 from rill.core.outcome import AcceptanceCheck, RunOutcome, evaluate_deliverables
 from rill.core.team import TeamManager, TeammateHandle, build_team_tool_handler, team_tool_meta, team_tool_spec
-from rill.packs.security import SubAgentCoordinatorModule, SurfaceMapModule
+from rill.packs.security import ReadOnlySecurityToolsModule, SubAgentCoordinatorModule, SurfaceMapModule
 from rill.policies import (
     CognitiveStateModule,
     CoverageLedgerModule,
@@ -310,6 +310,8 @@ def _compose_prompt(spec: RunSpec, modules: dict[str, Any]) -> str:
         base += modules["surface_map"].prompt_addon()
     if "subagent" in modules:
         base += modules["subagent"].prompt_addon()
+    elif "security_ro_tools" in modules:
+        base += modules["security_ro_tools"].prompt_addon()
     if spec.memory_path is not None:
         base += (
             "\n\nRevisable project memory is available at `$RILL_MEMORY_FILE`. "
@@ -424,14 +426,14 @@ def _attach_modules(agent: Agent, spec: RunSpec) -> dict[str, Any]:
         modules["surface_map"] = smap_mod
         agent.extra_env.update(smap_mod.env_vars())
     if ab.enable_subagent and not spec.enable_team_tool:
-        # Single-entry rule: when native `team` tool is enabled, do NOT expose duplicate CLI subagent instructions
+        # Single-entry rule: when native `team` tool is enabled, do NOT expose duplicate CLI subagent spawning
         resolved = _resolve_provider_bundle(spec)
         sub_mod = SubAgentCoordinatorModule(
             agent.h,
             provider_preset=resolved.alias,
             model=resolved.model,
             max_subagents=ab.max_subagents,
-            **({} if ab.max_total_cost_usd is None else {"max_total_cost_usd": ab.max_total_cost_usd}),
+            max_total_cost_usd=ab.max_total_cost_usd,
             max_depth=ab.max_subagent_depth,
             max_concurrency=ab.max_subagent_concurrency,
             budget_path=spec.shared_budget_path,
@@ -439,6 +441,11 @@ def _attach_modules(agent: Agent, spec: RunSpec) -> dict[str, Any]:
         )
         modules["subagent"] = sub_mod
         agent.extra_env.update(sub_mod.env_vars())
+    elif spec.enable_team_tool and (spec.profile == "security" or ab.surface_map):
+        # Preserve 0-token read-only static security tools (`map`, `callers`, `ledger`) without duplicating spawning
+        ro_mod = ReadOnlySecurityToolsModule(agent.h, ledger_path=spec.shared_ledger_path)
+        modules["security_ro_tools"] = ro_mod
+        agent.extra_env.update(ro_mod.env_vars())
 
     # Mount security bash hooks whenever security pack/profile is active, even under native `team` tool!
     if spec.profile == "security" or ab.enable_subagent or ab.surface_map:
