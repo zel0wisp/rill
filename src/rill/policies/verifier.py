@@ -887,6 +887,7 @@ class IndependentRetester:
         self.budget_ledger = budget_ledger
         self.calls_run: int = 0
         self.claims_checked: int = 0
+        self.confirmed_count: int = 0
         self._accountant = IndependentVerifierModule(
             self.workdir,
             model=model,
@@ -1113,6 +1114,7 @@ class IndependentRetester:
                     _extract_retester_batch_verdict(reasoning_fb, batch_count) if reasoning_fb else None
                 )
                 if batch_parsed is not None:
+                    self.confirmed_count += sum(1 for item in batch_parsed if item.get("verdict") == "confirmed")
                     return {
                         "status": "batch_completed",
                         "batch": True,
@@ -1126,6 +1128,8 @@ class IndependentRetester:
                 parsed = _extract_retester_verdict(content) or (_extract_retester_verdict(reasoning_fb) if reasoning_fb else None)
                 if parsed is not None:
                     v = parsed["verdict"]
+                    if v == "confirmed":
+                        self.confirmed_count += 1
                     return {
                         "status": v,
                         "verdict": v,

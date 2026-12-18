@@ -530,4 +530,45 @@ def test_iter2_batch_blackboard_radar_paths_and_tier_router(tmp_path: Path) -> N
     assert ov2 == {"reasoning_effort": "medium"}
 
 
+def test_iter3_coverage_ledger_skips_tests_and_scales_for_large_repos(tmp_path: Path) -> None:
+    """CoverageLedger skips test/fuzz dirs, keeps 100% gate for <=24 files, and scales cleanly for large repos."""
+    from rill.policies.coverage_ledger import CoverageLedgerModule
+
+    # 1. Small repo (<=24 files) skips tests and enforces 100% even if confirmed > 0
+    small = tmp_path / "small"
+    (small / "src").mkdir(parents=True)
+    (small / "test" / "unittest").mkdir(parents=True)
+    (small / "src" / "a.cpp").write_text("int a() { return 1; }\n", encoding="utf-8")
+    (small / "src" / "a.h").write_text("int a();\n", encoding="utf-8")
+    (small / "test" / "unittest" / "a_test.cpp").write_text("void test() {}\n", encoding="utf-8")
+    cov_s = CoverageLedgerModule(small, storage_dir=tmp_path / "s_meta", confirmed_count_fn=lambda: 1)
+    assert set(cov_s.files.keys()) == {"src/a.cpp", "src/a.h"}
+    cov_s.mark("src/a.cpp", "skimmed")
+    assert cov_s.before_finish(None, "report") is not None  # 1/2 < 100%
+    cov_s.mark("src/a.h", "skimmed")
+    assert cov_s.before_finish(None, "report") is None  # 2/2 == 100%
+
+    # 2. Large repo (>24 files) prioritizes impl files over headers and unlocks early when confirmed > 0
+    large = tmp_path / "large"
+    (large / "src").mkdir(parents=True)
+    (large / "include").mkdir(parents=True)
+    (large / "fuzztest").mkdir(parents=True)
+    for i in range(40):
+        (large / "src" / f"mod_{i:02d}.cpp").write_text("void f() {}\n", encoding="utf-8")
+        (large / "include" / f"mod_{i:02d}.h").write_text("void f();\n", encoding="utf-8")
+    (large / "fuzztest" / "fuzzer.cpp").write_text("void fuzz() {}\n", encoding="utf-8")
+
+    confirmed = {"n": 0}
+    cov_l = CoverageLedgerModule(large, storage_dir=tmp_path / "l_meta", confirmed_count_fn=lambda: confirmed["n"])
+    assert len(cov_l.files) == 40
+    assert all(k.endswith(".cpp") and k.startswith("src/") for k in cov_l.files)
+    # 13/40 = 32.5%: blocked when 0 confirmed (<50%), allowed once retester confirms a finding (>=30%)
+    for i in range(13):
+        cov_l.mark(f"src/mod_{i:02d}.cpp", "skimmed")
+    assert cov_l.before_finish(None, "report") is not None
+    confirmed["n"] = 1
+    assert cov_l.before_finish(None, "report") is None
+
+
+
 
