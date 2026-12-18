@@ -92,15 +92,39 @@ def build_surface_map(
     focus_subdir: str | None = None,
     max_shard_files: int = 16,
     max_shards: int = 16,
+    max_file_bytes: int = 512_000,
+    max_files_scanned: int = 4000,
+    max_scan_s: float = 10.0,
 ) -> dict[str, Any]:
-    """Deterministically map and shard auditable attack surfaces of a codebase (0 LLM tokens)."""
+    """Deterministically map and shard auditable attack surfaces of a codebase (0 LLM tokens).
+
+    Bounded by `max_file_bytes`, `max_files_scanned`, and `max_scan_s` so pointing at a huge
+    multi-GB monorepo never blocks startup or causes OOM.
+    """
     repo_root = Path(repo_root).resolve()
     scan_root = (repo_root / focus_subdir).resolve() if focus_subdir else repo_root
     if not scan_root.is_dir():
         scan_root = repo_root
 
+    t0 = time.monotonic()
     scored_files: list[dict[str, Any]] = []
+    skipped_large_files = 0
+    truncated = False
+    truncation_reason = ""
+    top_dirs: list[str] = []
+    try:
+        top_dirs = sorted(
+            d.name for d in scan_root.iterdir()
+            if d.is_dir() and not d.name.startswith(".") and d.name.lower() not in SKIP_DIR_NAMES
+        )[:25]
+    except OSError:
+        top_dirs = []
+
     for dirpath, dirnames, filenames in os.walk(scan_root, followlinks=False):
+        if max_scan_s > 0 and (time.monotonic() - t0) >= max_scan_s:
+            truncated = True
+            truncation_reason = f"scan time cap reached ({max_scan_s:.1f}s)"
+            break
         # Prune skipped/hidden/test directories in-place so .git/objects, build/, node_modules/ are never walked
         dirnames[:] = sorted(
             d for d in dirnames
@@ -110,6 +134,10 @@ def build_surface_map(
             and not d.lower().endswith("tests")
         )
         for fn in sorted(filenames):
+            if max_files_scanned > 0 and len(scored_files) >= max_files_scanned:
+                truncated = True
+                truncation_reason = f"file scan cap reached ({max_files_scanned} files)"
+                break
             p = Path(dirpath) / fn
             if p.suffix.lower() not in SOURCE_EXTS:
                 continue
@@ -120,6 +148,9 @@ def build_surface_map(
             if _is_skipped_path(rel_parts):
                 continue
             try:
+                if max_file_bytes > 0 and p.stat().st_size > max_file_bytes:
+                    skipped_large_files += 1
+                    continue
                 raw = p.read_text(encoding="utf-8", errors="ignore")
             except OSError:
                 continue
@@ -148,6 +179,8 @@ def build_surface_map(
                 "score": score,
                 "signals": hits,
             })
+        if truncated:
+            break
 
     # Group by directory, splitting large directories into chunks of <= max_shard_files
     by_dir: dict[str, list[dict[str, Any]]] = defaultdict(list)
@@ -189,6 +222,10 @@ def build_surface_map(
         "repo_root": str(repo_root),
         "focus_subdir": focus_subdir,
         "total_auditable_files": len(scored_files),
+        "skipped_large_files": skipped_large_files,
+        "truncated": truncated,
+        "truncation_reason": truncation_reason,
+        "top_dirs": top_dirs,
         "total_shards": len(raw_shards),
         "top_shards": shards,
         "top_hot_files": scored_files[:20],
@@ -199,10 +236,15 @@ def render_compact_radar(surface_map: dict[str, Any], *, max_shards_shown: int =
     """Render a compact (<450 token) attack-surface radar summary for Turn 1 context."""
     total_files = surface_map.get("total_auditable_files", 0)
     shards = surface_map.get("top_shards") or []
+    trunc_note = ""
+    if surface_map.get("truncated"):
+        trunc_note = f" [partial: {surface_map.get('truncation_reason', 'cap reached')}; focus a subdir via `tools map <subdir>`]"
     lines = [
         f"Static Attack-Surface Radar (0-token pre-scan: {total_files} non-test source files, "
-        f"{surface_map.get('total_shards', 0)} shards):"
+        f"{surface_map.get('total_shards', 0)} shards{trunc_note}):"
     ]
+    if surface_map.get("truncated") and surface_map.get("top_dirs"):
+        lines.append("  Top subdirs: " + ", ".join(surface_map["top_dirs"][:12]))
     for sh in shards[:max_shards_shown]:
         sigs = ",".join(f"{k}={v}" for k, v in sorted((sh.get("signals") or {}).items()))
         sample = ", ".join(Path(f).name for f in (sh.get("top_files") or [])[:4])

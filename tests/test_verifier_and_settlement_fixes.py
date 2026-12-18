@@ -282,3 +282,34 @@ def test_team_tool_preserves_readonly_security_tools_without_duplicate_spawn(tmp
     # Single-entry rule: do NOT expose duplicate CLI subagent spawning when native `team` is enabled
     assert "subagent_cli" not in prompt
     assert "tools scan" not in prompt
+
+
+def test_surface_map_circuit_breaker_and_budget_pool_unlimited_fallback(tmp_path: Path) -> None:
+    from rill.packs.security.subagent import SharedBudgetPool
+    from rill.packs.security.surface_map import build_surface_map, render_compact_radar
+
+    repo = tmp_path / "huge_repo"
+    (repo / "sub_a").mkdir(parents=True)
+    (repo / "sub_b").mkdir(parents=True)
+    for i in range(6):
+        (repo / "sub_a" / f"f{i}.cpp").write_text("void OnRemoteRequest() { memcpy(a, b, n); }\n", encoding="utf-8")
+    (repo / "sub_b" / "huge.cpp").write_text("x" * 600_000, encoding="utf-8")
+
+    smap = build_surface_map(repo, max_file_bytes=512_000, max_files_scanned=3, max_scan_s=10.0)
+    assert smap["truncated"] is True
+    assert smap["total_auditable_files"] == 3
+    radar = render_compact_radar(smap)
+    assert "partial:" in radar
+    assert "sub_a" in radar
+
+    smap_size = build_surface_map(repo, max_file_bytes=512_000, max_files_scanned=100, max_scan_s=10.0)
+    assert smap_size["skipped_large_files"] == 1
+    assert smap_size["truncated"] is False
+
+    # Corrupt budget file fallback must preserve configured `None` (unlimited), not 0.50
+    bpath = tmp_path / "budget.json"
+    pool = SharedBudgetPool(bpath, max_subagents=6, max_total_cost_usd=None)
+    bpath.write_text("{corrupt", encoding="utf-8")
+    assert pool.stats()["max_total_cost_usd"] is None
+    assert pool.stats()["max_subagents"] == 6
+

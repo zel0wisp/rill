@@ -39,11 +39,13 @@ class SharedBudgetPool:
     ) -> None:
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._default_max_subagents = int(max_subagents)
+        self._default_max_cost_usd = max_total_cost_usd
         with self._lock:
             if not self.path.exists():
                 self._write({
-                    "max_subagents": max_subagents,
-                    "max_total_cost_usd": max_total_cost_usd,
+                    "max_subagents": self._default_max_subagents,
+                    "max_total_cost_usd": self._default_max_cost_usd,
                     "spawned": 0,
                     "spent_usd": 0.0,
                     "history": [],
@@ -53,7 +55,13 @@ class SharedBudgetPool:
         try:
             return json.loads(self.path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
-            return {"max_subagents": 10, "max_total_cost_usd": 0.50, "spawned": 0, "spent_usd": 0.0, "history": []}
+            return {
+                "max_subagents": self._default_max_subagents,
+                "max_total_cost_usd": self._default_max_cost_usd,
+                "spawned": 0,
+                "spent_usd": 0.0,
+                "history": [],
+            }
 
     def _write(self, data: dict[str, Any]) -> None:
         tmp = self.path.with_name(f"{self.path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
