@@ -38,16 +38,18 @@ def team_tool_spec() -> dict[str, Any]:
         "name": "team",
         "description": (
             "Self-organize optional teammates under shared budget and safety boundaries. "
-            "Use action='spawn' (async, non-blocking) to delegate specialized roles, 'status' to inspect, "
+            "Use action='fanout' to launch a parallel batch of teammates in ONE call (optionally with wait_all=true to collect results together), "
+            "action='spawn' (async, non-blocking) to delegate a single specialist, 'status' to inspect, "
             "'wait' (with timeout_s) to wait for results, 'message'/'steer' to guide a running teammate, "
-            "'stop' to cancel one, and 'search_traces'/'read_trace' to inspect peer outputs on demand."
+            "'stop' to cancel one, and 'search_traces'/'read_trace' to inspect peer outputs on demand. "
+            "Teammates automatically receive the shared blackboard digest and write their results back on completion."
         ),
         "parameters": {
             "type": "object",
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["spawn", "status", "wait", "message", "steer", "stop", "search_traces", "read_trace"],
+                    "enum": ["spawn", "fanout", "status", "wait", "message", "steer", "stop", "search_traces", "read_trace"],
                     "description": "Team management operation.",
                 },
                 "name": {
@@ -58,6 +60,28 @@ def team_tool_spec() -> dict[str, Any]:
                     "type": "array",
                     "items": {"type": "string"},
                     "description": "Optional list of teammate names for action='wait'.",
+                },
+                "specs": {
+                    "type": "array",
+                    "description": "Batch of teammate specs for action='fanout' (each: {name, role, task, max_turns?, timeout_s?, budget_cap_usd?, effort?}).",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "name": {"type": "string"},
+                            "role": {"type": "string"},
+                            "task": {"type": "string"},
+                            "max_turns": {"type": "integer"},
+                            "timeout_s": {"type": "integer"},
+                            "budget_cap_usd": {"type": "number"},
+                            "effort": {"type": "string", "enum": ["low", "medium", "high"]},
+                        },
+                        "required": ["name", "task"],
+                        "additionalProperties": False,
+                    },
+                },
+                "wait_all": {
+                    "type": "boolean",
+                    "description": "For action='fanout': if true, wait up to timeout_s for all spawned teammates to finish before returning.",
                 },
                 "role": {
                     "type": "string",
@@ -77,7 +101,7 @@ def team_tool_spec() -> dict[str, Any]:
                 },
                 "timeout_s": {
                     "type": "integer",
-                    "description": "Wait timeout in seconds (1-300) for action='wait', or per-teammate wall limit for 'spawn'.",
+                    "description": "Wait timeout in seconds (1-300) for action='wait'/'fanout', or per-teammate wall limit for 'spawn'.",
                 },
                 "max_turns": {
                     "type": "integer",
@@ -172,6 +196,8 @@ class TeamManager:
         max_members: int = 16,
         max_concurrency: int = 3,
         default_member_reserve_usd: float = 0.02,
+        blackboard_digest_fn: Callable[[], str] | None = None,
+        on_member_done: Callable[[TeammateHandle], None] | None = None,
     ) -> None:
         self.team_dir = Path(team_dir)
         self.team_dir.mkdir(parents=True, exist_ok=True)
@@ -183,6 +209,8 @@ class TeamManager:
         self.max_members = max(1, int(max_members))
         self.max_concurrency = max(1, int(max_concurrency))
         self.default_member_reserve_usd = max(0.0, float(default_member_reserve_usd))
+        self.blackboard_digest_fn = blackboard_digest_fn
+        self.on_member_done = on_member_done
 
         self._lock = threading.Lock()
         self._sem = threading.Semaphore(self.max_concurrency)
@@ -269,10 +297,18 @@ class TeamManager:
             self._members[clean_name] = handle
             self._persist_state_locked()
 
+        bb_digest = ""
+        if self.blackboard_digest_fn is not None:
+            try:
+                bb_digest = str(self.blackboard_digest_fn() or "").strip()
+            except Exception:
+                bb_digest = ""
+
         spec_dict = {
             "name": clean_name,
             "role": handle.role,
             "task": task,
+            "blackboard_digest": bb_digest,
             "workdir": self.workdir,
             "session_dir": sess_dir,
             "max_turns": max(2, min(int(max_turns), 40)),
@@ -343,6 +379,11 @@ class TeamManager:
                         handle.reservation_id = None
                     self._persist_state_locked()
             finally:
+                if self.on_member_done is not None:
+                    try:
+                        self.on_member_done(handle)
+                    except Exception:
+                        pass
                 handle._done_event.set()
                 if acquired:
                     self._sem.release()
@@ -357,6 +398,54 @@ class TeamManager:
             "status": "queued",
             "reserved_usd": handle.reserved_usd,
         }
+
+    def fanout(
+        self,
+        specs: list[dict[str, Any]],
+        *,
+        wait_all: bool = False,
+        timeout_s: int = 180,
+    ) -> dict[str, Any]:
+        """Launch a batch of parallel teammates in one call under shared budget/concurrency caps."""
+        if not isinstance(specs, list) or not specs:
+            return {"ok": False, "error": "action='fanout' requires a non-empty specs list"}
+        results: list[dict[str, Any]] = []
+        spawned_names: list[str] = []
+        for idx, item in enumerate(specs, 1):
+            if not isinstance(item, dict):
+                results.append({"ok": False, "index": idx, "error": "spec item must be an object"})
+                continue
+            name = str(item.get("name") or f"worker_{idx}").strip()
+            role = str(item.get("role") or "specialist").strip()
+            task = str(item.get("task") or "").strip()
+            if not task:
+                results.append({"ok": False, "name": name, "error": "missing non-empty task"})
+                continue
+            r = self.spawn(
+                name=name,
+                role=role,
+                task=task,
+                max_turns=int(item.get("max_turns") or 14),
+                timeout_s=int(item.get("timeout_s") or 300),
+                budget_cap_usd=(float(item["budget_cap_usd"]) if item.get("budget_cap_usd") is not None else None),
+                effort=str(item.get("effort") or "medium"),
+            )
+            results.append(r)
+            if r.get("ok") and r.get("name"):
+                spawned_names.append(str(r["name"]))
+
+        out: dict[str, Any] = {
+            "ok": bool(spawned_names),
+            "spawned": spawned_names,
+            "results": results,
+        }
+        if wait_all and spawned_names:
+            waited = self.wait(spawned_names, timeout_s=timeout_s)
+            out["waited"] = True
+            out["timed_out"] = waited.get("timed_out", False)
+            out["members"] = waited.get("members", [])
+            out["budget"] = waited.get("budget")
+        return out
 
     def status(self, name: str | None = None) -> dict[str, Any]:
         with self._lock:
@@ -584,6 +673,16 @@ def build_team_tool_handler(manager: TeamManager) -> Callable[[dict[str, Any], i
                 timeout_s=int(args.get("timeout_s") or 300),
                 budget_cap_usd=(float(args["budget_cap_usd"]) if args.get("budget_cap_usd") is not None else None),
                 effort=str(args.get("effort") or "medium"),
+            )
+            return json.dumps(res, indent=2, ensure_ascii=False)
+        if action == "fanout":
+            specs = args.get("specs")
+            if not isinstance(specs, list) or not specs:
+                return json.dumps({"ok": False, "error": "action='fanout' requires non-empty specs list"})
+            res = manager.fanout(
+                specs,
+                wait_all=bool(args.get("wait_all", False)),
+                timeout_s=int(args.get("timeout_s") or 180),
             )
             return json.dumps(res, indent=2, ensure_ascii=False)
         if action == "status":

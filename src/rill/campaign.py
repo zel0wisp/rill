@@ -29,6 +29,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 from rill.core.goal import GoalConstraint, GoalCriterion, GoalStore, _criterion_definition
+from rill.core.graph_memory import ExplorationGraphStore
 from rill.core.outcome import AcceptanceCheck, RunOutcome, evaluate_deliverables
 from rill.packs.security.subagent import PersistentProjectLedger, SharedBudgetPool
 from rill.profiles import resolve_profile
@@ -304,9 +305,11 @@ def _compose_wave_prompt(
     remaining_wall_s: float | None,
     remaining_cost_usd: float | None,
     goal_anchor: str = "",
+    blackboard_digest: str = "",
 ) -> str:
     wall_label = "unlimited" if remaining_wall_s is None else f"{remaining_wall_s:.0f}s"
     cost_label = "unlimited" if remaining_cost_usd is None else f"USD {remaining_cost_usd:.4f}"
+    bb_block = ("\n\n" + blackboard_digest.strip()) if blackboard_digest.strip() else ""
     if cfg.require_acceptance:
         cycle = str(wave_num) if cfg.max_waves is None else f"{wave_num} of {cfg.max_waves}"
         sec_ledger_note = ""
@@ -323,7 +326,7 @@ def _compose_wave_prompt(
             "Work toward the approved objective. Respect its scope and ask for clarification when blocked. "
             f"Only include {CAMPAIGN_COMPLETE_MARKER} on its own line when the full objective is genuinely complete and ready for review. "
             f"If this cycle stops at a turn/time limit with work remaining, omit {CAMPAIGN_COMPLETE_MARKER} and summarize progress and remaining work so the next cycle continues."
-            f"{sec_ledger_note}\n"
+            f"{sec_ledger_note}{bb_block}\n"
             f"Previous handoff:\n{handoff_text[-12000:]}"
         )
     wave_cap_str = (
@@ -336,7 +339,7 @@ def _compose_wave_prompt(
         f"[Campaign Environment | Wave {wave_num} | Wave cap: {wave_cap_str} | "
         f"Remaining total budget: {wall_label}, {cost_label}]\n"
         "You have full autonomy over how you plan, audit, spawn sub-agents, verify, and pace this campaign. "
-        "Your persistent project ledger (`$RILL_LEDGER_FILE`, inspect via `python3 -m rill.packs.security.tools ledger`) and persistent "
+        "Your persistent shared blackboard (`blackboard` tool), project ledger (`$RILL_LEDGER_FILE`, inspect via `python3 -m rill.packs.security.tools ledger`), and persistent "
         "cross-wave scratch directory (`$RILL_CAMPAIGN_SCRATCH`) survive across waves (note: container `/tmp` is wiped between waves). "
         f"Current ledger: {ledger_snap['shards']} covered shards, {ledger_snap['verified']} verified, "
         f"{ledger_snap['hypotheses']} hypotheses, {ledger_snap['refuted']} refuted.\n"
@@ -348,11 +351,12 @@ def _compose_wave_prompt(
     )
     anchor_block = ("\n\n" + goal_anchor.strip()) if goal_anchor.strip() else ""
     if wave_num == 1 or not handoff_text.strip():
-        return cfg.task.rstrip() + anchor_block + env_block
+        return cfg.task.rstrip() + anchor_block + env_block + bb_block
     return (
         cfg.task.rstrip()
         + anchor_block
         + env_block
+        + bb_block
         + "\n\n[Previous Wave Handoff Summary]\n"
         + handoff_text.strip()[:3500]
     )
@@ -372,9 +376,12 @@ def run_campaign(cfg: CampaignConfig) -> dict[str, Any]:
     host_ledger = meta_dir / "ledger.json"
     host_budget = meta_dir / "budget.json"
     host_goal = meta_dir / "goal.json"
+    host_blackboard = meta_dir / "blackboard.json"
+    host_surface_map = meta_dir / "surface_map.json"
     state_file = meta_dir / "campaign_state.json"
     PersistentProjectLedger(host_ledger)
     SharedBudgetPool(host_budget, max_subagents=cfg.max_subagents_total, max_total_cost_usd=cfg.max_total_cost_usd)
+    blackboard_store = ExplorationGraphStore(host_blackboard)
     goal_store = GoalStore(
         host_goal,
         objective=cfg.task,
@@ -437,6 +444,11 @@ def run_campaign(cfg: CampaignConfig) -> dict[str, Any]:
             break
 
         before_snap = _ledger_snapshot(host_ledger)
+        if wave_num > 1:
+            blackboard_store.advance_round()
+            blackboard_store.maintain_and_fold(min_cold_rounds=2, min_block_size=2)
+        bb_before_nodes = int(blackboard_store.summary().get("total_nodes") or 0)
+        bb_digest = blackboard_store.render_blackboard_digest(max_chars=2400)
         if cfg.event_bus is not None:
             cfg.event_bus.emit("wave.started", actor="system", payload={
                 "wave": wave_num, "remaining_cost_usd": None if remaining_cost is None else round(remaining_cost, 6),
@@ -460,6 +472,7 @@ def run_campaign(cfg: CampaignConfig) -> dict[str, Any]:
             remaining_wall_s=remaining_wall,
             remaining_cost_usd=remaining_cost,
             goal_anchor=(goal_store.render_prompt_anchor() if use_anchor else ""),
+            blackboard_digest=bb_digest,
         )
 
         container_name = f"rill-camp-w{wave_num:02d}-{uuid.uuid4().hex[:6]}" if cfg.sandbox == "docker" else None
@@ -532,6 +545,8 @@ def run_campaign(cfg: CampaignConfig) -> dict[str, Any]:
             shared_ledger_path=shared_ledger,
             shared_budget_path=shared_budget,
             goal_path=(PurePosixPath("/campaign_meta/goal.json") if cfg.sandbox == "docker" else host_goal),
+            blackboard_path=(PurePosixPath("/campaign_meta/blackboard.json") if cfg.sandbox == "docker" else host_blackboard),
+            cached_surface_map_path=(PurePosixPath("/campaign_meta/surface_map.json") if cfg.sandbox == "docker" else host_surface_map),
             memory_path=(
                 PurePosixPath("/campaign_meta/memory.json")
                 if (cfg.sandbox == "docker" and cfg.memory_path is not None)
@@ -539,6 +554,7 @@ def run_campaign(cfg: CampaignConfig) -> dict[str, Any]:
             ),
             enable_goal_tool=cfg.enable_goal_tool,
             enable_team_tool=cfg.enable_team_tool,
+            enable_blackboard_tool=True,
             settlement_enabled=cfg.settlement_enabled,
             settlement_max_turns=cfg.settlement_max_turns,
             settlement_scope=wave_settlement_scope,
@@ -682,7 +698,8 @@ def run_campaign(cfg: CampaignConfig) -> dict[str, Any]:
             break
 
         # Watchdog cross-wave circuit breakers (prevent multi-hour runaway loops)
-        any_ledger_progress = sum(delta.values()) > 0
+        bb_after_nodes = int(blackboard_store.summary().get("total_nodes") or 0)
+        any_ledger_progress = (sum(delta.values()) > 0) or (bb_after_nodes > bb_before_nodes)
         is_bad_wave = wave_status in ("stopped_stuck_loop", "watchdog_tripped", "error", "timeout")
 
         if is_bad_wave and not any_ledger_progress:
@@ -752,6 +769,7 @@ def run_campaign(cfg: CampaignConfig) -> dict[str, Any]:
         "total_elapsed_s": total_elapsed,
         "total_cost_usd": final_cost,
         "ledger_final": final_snap,
+        "blackboard_final": blackboard_store.summary(),
         "waves": wave_records,
         "campaign_dir": str(campaign_dir),
     }

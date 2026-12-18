@@ -820,6 +820,21 @@ class Agent:
         self._custom_tools[meta.name] = (spec, handler, meta)
         self.tool_registry.register(meta)
 
+    def _exec_custom_tool(self, name: str, args: dict[str, Any], k: int) -> str:
+        """Execute a registered custom tool with output normalization and size bounding."""
+        _, handler, _ = self._custom_tools[name]
+        raw_res = handler(args, k)
+        if raw_res is None:
+            result = f"{name}: ok"
+        elif isinstance(raw_res, str):
+            result = raw_res
+        else:
+            result = json.dumps(raw_res, ensure_ascii=False)
+        cap = max(8000, int(self.cfg.get("tool_output_max_chars") or 24000))
+        if len(result) > cap:
+            result = result[: cap - 80] + f"\n... [truncated {len(result) - cap + 80} chars]"
+        return result
+
     @property
     def tools(self) -> list[dict[str, Any]]:
         return [*tool_specs(self.user), *(spec for spec, _, _ in self._custom_tools.values())]
@@ -2312,8 +2327,7 @@ class Agent:
                         if name == "bash":
                             result = self.tool_bash(args, k)
                         elif name in self._custom_tools:
-                            _, handler, _ = self._custom_tools[name]
-                            result = handler(args, k)
+                            result = self._exec_custom_tool(name, args, k)
                         else:
                             result = f"unknown tool {name}"
                     except Cancelled:
