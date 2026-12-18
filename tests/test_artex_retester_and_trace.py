@@ -241,6 +241,7 @@ def test_independent_retester_openai_tool_loop_refutes_with_evidence(tmp_path: P
         assert out["approved"] is False
         assert out["turns"] == 3
         assert out["tool_calls"] == 2
+        assert srv.requests[0]["body"]["max_tokens"] == 8192
         # Verify tool output actually reached turn 2 & turn 3 messages
         turn2_msgs = srv.requests[1]["body"]["messages"]
         assert any("VerifyAccessToken" in str(m.get("content", "")) for m in turn2_msgs)

@@ -211,6 +211,10 @@ def test_runner_team_writeback_syncs_blackboard_and_persistent_ledger(tmp_path: 
             (agent.log_dir / "result.md").write_text("# done\n\nParent finished\n", encoding="utf-8")
             (agent.state_dir / "meta.json").write_text(json.dumps({"status": "done", "turn": 1}), encoding="utf-8")
         else:
+            # Child teammate gets bounded settlement enabled so `blackboard` writes work on wrap-up turns
+            child_cfg = json.loads((agent.h / "config.json").read_text(encoding="utf-8"))
+            assert child_cfg["settlement_enabled"] is True
+            assert child_cfg["settlement_max_turns"] == 2
             # Child teammate writes structured JSON report
             reply = (
                 "Found unchecked memcpy.\n"

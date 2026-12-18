@@ -886,7 +886,7 @@ class IndependentRetester:
                     "model": model,
                     "system": RETESTER_SYSTEM,
                     "messages": messages,
-                    "max_tokens": 4096,
+                    "max_tokens": 8192,
                     "temperature": 0.0,
                 }
                 if not is_last_turn:
@@ -895,7 +895,7 @@ class IndependentRetester:
                 body = {
                     "model": model,
                     "messages": messages,
-                    "max_tokens": 4096,
+                    "max_tokens": 8192,
                     "temperature": 0.0,
                 }
                 if not is_last_turn:
