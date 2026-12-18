@@ -114,7 +114,7 @@ def team_tool_spec() -> dict[str, Any]:
                 "effort": {
                     "type": "string",
                     "enum": ["low", "medium", "high"],
-                    "description": "Optional reasoning effort override for action='spawn'.",
+                    "description": "Optional reasoning effort override for action='spawn'/'fanout' (default 'low' for fast parallel scanning; use 'medium'/'high' for deep verification).",
                 },
                 "start_line": {
                     "type": "integer",
@@ -256,7 +256,7 @@ class TeamManager:
         max_turns: int = 14,
         timeout_s: int = 300,
         budget_cap_usd: float | None = None,
-        effort: str = "medium",
+        effort: str = "low",
     ) -> dict[str, Any]:
         if self._shutdown:
             return {"ok": False, "error": "team manager is shutting down"}
@@ -314,7 +314,7 @@ class TeamManager:
             "max_turns": max(2, min(int(max_turns), 40)),
             "max_wall_s": max(15, min(int(timeout_s), 1800)),
             "budget_cap_usd": budget_cap_usd,
-            "effort": effort if effort in ("low", "medium", "high") else "medium",
+            "effort": effort if effort in ("low", "medium", "high") else "low",
             "depth": self.current_depth + 1,
         }
 
@@ -428,7 +428,7 @@ class TeamManager:
                 max_turns=int(item.get("max_turns") or 14),
                 timeout_s=int(item.get("timeout_s") or 300),
                 budget_cap_usd=(float(item["budget_cap_usd"]) if item.get("budget_cap_usd") is not None else None),
-                effort=str(item.get("effort") or "medium"),
+                effort=str(item.get("effort") or "low"),
             )
             results.append(r)
             if r.get("ok") and r.get("name"):
@@ -672,7 +672,7 @@ def build_team_tool_handler(manager: TeamManager) -> Callable[[dict[str, Any], i
                 max_turns=int(args.get("max_turns") or 14),
                 timeout_s=int(args.get("timeout_s") or 300),
                 budget_cap_usd=(float(args["budget_cap_usd"]) if args.get("budget_cap_usd") is not None else None),
-                effort=str(args.get("effort") or "medium"),
+                effort=str(args.get("effort") or "low"),
             )
             return json.dumps(res, indent=2, ensure_ascii=False)
         if action == "fanout":

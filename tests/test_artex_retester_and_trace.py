@@ -242,6 +242,11 @@ def test_independent_retester_openai_tool_loop_refutes_with_evidence(tmp_path: P
         assert out["turns"] == 3
         assert out["tool_calls"] == 2
         assert srv.requests[0]["body"]["max_tokens"] == 8192
+        # Turn 1 already includes pre-loaded source window, git blame, and claimed commit diff!
+        turn1_user = srv.requests[0]["body"]["messages"][1]["content"]
+        assert "Pre-Loaded Ground-Truth Context" in turn1_user
+        assert "memcpy(dst, src, len)" in turn1_user
+        assert intro_sha in turn1_user
         # Verify tool output actually reached turn 2 & turn 3 messages
         turn2_msgs = srv.requests[1]["body"]["messages"]
         assert any("VerifyAccessToken" in str(m.get("content", "")) for m in turn2_msgs)

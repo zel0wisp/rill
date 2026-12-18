@@ -83,3 +83,6 @@ class ToolRegistry:
 
     def is_state_writing(self, tool_name: str) -> bool:
         return bool(self.get(tool_name).writes_state)
+
+    def is_read_only(self, tool_name: str) -> bool:
+        return bool(self.get(tool_name).read_only)
