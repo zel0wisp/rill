@@ -49,7 +49,7 @@ class TierRouterModule:
     def __init__(
         self,
         *,
-        recon_turns: int = 2,
+        recon_turns: int = 1,
         recon_effort: str = "low",
         deep_effort: str = "high",
         recon_model: str | None = None,
@@ -66,11 +66,14 @@ class TierRouterModule:
         self.glm_pacing_s = glm_pacing_s
         self.escalations = 0
         self._last_glm_call = 0.0
+        self._base_effort: str | None = None
 
     def select_model(self, agent: Any) -> dict[str, Any] | None:
         turn = int((agent.meta or {}).get("turn", 0))
         api_base = str(agent.cfg.get("api_base") or "")
         model = str(agent.cfg.get("model") or "")
+        if self._base_effort is None:
+            self._base_effort = str(agent.cfg.get("reasoning_effort") or "medium")
 
         # Pacing guard for Zhipu / GLM endpoints to prevent 429 rate-limit bursts
         if "bigmodel.cn" in api_base or "z.ai" in api_base or model.lower().startswith("glm-"):
@@ -83,15 +86,19 @@ class TierRouterModule:
         stuck = bool(self.stuck_guard and getattr(self.stuck_guard, "stuck_triggered", False))
         overrides: dict[str, Any] = {}
 
-        # Preserve prompt-cache stability: only escalate when stagnation triggers or explicit deep_model is configured
+        # Fast low-effort recon for initial file/radar discovery turns, then restore base effort
+        # (escalating to deep_effort only on stagnation or explicit deep_model).
         if stuck or (self.deep_model and turn > self.recon_turns):
             if agent.cfg.get("reasoning_effort") != self.deep_effort:
                 self.escalations += 1
             overrides["reasoning_effort"] = self.deep_effort
             if self.deep_model:
                 overrides["model"] = self.deep_model
-        elif self.recon_model and turn <= self.recon_turns:
+        elif turn <= self.recon_turns and self.recon_turns > 0:
             overrides["reasoning_effort"] = self.recon_effort
-            overrides["model"] = self.recon_model
+            if self.recon_model:
+                overrides["model"] = self.recon_model
+        elif agent.cfg.get("reasoning_effort") != self._base_effort:
+            overrides["reasoning_effort"] = self._base_effort
 
         return overrides or None

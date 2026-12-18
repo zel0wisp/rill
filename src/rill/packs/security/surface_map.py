@@ -245,13 +245,22 @@ def render_compact_radar(surface_map: dict[str, Any], *, max_shards_shown: int =
     ]
     if surface_map.get("truncated") and surface_map.get("top_dirs"):
         lines.append("  Top subdirs: " + ", ".join(surface_map["top_dirs"][:12]))
+    show_full_paths = (0 < total_files <= 24)
     for sh in shards[:max_shards_shown]:
         sigs = ",".join(f"{k}={v}" for k, v in sorted((sh.get("signals") or {}).items()))
-        sample = ", ".join(Path(f).name for f in (sh.get("top_files") or [])[:4])
+        if show_full_paths:
+            sample = ", ".join(sh.get("files") or sh.get("top_files") or [])
+        else:
+            sample = ", ".join(Path(f).name for f in (sh.get("top_files") or [])[:4])
         lines.append(
             f"- {sh['shard_id']} [{sh['dir']}] ({sh['file_count']} files, {sh['total_lines']}L, "
             f"heat={sh['score']}, {sigs or 'low'}): {sample}"
         )
+    if not show_full_paths:
+        hot_files = surface_map.get("top_hot_files") or []
+        if hot_files:
+            top_rel = ", ".join(f"{hf['path']}({hf['lines']}L,h={hf['score']})" for hf in hot_files[:6])
+            lines.append(f"  Top hot paths: {top_rel}")
     return "\n".join(lines)
 
 
