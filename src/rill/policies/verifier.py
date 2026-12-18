@@ -246,7 +246,7 @@ class IndependentVerifierModule:
         model: str | None = None,
         api_base: str | None = None,
         api_key_env: str | None = None,
-        timeout_s: float = 60.0,
+        timeout_s: float = 120.0,
         budget_ledger: Any = None,
     ) -> None:
         self.workdir = Path(workdir)

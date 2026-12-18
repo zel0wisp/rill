@@ -488,7 +488,7 @@ class RillService:
         mode = req.mode or str(cfg.get("mode") or "audit")
         default_model = str(cfg.get("default_model") or "deepseek")
         provider_preset = req.provider or (None if req.model else default_model)
-        sandbox = req.sandbox or "docker"
+        sandbox = req.sandbox or str(cfg.get("sandbox") or "local")
         docker_image = req.docker_image or str(cfg.get("docker_image") or "rill-sandbox:latest")
         airgap = bool(req.airgap if req.airgap is not None else (bool(req.egress_allow) or cfg.get("airgap", False)))
         max_cost = (None if req.max_total_cost == "unlimited" else

@@ -7,10 +7,11 @@ from __future__ import annotations
 
 from rill.packs.security.hooks import register_security_bash_hooks
 from rill.packs.security.playbooks import SECURITY_PLAYBOOKS, get_playbook, list_playbooks
-from rill.packs.security.subagent import SubAgentCoordinatorModule
+from rill.packs.security.subagent import ReadOnlySecurityToolsModule, SubAgentCoordinatorModule
 from rill.packs.security.surface_map import SurfaceMapModule
 
 __all__ = [
+    "ReadOnlySecurityToolsModule",
     "SECURITY_PLAYBOOKS",
     "SubAgentCoordinatorModule",
     "SurfaceMapModule",

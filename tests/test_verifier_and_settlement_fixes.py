@@ -175,3 +175,110 @@ def test_campaign_wave1_with_turn_cap_uses_per_run_budget_settlement(
     assert captured_scopes == ["per_run_budget", "per_run_budget"]
     prompt = build_settlement_prompt("per_run_budget", turns_remaining=4)
     assert "[CAMPAIGN_COMPLETE]" in prompt
+
+
+def test_campaign_restores_surface_map_ledger_prompt_and_unlimited_pool(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from rill.packs.security.subagent import SharedBudgetPool, SubAgentCoordinatorModule
+    from rill.service.manager import RillService, TaskRequest
+
+    captured_specs: list[Any] = []
+
+    def _fake_run_agent(spec: Any) -> dict[str, Any]:
+        captured_specs.append(spec)
+        return {"status": "done", "turns": 2, "elapsed_s": 1.0, "cost_usd": 0.0, "reply": "Done.\n[CAMPAIGN_COMPLETE]"}
+
+    monkeypatch.setattr(campaign_mod, "run_agent", _fake_run_agent)
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "vuln.cpp").write_text("void OnRemoteRequest() { memcpy(a, b, n); }\n", encoding="utf-8")
+
+    # 1. Campaign in security+audit mode enables surface_map and includes ledger/scratch note even under require_acceptance
+    out = tmp_path / "camp_sec"
+    cfg = CampaignConfig(
+        task="Audit repo",
+        workdir=ws,
+        campaign_dir=out,
+        sandbox="local",
+        profile="security",
+        mode="audit",
+        require_acceptance=True,
+        max_waves=1,
+        max_total_cost_usd=None,
+    )
+    run_campaign(cfg)
+    assert len(captured_specs) == 1
+    assert captured_specs[0].features.surface_map is True
+    assert "$RILL_LEDGER_FILE" in captured_specs[0].task
+    assert "$RILL_CAMPAIGN_SCRATCH" in captured_specs[0].task
+
+    # 2. SharedBudgetPool honors max_total_cost_usd=None (unlimited) and formats cleanly
+    pool = SharedBudgetPool(out / "campaign_meta" / "budget.json")
+    assert pool.stats()["max_total_cost_usd"] is None
+    pool.record_spend(1, 5.0, "done")
+    ok, reason, _seq = pool.reserve("extra_shard")
+    assert ok is True, reason
+    sub_mod = SubAgentCoordinatorModule(
+        tmp_path / "sess",
+        provider_preset="deepseek",
+        model="deepseek-v4-flash",
+        max_subagents=12,
+        max_total_cost_usd=None,
+    )
+    assert "shared cost cap unlimited" in sub_mod.prompt_addon()
+
+    # 3. RillService.build_campaign_config inherits config sandbox ("local") instead of hardcoding "docker"
+    svc = RillService(home=tmp_path / "home")
+    ccfg, meta = svc.build_campaign_config(
+        TaskRequest(task="Audit", workdir=ws, kind="campaign", profile="security", mode="audit"),
+        task_id="camp-test1",
+        campaign_dir=tmp_path / "camp_default",
+    )
+    assert ccfg.sandbox == "local"
+    assert meta["sandbox"] == "local"
+
+    # 4. Verifier default timeout bumped to 120s
+    assert IndependentVerifierModule(ws).timeout_s == 120.0
+
+
+def test_team_tool_preserves_readonly_security_tools_without_duplicate_spawn(tmp_path: Path) -> None:
+    from rill.profiles import resolve_profile
+    from rill.runner import RunSpec, _attach_modules, _compose_prompt
+    from rill.runtime.agent import Agent
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "ipc_stub.cpp").write_text("int OnRemoteRequest(MessageParcel &data) { memcpy(dst, src, n); }\n", encoding="utf-8")
+    sess = tmp_path / "sess"
+    sess.mkdir()
+    (sess / "config.json").write_text(json.dumps({"workdir": str(ws)}), encoding="utf-8")
+    (sess / "task.md").write_text("Audit repo", encoding="utf-8")
+
+    ab, _ = resolve_profile("security", mode="audit", enable_subagent=False)
+    spec = RunSpec(
+        task="Audit repo",
+        workdir=ws,
+        session_dir=sess,
+        mode="audit",
+        profile="security",
+        enable_team_tool=True,
+        enable_extensions=False,
+        features=ab,
+    )
+    agent = Agent(root=sess)
+    mods = _attach_modules(agent, spec)
+    prompt = _compose_prompt(spec, mods)
+
+    assert "surface_map" in mods
+    assert "security_ro_tools" in mods
+    assert "subagent" not in mods
+    assert "RILL_LEDGER_FILE" in agent.extra_env
+    assert "RILL_SURFACE_MAP_FILE" in agent.extra_env
+    assert "Static Attack-Surface Radar" in prompt
+    assert "python -m rill.packs.security.tools map" in prompt
+    assert "python -m rill.packs.security.tools callers" in prompt
+    assert "python -m rill.packs.security.tools ledger" in prompt
+    # Single-entry rule: do NOT expose duplicate CLI subagent spawning when native `team` is enabled
+    assert "subagent_cli" not in prompt
+    assert "tools scan" not in prompt
