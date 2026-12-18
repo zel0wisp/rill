@@ -483,6 +483,7 @@ class SubAgentCoordinatorModule:
             "- `python -m rill.packs.security.tools scan <dir> --shards 3` — parallel fresh-context scan sub-agents; appends findings to `$RILL_LEDGER_FILE`.\n"
             "- `python -m rill.packs.security.tools verify <dir> --top 3` (or `--target path/file.cpp:123`) — Tier-2 skeptical verification + `git blame`.\n"
             "- `python -m rill.packs.security.tools callers <dir> <symbol>` — 0-token cross-file definitions, callers & nearby guards.\n"
+            "- `python -m rill.packs.security.tools trace <dir> <file:line>` — 0-token enclosing function, cross-file callers & offline `git blame -w -C -C` / `-L` provenance.\n"
             "- `python -m rill.packs.security.tools ledger` — inspect accumulated findings in `$RILL_LEDGER_FILE`.\n"
             f"Governance: max {st['max_subagents']} sub-agents, shared cost cap {cap_label}. "
             "Run `scan`/`verify` in the foreground (never `nohup`/`&`) and omit `timeout_s` (a 300s sub-agent timeout is applied automatically; "
@@ -513,5 +514,6 @@ class ReadOnlySecurityToolsModule:
             "Use these 0-token deterministic commands instead of blind `find`/`grep -r` (delegate parallel work via the native `team` tool):\n"
             "- `python -m rill.packs.security.tools map <dir>` — 0-token attack-surface radar, hotspot files & shard IDs (S01..).\n"
             "- `python -m rill.packs.security.tools callers <dir> <symbol>` — 0-token cross-file definitions, callers & nearby guards.\n"
+            "- `python -m rill.packs.security.tools trace <dir> <file:line>` — 0-token enclosing function, cross-file callers & offline `git blame -w -C -C` / `-L` provenance.\n"
             "- `python -m rill.packs.security.tools ledger` — inspect accumulated findings in `$RILL_LEDGER_FILE`."
         )
