@@ -264,6 +264,7 @@ class SurfaceMapModule:
         *,
         focus_subdir: str | None = None,
         storage_dir: Path | None = None,
+        cached_path: Path | None = None,
         max_shard_files: int = 16,
     ) -> None:
         self.workdir = Path(workdir).resolve()
@@ -271,11 +272,35 @@ class SurfaceMapModule:
         self.rill_dir = Path(storage_dir) if storage_dir is not None else (self.workdir / ".rill")
         self.rill_dir.mkdir(parents=True, exist_ok=True)
         self.path = self.rill_dir / "surface_map.json"
-        self.data = build_surface_map(
-            self.workdir,
-            focus_subdir=focus_subdir,
-            max_shard_files=max_shard_files,
-        )
+        loaded: dict[str, Any] | None = None
+        if cached_path is not None:
+            cp = Path(cached_path)
+            if cp.is_file():
+                try:
+                    cand = json.loads(cp.read_text(encoding="utf-8"))
+                    if (
+                        isinstance(cand, dict)
+                        and isinstance(cand.get("top_shards"), list)
+                        and cand.get("focus_subdir") == focus_subdir
+                    ):
+                        loaded = cand
+                except (OSError, json.JSONDecodeError):
+                    loaded = None
+        if loaded is not None:
+            self.data = loaded
+        else:
+            self.data = build_surface_map(
+                self.workdir,
+                focus_subdir=focus_subdir,
+                max_shard_files=max_shard_files,
+            )
+            if cached_path is not None:
+                try:
+                    cp = Path(cached_path)
+                    cp.parent.mkdir(parents=True, exist_ok=True)
+                    cp.write_text(json.dumps(self.data, indent=2, ensure_ascii=False), encoding="utf-8")
+                except OSError:
+                    pass
         self.path.write_text(json.dumps(self.data, indent=2, ensure_ascii=False), encoding="utf-8")
 
     def env_vars(self) -> dict[str, str]:

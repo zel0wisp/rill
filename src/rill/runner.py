@@ -21,9 +21,16 @@ from urllib.parse import urlparse
 from rill.config.models import ModelRegistry
 from rill.core.budget import BudgetLedger
 from rill.core.goal import GoalStore, build_goal_tool_handler, goal_tool_meta, goal_tool_spec
+from rill.core.graph_memory import (
+    ExplorationGraphStore,
+    blackboard_tool_meta,
+    blackboard_tool_spec,
+    build_blackboard_tool_handler,
+)
 from rill.core.outcome import AcceptanceCheck, RunOutcome, evaluate_deliverables
 from rill.core.team import TeamManager, TeammateHandle, build_team_tool_handler, team_tool_meta, team_tool_spec
 from rill.packs.security import ReadOnlySecurityToolsModule, SubAgentCoordinatorModule, SurfaceMapModule
+from rill.packs.security.subagent import PersistentProjectLedger, _extract_subagent_json
 from rill.policies import (
     CognitiveStateModule,
     CoverageLedgerModule,
@@ -156,8 +163,11 @@ class RunSpec:
     settlement_scope: str = "task_deadline"
     goal_path: Path | None = None
     memory_path: Path | None = None
+    blackboard_path: Path | None = None
+    cached_surface_map_path: Path | None = None
     enable_goal_tool: bool = False
     enable_team_tool: bool = False
+    enable_blackboard_tool: bool | None = None
     profile: str | None = None
     task_id: str | None = None
     event_bus: Any = None
@@ -422,6 +432,7 @@ def _attach_modules(agent: Agent, spec: RunSpec) -> dict[str, Any]:
             workdir,
             focus_subdir=spec.focus_subdir,
             storage_dir=meta_dir,
+            cached_path=spec.cached_surface_map_path,
         )
         modules["surface_map"] = smap_mod
         agent.extra_env.update(smap_mod.env_vars())
@@ -576,6 +587,32 @@ def _run_local(spec: RunSpec, *, staged_skills: list[dict[str, str]] | None = No
         if spec.enable_goal_tool:
             agent.register_tool(goal_tool_spec(), build_goal_tool_handler(goal_store, workdir), goal_tool_meta())
 
+    blackboard_store: ExplorationGraphStore | None = None
+    bb_enabled = (
+        spec.enable_blackboard_tool
+        if spec.enable_blackboard_tool is not None
+        else bool(
+            spec.blackboard_path is not None
+            or spec.enable_team_tool
+            or spec.memory_path is not None
+            or spec.profile == "security"
+        )
+    )
+    if bb_enabled or spec.blackboard_path is not None:
+        bb_path = (
+            Path(spec.blackboard_path)
+            if spec.blackboard_path is not None
+            else (Path(spec.memory_path) if spec.memory_path is not None else (sess_dir / "rill_meta" / "blackboard.json"))
+        )
+        blackboard_store = ExplorationGraphStore(bb_path)
+        agent.extra_env["RILL_BLACKBOARD_FILE"] = str(bb_path)
+        if bb_enabled:
+            agent.register_tool(
+                blackboard_tool_spec(),
+                build_blackboard_tool_handler(blackboard_store, workdir, actor="parent", event_bus=spec.event_bus),
+                blackboard_tool_meta(),
+            )
+
     extension_stats: dict[str, Any] = {}
     skill_index = None
     if spec.enable_extensions:
@@ -634,6 +671,13 @@ def _run_local(spec: RunSpec, *, staged_skills: list[dict[str, str]] | None = No
             child = Agent(root=child_dir)
             if skill_index is not None:
                 child.register_tool(skill_tool_spec(), skill_index.handle, skill_tool_meta())
+            if blackboard_store is not None and bb_enabled:
+                child.extra_env["RILL_BLACKBOARD_FILE"] = str(blackboard_store.path)
+                child.register_tool(
+                    blackboard_tool_spec(),
+                    build_blackboard_tool_handler(blackboard_store, workdir, actor=handle.name, event_bus=spec.event_bus),
+                    blackboard_tool_meta(),
+                )
             child.log_to_stderr = False
             child.budget_ledger = budget_ledger
             child.budget_category = "team"
@@ -672,7 +716,14 @@ def _run_local(spec: RunSpec, *, staged_skills: list[dict[str, str]] | None = No
             )
             child_mods = _attach_modules(child, child_spec)
             base_p = _compose_prompt(child_spec, child_mods)
-            role_hdr = f"\n[Team Member: {handle.name} | Role: {handle.role}]\nFocus strictly on your assigned task and return concise, evidence-backed results.\n"
+            role_hdr = (
+                f"\n[Team Member: {handle.name} | Role: {handle.role}]\n"
+                "Focus strictly on your assigned task and return concise, evidence-backed results. "
+                "Record important findings, hypotheses, or refuted dead-ends via the `blackboard` tool when available.\n"
+            )
+            bb_digest_txt = str(wspec.get("blackboard_digest") or "").strip()
+            if bb_digest_txt:
+                role_hdr += f"\n{bb_digest_txt}\n"
             (child_dir / "prompt.md").write_text(base_p + role_hdr, encoding="utf-8")
             handle._live_steer_cb = lambda msg: child.queue_message(msg)
             handle._live_cancel_cb = child.cancel
@@ -696,6 +747,88 @@ def _run_local(spec: RunSpec, *, staged_skills: list[dict[str, str]] | None = No
                 "settled_in_ledger": True,
             }
 
+        def _on_team_member_done(handle: TeammateHandle) -> None:
+            parsed = _extract_subagent_json(handle.reply or "")
+            verified_items = parsed.get("verified") if isinstance(parsed.get("verified"), list) else []
+            hyp_items = parsed.get("hypotheses") if isinstance(parsed.get("hypotheses"), list) else []
+            ref_items = parsed.get("refuted") if isinstance(parsed.get("refuted"), list) else []
+
+            if blackboard_store is not None:
+                preview = " ".join((handle.reply or handle.error or "").split())[:220]
+                blackboard_store.add_node(
+                    kind="fact",
+                    state="settled",
+                    scope=f"team:{handle.role[:40]}",
+                    source=handle.name,
+                    summary=f"Teammate {handle.name} ({handle.role}) finished [{handle.status}, {handle.turns}t]: {preview}",
+                    metadata={"teammate": handle.name, "role": handle.role, "status": handle.status, "turns": handle.turns},
+                )
+                for item in verified_items[:8]:
+                    if isinstance(item, dict):
+                        s = str(item.get("summary") or item.get("title") or item.get("detail") or item)[:240]
+                        ev_ids: list[str] = []
+                        fp = item.get("file") or item.get("file_path")
+                        if isinstance(fp, str) and fp.strip():
+                            ev = blackboard_store.record_evidence(
+                                kind="file_excerpt",
+                                summary=s,
+                                rel_path=fp.strip(),
+                                line_range=str(item.get("line") or item.get("line_range") or "") or None,
+                                workspace=workdir,
+                                actor=handle.name,
+                            )
+                            ev_ids.append(ev["evidence_id"])
+                        blackboard_store.add_node(
+                            kind="finding", state="active", scope=f"team:{handle.name}",
+                            source=handle.name, summary=s, evidence_ids=ev_ids,
+                        )
+                for item in hyp_items[:8]:
+                    if isinstance(item, dict):
+                        s = str(item.get("summary") or item.get("title") or item)[:220]
+                        blackboard_store.add_node(
+                            kind="hypothesis", state="open", scope=f"team:{handle.name}",
+                            source=handle.name, summary=s,
+                        )
+                for item in ref_items[:8]:
+                    if isinstance(item, dict):
+                        s = str(item.get("summary") or item.get("reason") or item)[:220]
+                        blackboard_store.add_node(
+                            kind="refuted", state="refuted", scope=f"team:{handle.name}",
+                            source=handle.name, summary=s,
+                        )
+                blackboard_store.maintain_and_fold(min_cold_rounds=2, min_block_size=3)
+
+            if spec.shared_ledger_path is not None:
+                try:
+                    cmeta_p = handle.session_dir / ".state" / "meta.json"
+                    cmeta = json.loads(cmeta_p.read_text(encoding="utf-8")) if cmeta_p.exists() else {}
+                    PersistentProjectLedger(spec.shared_ledger_path).record_subagent_outcome(
+                        sub_id=f"team:{handle.name}",
+                        role=handle.role,
+                        scope=handle.task[:140],
+                        status=handle.status,
+                        turns=handle.turns,
+                        input_tokens=int(cmeta.get("input_tokens") or 0),
+                        cached_tokens=int(cmeta.get("cached_tokens") or 0),
+                        cost_usd=float(handle.cost_usd or 0.0),
+                        hypotheses=[x for x in hyp_items if isinstance(x, dict)],
+                        verified=[x for x in verified_items if isinstance(x, dict)],
+                        refuted=[x for x in ref_items if isinstance(x, dict)],
+                        shard_id=(str(parsed.get("shard_id")) if parsed.get("shard_id") else None),
+                    )
+                except Exception:
+                    pass
+
+            if spec.event_bus is not None:
+                try:
+                    spec.event_bus.emit(
+                        "team.member_finished",
+                        actor=handle.name,
+                        payload={"name": handle.name, "role": handle.role, "status": handle.status, "turns": handle.turns},
+                    )
+                except Exception:
+                    pass
+
         team_manager = TeamManager(
             team_dir=sess_dir / "rill_meta" / "team",
             workdir=workdir,
@@ -705,6 +838,12 @@ def _run_local(spec: RunSpec, *, staged_skills: list[dict[str, str]] | None = No
             max_depth=max(1, int(spec.features.max_subagent_depth)),
             max_members=max(1, int(spec.features.max_subagents)),
             max_concurrency=effective_concurrency,
+            blackboard_digest_fn=(
+                (lambda: blackboard_store.render_blackboard_digest(max_chars=2400))
+                if blackboard_store is not None
+                else None
+            ),
+            on_member_done=_on_team_member_done,
         )
         agent.register_tool(team_tool_spec(), build_team_tool_handler(team_manager), team_tool_meta())
     modules = _attach_modules(agent, spec)
@@ -864,6 +1003,7 @@ def _run_local(spec: RunSpec, *, staged_skills: list[dict[str, str]] | None = No
         },
         **({"goal_summary": goal_store.summary()} if goal_store is not None else {}),
         **({"team_summary": team_manager.status()} if team_manager is not None else {}),
+        **({"blackboard_summary": blackboard_store.summary()} if blackboard_store is not None else {}),
         **({"profile": spec.profile} if spec.profile else {}),
         "session_dir": str(sess_dir),
         "module_stats": mod_stats,
@@ -930,8 +1070,11 @@ def _run_docker(spec: RunSpec, *, provider: ResolvedProvider | None = None) -> d
         "shared_budget_path": spec.shared_budget_path.as_posix() if spec.shared_budget_path else None,
         "goal_path": spec.goal_path.as_posix() if spec.goal_path else None,
         "memory_path": spec.memory_path.as_posix() if spec.memory_path else None,
+        "blackboard_path": spec.blackboard_path.as_posix() if spec.blackboard_path else None,
+        "cached_surface_map_path": spec.cached_surface_map_path.as_posix() if spec.cached_surface_map_path else None,
         "enable_goal_tool": spec.enable_goal_tool,
         "enable_team_tool": spec.enable_team_tool,
+        "enable_blackboard_tool": spec.enable_blackboard_tool,
         "settlement_enabled": spec.settlement_enabled,
         "settlement_max_turns": spec.settlement_max_turns,
         "settlement_scope": spec.settlement_scope,
@@ -950,10 +1093,11 @@ def _run_docker(spec: RunSpec, *, provider: ResolvedProvider | None = None) -> d
         "d = json.loads(pathlib.Path('/session/docker_spec.json').read_text()); "
         "skills = d.pop('staged_skills'); "
         "ab = FeatureConfig(**d.pop('features')); "
-        "sl = d.pop('shared_ledger_path', None); sb = d.pop('shared_budget_path', None); gp = d.pop('goal_path', None); mp = d.pop('memory_path', None); "
+        "sl = d.pop('shared_ledger_path', None); sb = d.pop('shared_budget_path', None); gp = d.pop('goal_path', None); mp = d.pop('memory_path', None); bp = d.pop('blackboard_path', None); sm = d.pop('cached_surface_map_path', None); "
         "spec = RunSpec(workdir=pathlib.Path(d.pop('workdir')), session_dir=pathlib.Path(d.pop('session_dir')), "
         "shared_ledger_path=pathlib.Path(sl) if sl else None, shared_budget_path=pathlib.Path(sb) if sb else None, "
-        "goal_path=pathlib.Path(gp) if gp else None, memory_path=pathlib.Path(mp) if mp else None, features=ab, **d); "
+        "goal_path=pathlib.Path(gp) if gp else None, memory_path=pathlib.Path(mp) if mp else None, "
+        "blackboard_path=pathlib.Path(bp) if bp else None, cached_surface_map_path=pathlib.Path(sm) if sm else None, features=ab, **d); "
         "res = _run_local(spec, staged_skills=skills); "
         "pathlib.Path('/session/docker_result.json').write_text(json.dumps(res, ensure_ascii=False, indent=2))"
     )
