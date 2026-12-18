@@ -328,6 +328,8 @@ class Responses:
             "store": False, "include": ["reasoning.encrypted_content"],
             "stream": bool(cfg.get("stream", True)) or plan,       # a ChatGPT sign-in requires streaming
         }
+        if getattr(agent, "_final_synthesis_turn", False):
+            body["tool_choice"] = "none"
         if cfg.get("service_tier") is not None:
             body["service_tier"] = cfg["service_tier"]
         if cfg.get("reasoning_summary"):
@@ -1533,7 +1535,9 @@ class Anthropic:
                 thinking["display"] = "summarized"
             params["thinking"] = thinking
             params["output_config"] = {"effort": effort}
-        if not cfg.get("parallel_tool_calls", True):
+        if getattr(agent, "_final_synthesis_turn", False):
+            params["tool_choice"] = {"type": "none"}
+        elif not cfg.get("parallel_tool_calls", True):
             params["tool_choice"] = {"type": "auto", "disable_parallel_tool_use": True}
         return params
 

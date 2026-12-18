@@ -431,6 +431,7 @@ def _attach_modules(agent: Agent, spec: RunSpec) -> dict[str, Any]:
             api_key_env=spec.verifier_api_key_env,
             budget_ledger=agent.budget_ledger,
         )
+        modules["retester"] = retester
         agent.register_tool(
             verify_claim_tool_spec(),
             build_verify_claim_tool_handler(
@@ -509,7 +510,16 @@ def _attach_modules(agent: Agent, spec: RunSpec) -> dict[str, Any]:
             if rej:
                 return rej
         ver = modules.get("verifier")
+        ret = modules.get("retester")
         if ver is not None:
+            if ret is not None and getattr(ret, "calls_run", 0) > 0:
+                ag.journal(
+                    "verifier_check",
+                    status="skipped",
+                    approved=None,
+                    reason=f"covered by independent retester ({ret.calls_run} calls, {ret.claims_checked} claims)",
+                )
+                return None
             rej = ver.before_finish(ag, reply)
             if rej:
                 return rej
@@ -572,6 +582,7 @@ def _run_local(spec: RunSpec, *, staged_skills: list[dict[str, str]] | None = No
         "unbounded_connection_retries": False,
         "retry_budget_s": 45,
         "stream_idle_timeout_ms": 90000,
+        "max_concurrency": rp.max_concurrency,
     }
     (sess_dir / "config.json").write_text(json.dumps(cfg, indent=2, ensure_ascii=False), encoding="utf-8")
     if spec.followup_message is None or not (sess_dir / "task.md").exists():
@@ -689,6 +700,7 @@ def _run_local(spec: RunSpec, *, staged_skills: list[dict[str, str]] | None = No
                 "unbounded_connection_retries": False,
                 "retry_budget_s": 45,
                 "stream_idle_timeout_ms": 90000,
+                "max_concurrency": rp.max_concurrency,
             }
             (child_dir / "config.json").write_text(json.dumps(child_cfg, indent=2, ensure_ascii=False), encoding="utf-8")
             (child_dir / "task.md").write_text(str(wspec["task"]), encoding="utf-8")
