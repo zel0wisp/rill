@@ -491,3 +491,43 @@ def test_verify_claim_batch_mode_effort_and_skip_double_verifier(tmp_path: Path,
     assert called_legacy["n"] == 0
 
 
+def test_iter2_batch_blackboard_radar_paths_and_tier_router(tmp_path: Path) -> None:
+    """Verify batch blackboard recording, relative paths in compact radar, and Turn-1 low recon -> Turn-2 base effort."""
+    from types import SimpleNamespace
+    from rill.core.graph_memory import ExplorationGraphStore, build_blackboard_tool_handler
+    from rill.packs.security.surface_map import build_surface_map, render_compact_radar
+    from rill.policies.tier_router import TierRouterModule
+
+    # 1. Batch blackboard record
+    ws = tmp_path / "ws"
+    (ws / "sub").mkdir(parents=True)
+    (ws / "sub" / "a.cpp").write_text("int OnRemoteRequest() { memcpy(a, b, n); }\n", encoding="utf-8")
+    store = ExplorationGraphStore(tmp_path / "bb.json")
+    bb = build_blackboard_tool_handler(store, ws, actor="tester")
+    res = json.loads(bb({
+        "action": "record",
+        "items": [
+            {"kind": "finding", "summary": "Bug A in sub/a.cpp:1", "file_path": "sub/a.cpp", "line_range": "1"},
+            {"kind": "refuted", "summary": "Safe helper checked"},
+        ],
+    }, 1))
+    assert res["ok"] is True and res["recorded"] == 2
+    assert store.summary()["findings"] == 1 and store.summary()["refuted"] == 1
+
+    # 2. Compact radar shows workspace-relative paths for small repos (<=24 files)
+    smap = build_surface_map(ws)
+    radar = render_compact_radar(smap)
+    assert "sub/a.cpp" in radar
+
+    # 3. TierRouter uses low effort on Turn 1 recon, then restores configured base effort on Turn 2+
+    tr = TierRouterModule(recon_turns=1, recon_effort="low", deep_effort="high", glm_pacing_s=0.0)
+    fake_ag = SimpleNamespace(meta={"turn": 1}, cfg={"api_base": "https://api.example.com/v1", "model": "m", "reasoning_effort": "medium"})
+    ov1 = tr.select_model(fake_ag)
+    assert ov1 == {"reasoning_effort": "low"}
+    fake_ag.cfg["reasoning_effort"] = "low"
+    fake_ag.meta["turn"] = 2
+    ov2 = tr.select_model(fake_ag)
+    assert ov2 == {"reasoning_effort": "medium"}
+
+
+

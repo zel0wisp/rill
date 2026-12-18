@@ -95,7 +95,7 @@ class FeatureConfig:
     enable_subagent: bool = False
     context_pruner: bool = False
     min_coverage_ratio: float = 0.85
-    recon_turns: int = 2
+    recon_turns: int = 1
     recon_effort: str = "low"
     deep_effort: str = "medium"
     max_subagents: int = 8

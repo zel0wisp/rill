@@ -644,11 +644,12 @@ def blackboard_tool_spec() -> dict[str, Any]:
         "name": "blackboard",
         "description": (
             "Shared persistent exploration graph & revisable blackboard across waves and teammates. "
-            "Use action='read' to inspect current findings, open frontier, covered/refuted paths, or search by query; "
-            "action='record' to persist a finding, hypothesis, intent, fact, refuted dead-end, or lesson (with optional file_path/line_range evidence); "
-            "action='update' to transition a node's state (e.g. open->settled/refuted/confirmed) or attach new evidence; "
-            "action='supersede' to correct an outdated lesson/fact with a counter-example; "
-            "action='fold' to compress cold settled nodes into a compact digest."
+            "Use to coordinate discoveries across teammates or multi-wave sessions; in a finished single-agent run with no teammates, emit your final report directly without an extra blackboard-only turn. "
+            "action='read' inspects current findings/frontier/refuted paths; "
+            "action='record' persists one node OR a batch via `items=[...]` (prefer `items` for multiple entries in one call); "
+            "action='update' transitions a node's state or attaches evidence; "
+            "action='supersede' replaces an outdated lesson/fact with a counter-example; "
+            "action='fold' compresses cold settled nodes into a compact digest."
         ),
         "parameters": {
             "type": "object",
@@ -713,6 +714,26 @@ def blackboard_tool_spec() -> dict[str, Any]:
                 "limit": {
                     "type": "integer",
                     "description": "Optional max matching nodes (1-30) for action='read' with filters.",
+                },
+                "items": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "kind": {"type": "string", "enum": list(_VALID_NODE_KINDS)},
+                            "state": {"type": "string", "enum": list(_VALID_NODE_STATES)},
+                            "summary": {"type": "string"},
+                            "scope": {"type": "string"},
+                            "file_path": {"type": "string"},
+                            "line_range": {"type": "string"},
+                            "assumptions": {"type": "array", "items": {"type": "string"}},
+                            "parent_id": {"type": "string"},
+                            "rel": {"type": "string", "enum": list(_VALID_EDGE_RELS)},
+                        },
+                        "required": ["summary"],
+                        "additionalProperties": False,
+                    },
+                    "description": "Batch mode for action='record': up to 16 entries persisted in a single call.",
                 },
             },
             "required": ["action"],
@@ -793,48 +814,75 @@ def build_blackboard_tool_handler(
             )
 
         if action == "record":
-            kind = str(args.get("kind") or "fact").strip().lower()
-            if kind not in _VALID_NODE_KINDS:
-                return json.dumps({"ok": False, "error": f"invalid kind {kind!r}; expected one of {_VALID_NODE_KINDS}"})
-            summary = str(args.get("summary") or "").strip()
-            if not summary:
-                return json.dumps({"ok": False, "error": "action='record' requires non-empty summary"})
-            default_state = "refuted" if kind == "refuted" else ("open" if kind in ("intent", "hypothesis") else "active")
-            state = str(args.get("state") or default_state).strip().lower()
-            if state not in _VALID_NODE_STATES:
-                state = default_state
-            ev_ids: list[str] = []
-            rel_path = _safe_rel_path(args.get("file_path"))
-            line_range = str(args.get("line_range") or "").strip() or None
-            if rel_path:
-                ev = store.record_evidence(
-                    kind="file_excerpt",
-                    summary=summary[:240],
-                    rel_path=rel_path,
-                    line_range=line_range,
-                    workspace=ws,
-                    actor=actor,
+            def _record_one(item: dict[str, Any]) -> tuple[dict[str, Any] | None, str | None]:
+                kind = str(item.get("kind") or args.get("kind") or "fact").strip().lower()
+                if kind not in _VALID_NODE_KINDS:
+                    return None, f"invalid kind {kind!r}; expected one of {_VALID_NODE_KINDS}"
+                summary = str(item.get("summary") or "").strip()
+                if not summary:
+                    return None, "action='record' requires non-empty summary"
+                default_state = "refuted" if kind == "refuted" else ("open" if kind in ("intent", "hypothesis") else "active")
+                state = str(item.get("state") or args.get("state") or default_state).strip().lower()
+                if state not in _VALID_NODE_STATES:
+                    state = default_state
+                ev_ids: list[str] = []
+                rel_path = _safe_rel_path(item.get("file_path"))
+                line_range = str(item.get("line_range") or "").strip() or None
+                if rel_path:
+                    ev = store.record_evidence(
+                        kind="file_excerpt",
+                        summary=summary[:240],
+                        rel_path=rel_path,
+                        line_range=line_range,
+                        workspace=ws,
+                        actor=actor,
+                    )
+                    ev_ids.append(ev["evidence_id"])
+                    _emit("evidence.recorded", {"evidence_id": ev["evidence_id"], "rel_path": rel_path, "line_range": line_range})
+                assumptions = [str(x) for x in (item.get("assumptions") or []) if str(x).strip()]
+                node = store.add_node(
+                    kind=kind,
+                    summary=summary,
+                    state=state,
+                    scope=str(item.get("scope") or args.get("scope") or "global").strip() or "global",
+                    source=actor,
+                    assumptions=assumptions,
+                    evidence_ids=ev_ids,
+                    metadata=({"file_path": rel_path, "line_range": line_range} if rel_path else {}),
                 )
-                ev_ids.append(ev["evidence_id"])
-                _emit("evidence.recorded", {"evidence_id": ev["evidence_id"], "rel_path": rel_path, "line_range": line_range})
-            assumptions = [str(x) for x in (args.get("assumptions") or []) if str(x).strip()]
-            node = store.add_node(
-                kind=kind,
-                summary=summary,
-                state=state,
-                scope=str(args.get("scope") or "global").strip() or "global",
-                source=actor,
-                assumptions=assumptions,
-                evidence_ids=ev_ids,
-                metadata=({"file_path": rel_path, "line_range": line_range} if rel_path else {}),
-            )
-            parent_id = str(args.get("parent_id") or "").strip()
-            if parent_id:
-                rel = str(args.get("rel") or "derived_from").strip().lower()
-                if rel not in _VALID_EDGE_RELS:
-                    rel = "derived_from"
-                store.add_edge(parent_id, rel, node["id"])
-            _emit("memory.recorded", {"id": node["id"], "kind": kind, "state": state})
+                parent_id = str(item.get("parent_id") or "").strip()
+                if parent_id:
+                    rel = str(item.get("rel") or "derived_from").strip().lower()
+                    if rel not in _VALID_EDGE_RELS:
+                        rel = "derived_from"
+                    store.add_edge(parent_id, rel, node["id"])
+                _emit("memory.recorded", {"id": node["id"], "kind": kind, "state": state})
+                return node, None
+
+            raw_items = args.get("items")
+            if isinstance(raw_items, list) and raw_items:
+                created: list[dict[str, Any]] = []
+                errors: list[str] = []
+                for idx, entry in enumerate(raw_items[:16]):
+                    if not isinstance(entry, dict):
+                        errors.append(f"items[{idx}]: expected object")
+                        continue
+                    node, err = _record_one(entry)
+                    if err:
+                        errors.append(f"items[{idx}]: {err}")
+                    elif node is not None:
+                        created.append(node)
+                if not created:
+                    return json.dumps({"ok": False, "error": "; ".join(errors) or "no valid items to record"})
+                return json.dumps(
+                    {"ok": True, "recorded": len(created), "nodes": created, "errors": errors, "summary": store.summary()},
+                    indent=2,
+                    ensure_ascii=False,
+                )
+
+            node, err = _record_one(args)
+            if err or node is None:
+                return json.dumps({"ok": False, "error": err or "record failed"})
             return json.dumps({"ok": True, "node": node, "summary": store.summary()}, indent=2, ensure_ascii=False)
 
         if action == "update":

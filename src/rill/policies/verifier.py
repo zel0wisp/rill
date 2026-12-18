@@ -943,8 +943,8 @@ class IndependentRetester:
         wire = str(cfg.get("provider") or "openai-chat").strip().lower()
         is_anthropic = wire == "anthropic"
         deadline = time.monotonic() + self.timeout_s
-        pre_cap = 22000 if batch_count > 1 else 14000
-        claim_cap = 12000 if batch_count > 1 else 6000
+        pre_cap = 28000 if batch_count > 1 else 14000
+        claim_cap = 14000 if batch_count > 1 else 6000
         batch_hint = (
             f"Verify ALL {batch_count} claims above independently and output ONE strict JSON object "
             'with `"results": [{"index": 0, "file_path": ..., "line": ..., "verdict": "confirmed"|"refuted"|"inconclusive", '
@@ -1183,8 +1183,8 @@ def verify_claim_tool_spec() -> dict[str, Any]:
         "name": "verify_claim",
         "description": (
             "Run an independent, fresh-context, read-only tool-equipped Retester against one candidate vulnerability "
-            "claim (file_path/line/claim) OR a batch of up to 6 claims in a single call via `claims=[...]`. "
-            "Prefer batching multiple candidate findings into ONE `verify_claim(claims=[...])` call to cut latency and cost. "
+            "claim (file_path/line/claim) OR a batch of up to 10 claims in a single call via `claims=[...]`. "
+            "Prefer batching all candidate findings into ONE `verify_claim(claims=[...])` call to cut latency and cost. "
             "Returns strict 3-state verdicts: 'confirmed' | 'refuted' | 'inconclusive'."
         ),
         "parameters": {
@@ -1198,7 +1198,7 @@ def verify_claim_tool_spec() -> dict[str, Any]:
                 "claims": {
                     "type": "array",
                     "items": claim_item_schema,
-                    "description": "Batch mode: up to 6 candidate vulnerability claims verified together in ONE fresh-context Retester call.",
+                    "description": "Batch mode: up to 10 candidate vulnerability claims verified together in ONE fresh-context Retester call.",
                 },
             },
             "additionalProperties": False,
@@ -1265,7 +1265,7 @@ def build_verify_claim_tool_handler(
         raw_claims = args.get("claims")
         if isinstance(raw_claims, list) and raw_claims:
             norm_claims: list[dict[str, Any]] = []
-            for item in raw_claims[:6]:
+            for item in raw_claims[:10]:
                 if not isinstance(item, dict):
                     continue
                 fp = str(item.get("file_path") or "").strip()
@@ -1289,7 +1289,7 @@ def build_verify_claim_tool_handler(
             else:
                 claim_blocks: list[str] = []
                 pre_blocks: list[str] = []
-                radius = 30 if len(norm_claims) >= 4 else 40
+                radius = 25 if len(norm_claims) >= 6 else (30 if len(norm_claims) >= 4 else 40)
                 for idx, c in enumerate(norm_claims):
                     claim_blocks.append(
                         f"#### Claim [{idx}]: {c['file_path']}:{c['line']}"
