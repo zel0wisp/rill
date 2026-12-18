@@ -34,10 +34,14 @@ from rill.packs.security.subagent import PersistentProjectLedger, _extract_subag
 from rill.policies import (
     CognitiveStateModule,
     CoverageLedgerModule,
+    IndependentRetester,
     IndependentVerifierModule,
     RateLimitGuard,
     StuckGuardModule,
     TierRouterModule,
+    build_verify_claim_tool_handler,
+    verify_claim_tool_meta,
+    verify_claim_tool_spec,
 )
 from rill.packs.security.hooks import register_security_bash_hooks
 from rill.runtime.agent import Agent
@@ -419,6 +423,23 @@ def _attach_modules(agent: Agent, spec: RunSpec) -> dict[str, Any]:
             api_base=spec.verifier_api_base,
             api_key_env=spec.verifier_api_key_env,
             budget_ledger=agent.budget_ledger,
+        )
+        retester = IndependentRetester(
+            workdir,
+            model=spec.verifier_model,
+            api_base=spec.verifier_api_base,
+            api_key_env=spec.verifier_api_key_env,
+            budget_ledger=agent.budget_ledger,
+        )
+        agent.register_tool(
+            verify_claim_tool_spec(),
+            build_verify_claim_tool_handler(
+                retester,
+                cfg_getter=lambda: agent.cfg,
+                task_getter=lambda: spec.task,
+                event_bus=spec.event_bus,
+            ),
+            verify_claim_tool_meta(),
         )
     if ab.tier_router:
         modules["tier"] = TierRouterModule(

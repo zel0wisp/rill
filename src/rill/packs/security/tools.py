@@ -8,6 +8,7 @@ Java, ArkTS, etc.) across Linux, macOS, Windows, and Docker sandboxes:
   - `python -m rill.packs.security.tools scan <dir>`           parallel shard scanning via governed sub-agents
   - `python -m rill.packs.security.tools verify <dir>`         Tier-2 skeptical verification + git blame
   - `python -m rill.packs.security.tools callers <dir> <sym>`  0-token cross-file definition, callers & guard context
+  - `python -m rill.packs.security.tools trace <dir> <f:ln>`   0-token surgical function/callers/git-provenance tracer
   - `python -m rill.packs.security.tools ledger`               inspect persistent project ledger ($RILL_LEDGER_FILE)
 
 Design invariants:
@@ -226,6 +227,210 @@ def find_symbol_callers(
         "definitions": definitions,
         "callers": callers,
         "other_references": references[:6],
+    }
+
+
+_NOISE_COMMIT_RE = re.compile(
+    r"\b(format|clang-format|lint|style|codestyle|whitespace|indent|typo|comment|merge|revert|copyright|license|rename|move)\b",
+    re.I,
+)
+_FUNC_HEADER_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"^\s*(?:async\s+)?def\s+(?P<name>[A-Za-z_][A-Za-z0-9_]*)\s*\("),
+    re.compile(r"^\s*(?:pub\s+)?(?:async\s+)?(?:fn|func|function)\s+(?:\([^)]*\)\s*)?(?P<name>[A-Za-z_][A-Za-z0-9_]*)\s*[<\(]"),
+    re.compile(
+        r"^\s*(?:(?:static|inline|virtual|explicit|constexpr|extern|override|final|public|private|protected|synchronized)\s+)*"
+        r"(?:[\w:<>&*\[\]]+\s+)+(?:[\w:]+::)?(?P<name>~?[A-Za-z_][A-Za-z0-9_]*)\s*\([^;]*$"
+    ),
+)
+_CTRL_KEYWORDS = frozenset({"if", "for", "while", "switch", "catch", "return", "sizeof", "else", "do", "case"})
+
+
+def _find_enclosing_function(lines: list[str], target_line: int) -> tuple[str, int | None, str]:
+    """Heuristically locate the enclosing function name and header line above `target_line` (1-based)."""
+    idx = min(max(0, target_line - 1), len(lines) - 1) if lines else 0
+    for i in range(idx, max(-1, idx - 260), -1):
+        raw = lines[i]
+        stripped = raw.strip()
+        if not stripped or stripped.startswith(("//", "/*", "*", "#")):
+            continue
+        if stripped.endswith(";"):
+            continue
+        for pat in _FUNC_HEADER_PATTERNS:
+            m = pat.search(raw)
+            if m:
+                name = m.group("name")
+                if name in _CTRL_KEYWORDS:
+                    continue
+                # For C/C++ style signatures without leading keyword, require '{' on this or next 4 lines
+                if pat is _FUNC_HEADER_PATTERNS[-1]:
+                    look = "\n".join(lines[i : min(len(lines), i + 5)])
+                    if "{" not in look:
+                        continue
+                return name, i + 1, stripped[:200]
+    return "", None, ""
+
+
+def _run_offline_git(root: Path, git_args: list[str], *, timeout_s: float = 15.0) -> tuple[int, str]:
+    try:
+        proc = subprocess.run(
+            ["git", *git_args],
+            cwd=str(root),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            stdin=subprocess.DEVNULL,
+            timeout=timeout_s,
+            check=False,
+        )
+        return proc.returncode, proc.stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return 1, ""
+
+
+def _git_provenance_for_line(root: Path, rel_path: str, line: int) -> dict[str, Any]:
+    """Collect offline git blame (-w -C -C) and non-merge git log -L history for `rel_path:line`."""
+    rc_top, out_top = _run_offline_git(root, ["rev-parse", "--is-inside-work-tree"], timeout_s=5.0)
+    if rc_top != 0 or out_top.strip().lower() != "true":
+        return {"is_git_repo": False}
+
+    # 1. Blame ignoring whitespace and tracking code moves/copies across files
+    blame_sha = ""
+    blame_author = ""
+    blame_summary = ""
+    blame_orig_file = rel_path
+    rc_b, out_b = _run_offline_git(
+        root,
+        ["blame", "-w", "-C", "-C", "--porcelain", "-L", f"{line},{line}", "HEAD", "--", rel_path],
+        timeout_s=15.0,
+    )
+    if rc_b == 0 and out_b.strip():
+        blines = out_b.splitlines()
+        first_toks = blines[0].split()
+        if first_toks and re.fullmatch(r"[0-9a-f]{40}", first_toks[0]):
+            blame_sha = first_toks[0]
+        for bl in blines[1:]:
+            if bl.startswith("author "):
+                blame_author = bl[7:].strip()
+            elif bl.startswith("summary "):
+                blame_summary = bl[8:].strip()
+            elif bl.startswith("filename "):
+                blame_orig_file = bl[9:].strip()
+
+    # 2. Non-merge line history (-L) so agent can penetrate style/refactor commits to the introducing feature commit
+    history: list[dict[str, Any]] = []
+    rc_l, out_l = _run_offline_git(
+        root,
+        [
+            "log",
+            "--no-merges",
+            "--no-patch",
+            "--date=short",
+            "--format=%H%x1f%ad%x1f%an%x1f%s",
+            "-n",
+            "8",
+            f"-L{line},{line}:{rel_path}",
+            "HEAD",
+        ],
+        timeout_s=15.0,
+    )
+    if rc_l == 0 and out_l.strip():
+        seen_shas: set[str] = set()
+        for raw_ln in out_l.splitlines():
+            if "\x1f" not in raw_ln:
+                continue
+            parts = raw_ln.split("\x1f", 3)
+            if len(parts) != 4:
+                continue
+            sha, date_s, author, subject = parts
+            if not re.fullmatch(r"[0-9a-f]{40}", sha) or sha in seen_shas:
+                continue
+            seen_shas.add(sha)
+            history.append({
+                "sha": sha,
+                "date": date_s,
+                "author": author[:60],
+                "subject": subject[:160],
+                "likely_noise": bool(_NOISE_COMMIT_RE.search(subject)),
+            })
+
+    # Suggest oldest non-noise commit in line history as prime introducing-commit candidate (or blame_sha fallback)
+    non_noise = [h for h in history if not h["likely_noise"]]
+    recommended_sha = non_noise[-1]["sha"] if non_noise else (history[-1]["sha"] if history else blame_sha)
+    return {
+        "is_git_repo": True,
+        "blame_w_cc": {
+            "sha": blame_sha,
+            "author": blame_author,
+            "summary": blame_summary,
+            "orig_file": blame_orig_file,
+            "likely_noise": bool(_NOISE_COMMIT_RE.search(blame_summary)) if blame_summary else False,
+        },
+        "line_history_no_merges": history,
+        "recommended_introducing_commit": recommended_sha,
+    }
+
+
+def trace_location(
+    target_dir: Path,
+    file_path: str,
+    line: int,
+    *,
+    radius: int = 30,
+    max_callers: int = 10,
+) -> dict[str, Any]:
+    """0-token surgical tracer: enclosing function window + cross-file callers/guards + offline git provenance."""
+    root = Path(target_dir).resolve()
+    rel = file_path.strip().replace("\\", "/")
+    while rel.startswith("./"):
+        rel = rel[2:]
+    fp = (root / rel).resolve()
+    try:
+        rel_clean = fp.relative_to(root).as_posix()
+    except ValueError as exc:
+        raise ValueError(f"path escapes target directory: {file_path!r}") from exc
+    if not fp.is_file():
+        raise FileNotFoundError(f"file not found: {rel_clean}")
+
+    raw = fp.read_text(encoding="utf-8", errors="replace")
+    lines = raw.splitlines()
+    total = len(lines)
+    ln = max(1, min(int(line), max(1, total)))
+
+    func_name, func_line, func_sig = _find_enclosing_function(lines, ln)
+    lo = max(1, ln - max(5, int(radius)))
+    hi = min(total, ln + max(5, int(radius)))
+    window_lines = [
+        f"{'>>' if i == ln else '  '}{i:5d}: {lines[i - 1]}"
+        for i in range(lo, hi + 1)
+    ]
+    window_text = "\n".join(window_lines)
+    local_guards = sorted({m.group(0).lower() for m in GUARD_PAT.finditer("\n".join(lines[lo - 1 : hi]))})[:12]
+
+    caller_info: dict[str, Any] = {"symbol": func_name, "definitions": [], "callers": [], "files_scanned": 0}
+    if func_name:
+        caller_info = find_symbol_callers(root, func_name, max_hits=max_callers, context_lines=4)
+
+    git_info = _git_provenance_for_line(root, rel_clean, ln)
+    return {
+        "file": rel_clean,
+        "line": ln,
+        "total_lines": total,
+        "enclosing_function": {
+            "name": func_name,
+            "header_line": func_line,
+            "signature": func_sig,
+        },
+        "local_guards": local_guards,
+        "window_range": f"{lo}-{hi}",
+        "window": window_text,
+        "callers_summary": {
+            "symbol": caller_info.get("symbol"),
+            "files_scanned": caller_info.get("files_scanned", 0),
+            "caller_count": len(caller_info.get("callers") or []),
+            "callers": (caller_info.get("callers") or [])[:max_callers],
+        },
+        "git_provenance": git_info,
     }
 
 
@@ -559,6 +764,51 @@ def _cmd_callers(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_trace(args: argparse.Namespace) -> int:
+    target = Path(args.dir).resolve()
+    if not target.is_dir():
+        print(f"error: directory not found: {args.dir}", file=sys.stderr)
+        return 2
+    fp, ln = _parse_target_spec(args.target)
+    try:
+        res = trace_location(target, fp, ln, radius=args.radius, max_callers=args.max_callers)
+    except (FileNotFoundError, ValueError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    if args.json:
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+        return 0
+
+    fn = res["enclosing_function"]
+    print(f"=== TRACE {res['file']}:{res['line']} (total {res['total_lines']}L) ===")
+    if fn["name"]:
+        print(f"Enclosing function: {fn['name']} (line {fn['header_line']}): {fn['signature']}")
+    else:
+        print("Enclosing function: (not detected)")
+    print(f"Local guards in window ({res['window_range']}): {res['local_guards']}")
+    print("\n--- CODE WINDOW ---")
+    print(res["window"])
+
+    cs = res["callers_summary"]
+    print(f"\n--- CALLERS of `{cs['symbol'] or '(none)'}` ({cs['caller_count']} found across {cs['files_scanned']} files) ---")
+    for c in cs["callers"]:
+        print(f"[{c['file']}:{c['line']}] guards={c['guards_nearby']}")
+        print(c["snippet"])
+        print("---")
+
+    gp = res["git_provenance"]
+    if gp.get("is_git_repo"):
+        bl = gp.get("blame_w_cc") or {}
+        print("\n--- GIT PROVENANCE (offline, -w -C -C + --no-merges -L) ---")
+        print(f"blame -w -C -C: {bl.get('sha', '')[:12]} ({bl.get('author', '')}) noise={bl.get('likely_noise')} | {bl.get('summary', '')}")
+        if gp.get("recommended_introducing_commit"):
+            print(f"recommended_introducing_commit: {gp['recommended_introducing_commit']}")
+        for h in (gp.get("line_history_no_merges") or []):
+            tag = " [noise?]" if h.get("likely_noise") else ""
+            print(f"  - {h['sha']} ({h['date']} {h['author']}){tag}: {h['subject']}")
+    return 0
+
+
 def _cmd_ledger(args: argparse.Namespace) -> int:
     ledger = PersistentProjectLedger(_resolve_ledger_path())
     data = ledger.load()
@@ -632,6 +882,14 @@ def main(argv: list[str] | None = None) -> int:
     p_cal.add_argument("--include-tests", action="store_true")
     p_cal.add_argument("--json", action="store_true")
     p_cal.set_defaults(func=_cmd_callers)
+
+    p_tr = sub.add_parser("trace", help="0-token surgical function/callers/git-provenance tracer for file:line")
+    p_tr.add_argument("dir", help="Target directory")
+    p_tr.add_argument("target", help="Target location (rel/path.cpp:123)")
+    p_tr.add_argument("--radius", type=int, default=30, help="Lines before/after target line")
+    p_tr.add_argument("--max-callers", type=int, default=10, help="Max cross-file callers to show")
+    p_tr.add_argument("--json", action="store_true")
+    p_tr.set_defaults(func=_cmd_trace)
 
     p_ldg = sub.add_parser("ledger", help="Inspect persistent project ledger")
     p_ldg.add_argument("--json", action="store_true")
